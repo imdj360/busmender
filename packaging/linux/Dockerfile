@@ -1,4 +1,4 @@
-# Builds the `sbx` command line for Linux, with its libraries next to it. See build.sh.
+# Builds the `busmender` command line for Linux, with its libraries next to it. See build.sh.
 # An old release, so that the result also runs on others: a program needs at least the glibc it was
 # built with. Blood needs a newer clang than this release uses by default.
 FROM debian:12 AS deps
@@ -27,15 +27,15 @@ FROM deps AS build
 COPY . /src
 WORKDIR /src
 # By default, Blood builds for x86-64 processors with AVX2.
-RUN mkdir -p /out/sbx/lib /out/sbx/licenses \
-    && BLOOD_CPU=generic blood build sb_cli.main --release -o /out/sbx/sbx \
-    && cp -L /usr/local/lib/libqpid-proton-core.so.10 /out/sbx/lib/ \
-    && patchelf --set-rpath '$ORIGIN/lib' /out/sbx/sbx \
-    && cp LICENSE /out/sbx/licenses/blood-sbx.txt \
-    && cp /work/qpid-proton-0.41.1/LICENSE.txt /out/sbx/licenses/qpid-proton.txt \
-    && cp /work/qpid-proton-0.41.1/NOTICE.txt /out/sbx/licenses/qpid-proton-notice.txt \
-    && cp /work/openssl-3.5.10/LICENSE.txt /out/sbx/licenses/openssl.txt \
-    && tar -czf /out/sbx.tar.gz -C /out sbx
+RUN mkdir -p /out/busmender/lib /out/busmender/licenses \
+    && BLOOD_CPU=generic blood build sb_cli.main --release -o /out/busmender/busmender \
+    && cp -L /usr/local/lib/libqpid-proton-core.so.10 /out/busmender/lib/ \
+    && patchelf --set-rpath '$ORIGIN/lib' /out/busmender/busmender \
+    && cp LICENSE /out/busmender/licenses/busmender.txt \
+    && cp /work/qpid-proton-0.41.1/LICENSE.txt /out/busmender/licenses/qpid-proton.txt \
+    && cp /work/qpid-proton-0.41.1/NOTICE.txt /out/busmender/licenses/qpid-proton-notice.txt \
+    && cp /work/openssl-3.5.10/LICENSE.txt /out/busmender/licenses/openssl.txt \
+    && tar -czf /out/busmender.tar.gz -C /out busmender
 
 FROM scratch
-COPY --from=build /out/sbx.tar.gz /
+COPY --from=build /out/busmender.tar.gz /

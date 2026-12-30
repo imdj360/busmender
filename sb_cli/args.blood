@@ -3,7 +3,7 @@ namespace sb_cli
 /// Where to read from.
 @derive(Eq)
 pub enum Source {
-    /// The connection string in `SBX_CONNECTION_STRING`.
+    /// The connection string in `BUSMENDER_CONNECTION_STRING`.
     Environment
     Demo
     Emulator
@@ -275,7 +275,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
 }
 
 priv fn need_name(name: str) fails { UsageError } {
-    if name.is_empty() { fail UsageError { detail: "--name is missing; 'sbx filters' lists the names" } }
+    if name.is_empty() { fail UsageError { detail: "--name is missing; 'busmender filters' lists the names" } }
 }
 
 priv fn filter_of(sql: Option<str>, conditions: Vec<sb_core.MessageProp>) -> Option<sb_core.RuleFilter> fails { UsageError } {

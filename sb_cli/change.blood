@@ -86,7 +86,7 @@ priv fn scheduled(target: str, seq: u64, due: str, json: bool) -> Output {
     if !json {
         return Output {
             text: "Scheduled message #$seq on ${printable(target)} for $due."
-            note: "To cancel it before then: sbx cancel ${printable(target)} --seq $seq --yes"
+            note: "To cancel it before then: busmender cancel ${printable(target)} --seq $seq --yes"
         }
     }
     let w = std.json.Writer.new()

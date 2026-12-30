@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds "Blood SBX.app" for Macs without Homebrew, and zips it.
+# Builds "BusMender.app" for Macs without Homebrew, and zips it.
 # Needs Blood, Xcode's command line tools, CMake, and qpid-proton from Homebrew for its headers.
 set -eu
 
@@ -13,7 +13,7 @@ OPENSSL_SHA=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 root=$(cd "$(dirname "$0")/../.." && pwd)
 work=${WORK_DIR:-$root/target/packaging}
 jobs=${JOBS:-$(($(sysctl -n hw.ncpu) / 2))}
-app="$work/Blood SBX.app"
+app="$work/BusMender.app"
 lib=libqpid-proton-core.10.dylib
 mkdir -p "$work"
 export MACOSX_DEPLOYMENT_TARGET=$MIN_MACOS
@@ -52,10 +52,10 @@ fi
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources/licenses"
 cd "$root"
-blood build sb_app.main --release -o "$app/Contents/MacOS/blood-sbx"
-blood build sb_cli.main --release -o "$app/Contents/MacOS/sbx"
+blood build sb_app.main --release -o "$app/Contents/MacOS/busmender-app"
+blood build sb_cli.main --release -o "$app/Contents/MacOS/busmender"
 cp "$work/deps/lib/$lib" "$app/Contents/Frameworks/"
-cp LICENSE "$app/Contents/Resources/licenses/blood-sbx.txt"
+cp LICENSE "$app/Contents/Resources/licenses/busmender.txt"
 cp "$work/qpid-proton-$PROTON/LICENSE.txt" "$app/Contents/Resources/licenses/qpid-proton.txt"
 cp "$work/qpid-proton-$PROTON/NOTICE.txt" "$app/Contents/Resources/licenses/qpid-proton-notice.txt"
 cp "$work/openssl-$OPENSSL/LICENSE.txt" "$app/Contents/Resources/licenses/openssl.txt"
@@ -64,7 +64,7 @@ sed -e "s/@VERSION@/$VERSION/" -e "s/@MIN_MACOS@/$MIN_MACOS/" packaging/macos/In
 
 chmod u+w "$app/Contents/Frameworks/$lib"
 install_name_tool -id "@rpath/$lib" "$app/Contents/Frameworks/$lib"
-for program in blood-sbx sbx; do
+for program in busmender-app busmender; do
     file="$app/Contents/MacOS/$program"
     old=$(otool -L "$file" | awk '/libqpid-proton-core/ { print $1 }')
     install_name_tool -change "$old" "@executable_path/../Frameworks/$lib" "$file"
@@ -74,10 +74,10 @@ for program in blood-sbx sbx; do
 done
 
 # Without an Apple Developer account, the signature only proves that nothing was damaged.
-for file in "Frameworks/$lib" MacOS/sbx; do codesign --force --sign - "$app/Contents/$file"; done
+for file in "Frameworks/$lib" MacOS/busmender; do codesign --force --sign - "$app/Contents/$file"; done
 codesign --force --sign - "$app"
 
-for file in "Frameworks/$lib" MacOS/sbx MacOS/blood-sbx; do
+for file in "Frameworks/$lib" MacOS/busmender MacOS/busmender-app; do
     if otool -L "$app/Contents/$file" | tail -n +2 | grep -E "/opt/|/usr/local/|$work"; then
         echo "$file still needs a library from this computer" >&2
         exit 1
@@ -87,7 +87,7 @@ for file in "Frameworks/$lib" MacOS/sbx MacOS/blood-sbx; do
 done
 codesign --verify --deep --strict "$app"
 
-zip="$work/Blood-SBX-$VERSION-macos-arm64.zip"
+zip="$work/BusMender-$VERSION-macos-arm64.zip"
 rm -f "$zip"
 ditto -c -k --keepParent "$app" "$zip"
 shasum -a 256 "$zip"

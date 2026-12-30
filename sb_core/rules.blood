@@ -17,7 +17,7 @@ pub struct SubscriptionRule {
     filter: RuleFilter
     /// SQL that changes the matching messages; empty for none.
     action: str = ""
-    /// Why Blood SBX cannot write this rule again without losing something; empty when it can.
+    /// Why BusMender cannot write this rule again without losing something; empty when it can.
     fixed: str = ""
 }
 
@@ -184,7 +184,7 @@ priv fn parse_conditions(inner: str) -> (Vec<MessageProp>, str) {
 
 /// The content of a new or replaced rule.
 pub fn rule_entry(r: SubscriptionRule) -> str fails { SbError } {
-    if !r.can_change() { fail SbError.InvalidRule { reason: "Blood SBX cannot change '${r.name}': ${r.fixed}" } }
+    if !r.can_change() { fail SbError.InvalidRule { reason: "BusMender cannot change '${r.name}': ${r.fixed}" } }
     let filter = match r.filter {
         .Sql { expression } => {
             if expression.trim().is_empty() { fail SbError.InvalidRule { reason: "the SQL expression is empty" } }
@@ -194,7 +194,7 @@ pub fn rule_entry(r: SubscriptionRule) -> str fails { SbError } {
             check_conditions(conditions)?
             "<Filter i:type=\"CorrelationFilter\">${conditions_xml(conditions)}</Filter>"
         }
-        .Other { kind } => fail SbError.InvalidRule { reason: "$kind is not a filter that Blood SBX can write" }
+        .Other { kind } => fail SbError.InvalidRule { reason: "$kind is not a filter that BusMender can write" }
     }
     let action = if r.action.trim().is_empty() {
         "<Action i:type=\"EmptyRuleAction\"/>"

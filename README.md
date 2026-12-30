@@ -1,8 +1,8 @@
-# Blood SBX
+# BusMender
 
-Find out why your Service Bus messages failed, and replay them safely. Blood SBX is a native Mac app, a command line and an MCP server for AI assistants, built from scratch in [Blood](https://github.com/anomalyco/blood) with a small C layer for AMQP.
+Find out why your Service Bus messages failed, and replay them safely. BusMender is a native Mac app, a command line and an MCP server for AI assistants, built from scratch in [Blood](https://github.com/anomalyco/blood) with a small C layer for AMQP.
 
-![Blood SBX showing a dead-lettered order and the reason it failed](docs/screenshot.png)
+![BusMender showing a dead-lettered order and the reason it failed](docs/screenshot.png)
 
 It lists queues, topics and subscriptions, shows the messages in them, and can put a dead letter back on its queue. It draws its own window with Blood's `ui` package and speaks AMQP through a small C layer over [Qpid Proton](https://qpid.apache.org/proton/).
 
@@ -12,10 +12,10 @@ This is a showcase: a real tool, built to find out what a desktop app in a pre-a
 
 There is no published release yet. The scripts in [packaging](packaging) build these files:
 
-- **Mac** (Apple Silicon, macOS 15 or later): `packaging/macos/build.sh` makes a zip of about 6 MB with the app. Unzip it and move Blood SBX to Applications. The command line is inside, at `Blood SBX.app/Contents/MacOS/sbx`.
-- **Linux** (Debian 12, Ubuntu 24.04 or newer): `packaging/linux/build.sh` makes an archive with the `sbx` command line. It needs the `ca-certificates` package. There is no window yet, and connections cannot be saved.
+- **Mac** (Apple Silicon, macOS 15 or later): `packaging/macos/build.sh` makes a zip of about 6 MB with the app. Unzip it and move BusMender to Applications. The command line is inside, at `BusMender.app/Contents/MacOS/busmender`.
+- **Linux** (Debian 12, Ubuntu 24.04 or newer): `packaging/linux/build.sh` makes an archive with the `busmender` command line. It needs the `ca-certificates` package. There is no window yet, and connections cannot be saved.
 
-The Mac app is not signed with an Apple Developer account, so macOS blocks it the first time you open it. If you trust the source of your copy, open System Settings, go to Privacy & Security, scroll down and choose "Open Anyway" next to Blood SBX.
+The Mac app is not signed with an Apple Developer account, so macOS blocks it the first time you open it. If you trust the source of your copy, open System Settings, go to Privacy & Security, scroll down and choose "Open Anyway" next to BusMender.
 
 ## Build it
 
@@ -26,8 +26,8 @@ curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 brew install qpid-proton
 
-blood build sb_app.main -o ./target/blood-sbx
-./target/blood-sbx
+blood build sb_app.main -o ./target/busmender-app
+./target/busmender-app
 ```
 
 That starts in demo mode, with sample messages and no network. To connect to something real:
@@ -35,19 +35,19 @@ That starts in demo mode, with sample messages and no network. To connect to som
 ```sh
 # Microsoft's local emulator
 docker compose -f emulator/docker-compose.yml up -d
-./target/blood-sbx --emulator
+./target/busmender-app --emulator
 
 # An Azure namespace, or a single entity when the string has an EntityPath
-export SBX_CONNECTION_STRING="Endpoint=sb://<namespace>.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=..."
-./target/blood-sbx
+export BUSMENDER_CONNECTION_STRING="Endpoint=sb://<namespace>.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=..."
+./target/busmender-app
 ```
 
-To sign in with your Azure account instead of a key, use the address of the namespace. Blood SBX asks the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) for a token, so sign in with that first:
+To sign in with your Azure account instead of a key, use the address of the namespace. BusMender asks the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) for a token, so sign in with that first:
 
 ```sh
 az login
-export SBX_CONNECTION_STRING="<namespace>.servicebus.windows.net"
-./target/blood-sbx
+export BUSMENDER_CONNECTION_STRING="<namespace>.servicebus.windows.net"
+./target/busmender-app
 ```
 
 Your account needs the role "Azure Service Bus Data Owner" to list a namespace; being Owner of the subscription is not enough. With a smaller role, such as "Azure Service Bus Data Receiver", open one entity: `<namespace>.servicebus.windows.net/orders`. Tokens stay in memory, and saving the connection stores only the address.
@@ -58,47 +58,47 @@ Azure connections start read-only. Add `--read-only` to start the emulator that 
 
 ### From the command line
 
-`sbx` works without opening a window. The commands that read cannot change anything: the compiler checks that.
+`busmender` works without opening a window. The commands that read cannot change anything: the compiler checks that.
 
 ```sh
-blood build sb_cli.main -o ./target/sbx
+blood build sb_cli.main -o ./target/busmender
 
-./target/sbx list --demo                       # sample data, no network
-./target/sbx reasons orders --demo             # dead letters, counted by reason
-./target/sbx peek orders --dlq --max 10        # uses SBX_CONNECTION_STRING
-./target/sbx peek orders --saved prod --json   # a connection the app saved, whole messages as JSON
+./target/busmender list --demo                       # sample data, no network
+./target/busmender reasons orders --demo             # dead letters, counted by reason
+./target/busmender peek orders --dlq --max 10        # uses BUSMENDER_CONNECTION_STRING
+./target/busmender peek orders --saved prod --json   # a connection the app saved, whole messages as JSON
 ```
 
 It can also replay, purge, send, manage filters and delete entities. Whatever removes something only tells what it would do, until you add `--yes`:
 
 ```sh
-./target/sbx replay orders --reason BadJson          # says how many, and changes nothing
-./target/sbx replay orders --reason BadJson --yes    # or --seq 12,15, or --all
-./target/sbx purge orders --yes                      # permanently deletes every dead letter
-echo '{"id": 1}' | ./target/sbx send orders --body -
+./target/busmender replay orders --reason BadJson          # says how many, and changes nothing
+./target/busmender replay orders --reason BadJson --yes    # or --seq 12,15, or --all
+./target/busmender purge orders --yes                      # permanently deletes every dead letter
+echo '{"id": 1}' | ./target/busmender send orders --body -
 
-./target/sbx send orders --body hi --at 2h           # deliver it later; prints its number
-./target/sbx cancel orders --seq 1001 --yes          # cancel it before then
+./target/busmender send orders --body hi --at 2h           # deliver it later; prints its number
+./target/busmender cancel orders --seq 1001 --yes          # cancel it before then
 
-./target/sbx filters events/Subscriptions/billing
-./target/sbx add-filter events/Subscriptions/billing --name big --sql "amount > 100"
-./target/sbx delete-filter events/Subscriptions/billing --name '$Default' --yes
-./target/sbx delete old-queue                        # says what is in it, and changes nothing
+./target/busmender filters events/Subscriptions/billing
+./target/busmender add-filter events/Subscriptions/billing --name big --sql "amount > 100"
+./target/busmender delete-filter events/Subscriptions/billing --name '$Default' --yes
+./target/busmender delete old-queue                        # says what is in it, and changes nothing
 ```
 
-Like the app, `replay` gives copies a new message ID when the target may discard repeated ones, and it reaches the first 500 dead letters. When something was skipped or stopped early, `sbx` says why and exits with status 1.
+Like the app, `replay` gives copies a new message ID when the target may discard repeated ones, and it reaches the first 500 dead letters. When something was skipped or stopped early, `busmender` says why and exits with status 1.
 
-Results go to standard output and everything else to standard error, so the JSON can be piped into other tools. `sbx help` lists all options. macOS asks for your permission when `sbx` reads a connection that the app saved, and `sbx` waits for your answer. Choose "Always Allow" to be asked only once per build.
+Results go to standard output and everything else to standard error, so the JSON can be piped into other tools. `busmender help` lists all options. macOS asks for your permission when `busmender` reads a connection that the app saved, and `busmender` waits for your answer. Choose "Always Allow" to be asked only once per build.
 
 ### From an AI assistant
 
-`sbx mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with three read-only tools: list entities, peek at messages, and count dead letters by reason. For example, in Claude Code:
+`busmender mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with three read-only tools: list entities, peek at messages, and count dead letters by reason. For example, in Claude Code:
 
 ```sh
-claude mcp add blood-sbx -- "$PWD/target/sbx" mcp --saved prod
+claude mcp add busmender -- "$PWD/target/busmender" mcp --saved prod
 ```
 
-You choose the namespace when you add the server, and the assistant cannot switch to another one. It never sees the connection string. Run `./target/sbx list --saved prod` once before that and choose "Always Allow", or the server waits for your permission when the assistant starts it.
+You choose the namespace when you add the server, and the assistant cannot switch to another one. It never sees the connection string. Run `./target/busmender list --saved prod` once before that and choose "Always Allow", or the server waits for your permission when the assistant starts it.
 
 Add `--allow-changes` after `mcp` to also let the assistant replay dead letters and send messages, now or later. A replay first tells what it would do, and the assistant is asked to show you that before it confirms. That is a request to the assistant, not a lock, so keep your client's own approval for these tools switched on. There is no tool to purge, to cancel scheduled messages, or to change filters or entities.
 
@@ -120,7 +120,7 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 - **Filter** what a subscription receives, with SQL or with exact values, and change matching messages with an SQL action. It warns you when a filter such as `$Default` still lets everything through. Filters that it could not write back completely, such as those with numbers as property values, are only shown.
 - **Delete** a queue, topic or subscription with everything in it. You type its name to confirm, and it cannot be undone.
 
-Replay has one trap that is easy to miss. A queue with duplicate detection accepts a message whose ID it has already seen, then silently drops it. Replaying with the original ID would then delete the dead letter and deliver nothing. Blood SBX asks for a new ID when the target has duplicate detection, or when it cannot tell. A group replay gives every copy a new ID in those cases.
+Replay has one trap that is easy to miss. A queue with duplicate detection accepts a message whose ID it has already seen, then silently drops it. Replaying with the original ID would then delete the dead letter and deliver nothing. BusMender asks for a new ID when the target has duplicate detection, or when it cannot tell. A group replay gives every copy a new ID in those cases.
 
 ## What isn't built yet
 
@@ -146,11 +146,11 @@ Add a call that sends a message to that function, and it no longer compiles. Cre
 
 **C fits in.** A package lists its C files and `blood build` compiles them. `blood test --asan`, `--ubsan` and `--tsan` check the Blood and C code together.
 
-**The result is small.** The app is one 3.7 MB executable plus the Proton library.
+**The result is small.** The app is one 4 MB executable plus the Proton library.
 
 ## What Blood made harder
 
-**There is no AMQP library.** The AMQP layer is about 2,000 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
+**There is no AMQP library.** The AMQP layer is about 2,200 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
 
 **C calls cannot be interrupted.** Network calls run on worker threads, so a slow broker does not freeze the window. But Blood can only cancel its own code, not a C call that is waiting for the network. If you quit while a send or replay is running, the app finishes it first; a waiting read is simply abandoned.
 
@@ -185,7 +185,7 @@ sb_app/          The app
   live           Hands work to the worker threads and applies the results
   views, theme   Drawing
   main           Command line, window and threads
-sb_cli/          The sbx command line
+sb_cli/          The busmender command line
 sb_testbroker/   A small AMQP broker in C, used only by tests
 sb_e2e/          Tests that run the app's logic against that broker
 packaging/       Builds the downloads for Mac and Linux

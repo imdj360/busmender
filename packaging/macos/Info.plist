@@ -2,10 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>Blood SBX</string>
-    <key>CFBundleDisplayName</key><string>Blood SBX</string>
-    <key>CFBundleIdentifier</key><string>org.blood-sbx.app</string>
-    <key>CFBundleExecutable</key><string>blood-sbx</string>
+    <key>CFBundleName</key><string>BusMender</string>
+    <key>CFBundleDisplayName</key><string>BusMender</string>
+    <key>CFBundleIdentifier</key><string>io.github.imdj360.busmender</string>
+    <key>CFBundleExecutable</key><string>busmender-app</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>@VERSION@</string>

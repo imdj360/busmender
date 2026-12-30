@@ -1,7 +1,7 @@
 services:
   sqledge:
     image: mcr.microsoft.com/azure-sql-edge:latest
-    container_name: sbx-sqledge
+    container_name: busmender-sqledge
     environment:
       ACCEPT_EULA: "Y"
       MSSQL_SA_PASSWORD: "SbEmulator!Password1"
@@ -12,7 +12,7 @@ services:
 
   servicebus-emulator:
     image: mcr.microsoft.com/azure-messaging/servicebus-emulator:latest
-    container_name: sbx-emulator
+    container_name: busmender-emulator
     depends_on:
       - sqledge
     ports:

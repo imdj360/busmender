@@ -8,7 +8,7 @@ shareable extern service KeychainNative {
 }
 
 /// What the saved connections are filed under in the Keychain.
-pub const KEYCHAIN_SERVICE: str = "Blood SBX"
+pub const KEYCHAIN_SERVICE: str = "BusMender"
 
 const BUFFER_SIZE: u64 = 64 * 1024
 

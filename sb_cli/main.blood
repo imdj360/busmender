@@ -1,10 +1,10 @@
 namespace sb_cli
 
 const HELP: str = """
-    sbx reads Azure Service Bus from the command line, replays dead letters, sends messages and
+    busmender reads Azure Service Bus from the command line, replays dead letters, sends messages and
     manages filters.
 
-    Usage: sbx <command> [options]
+    Usage: busmender <command> [options]
 
     Commands:
       list                 Queues, topics and subscriptions
@@ -21,13 +21,13 @@ const HELP: str = """
       mcp                  Let an AI assistant use list, peek and reasons (MCP over standard input)
                            --allow-changes also lets it replay dead letters and send
 
-    Where to read from (default: the connection string in SBX_CONNECTION_STRING):
+    Where to read from (default: the connection string in BUSMENDER_CONNECTION_STRING):
       --saved <name>       A connection saved in the macOS Keychain
       --emulator           Microsoft's local emulator, described by emulator/Config.json
       --demo               Sample data, no network
 
-    SBX_CONNECTION_STRING can also be the address of a namespace, such as
-    myns.servicebus.windows.net or myns.servicebus.windows.net/orders. sbx then uses
+    BUSMENDER_CONNECTION_STRING can also be the address of a namespace, such as
+    myns.servicebus.windows.net or myns.servicebus.windows.net/orders. busmender then uses
     the account that you signed in with through 'az login'.
 
     Options:
@@ -73,9 +73,9 @@ pub fn main() -> u8 {
                         .Demo => sb_core.ConnectionConfig.demo()
                         .Emulator => sb_core.ConnectionConfig.emulator("emulator/Config.json")
                         .Environment => {
-                            let conn = std.sys.Env.var("SBX_CONNECTION_STRING") ?? ""
+                            let conn = std.sys.Env.var("BUSMENDER_CONNECTION_STRING") ?? ""
                             if conn.is_empty() {
-                                fail UsageError { detail: "no connection: set SBX_CONNECTION_STRING, or use --saved, --emulator or --demo" }
+                                fail UsageError { detail: "no connection: set BUSMENDER_CONNECTION_STRING, or use --saved, --emulator or --demo" }
                             }
                             sb_core.parse_connection_string(conn) catch { e => fail failed(e) }
                         }
@@ -118,27 +118,27 @@ pub fn main() -> u8 {
             if out.failed { 1u8 } else { 0u8 }
         } catch {
             UsageError { detail } => {
-                std.sys.Stdio.eprintln("sbx: ${printable(detail)}\nRun 'sbx help' for the commands and options.")
+                std.sys.Stdio.eprintln("busmender: ${printable(detail)}\nRun 'busmender help' for the commands and options.")
                 2u8
             }
             CommandFailed { detail } => {
-                std.sys.Stdio.eprintln("sbx: ${printable(detail)}")
+                std.sys.Stdio.eprintln("busmender: ${printable(detail)}")
                 1u8
             }
             sb_vault.VaultError { detail } => {
-                std.sys.Stdio.eprintln("sbx: Keychain: ${printable(detail)}")
+                std.sys.Stdio.eprintln("busmender: Keychain: ${printable(detail)}")
                 1u8
             }
             mcp.Error { message, .. } => {
-                std.sys.Stdio.eprintln("sbx: MCP: ${printable(message)}")
+                std.sys.Stdio.eprintln("busmender: MCP: ${printable(message)}")
                 1u8
             }
             mcp.stdio.Error { message, .. } => {
-                std.sys.Stdio.eprintln("sbx: MCP: ${printable(message)}")
+                std.sys.Stdio.eprintln("busmender: MCP: ${printable(message)}")
                 1u8
             }
             std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("sbx: could not read the input or write the output: $kind")
+                std.sys.Stdio.eprintln("busmender: could not read the input or write the output: $kind")
                 1u8
             }
         }

@@ -73,10 +73,10 @@ priv fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) {
     v.row("toolbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(52.0), gap: 12.0, align: .Center, style: bar_st }) { mut v =>
         v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
             v.row("logo_pill", ui.Box { w: .Hug, h: .Hug, style: logo_st }) { mut v =>
-                v.text("logo", "SBX", text_style(mut v, ui.Color.from_rgb(0xFFFFFF, 1.0), font_bold(12.0)))
+                v.text("logo", "BM", text_style(mut v, ui.Color.from_rgb(0xFFFFFF, 1.0), font_bold(12.0)))
             }
             v.col("brand_titles", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
-                v.text("app_title", "Blood SBX", title_st)
+                v.text("app_title", "BusMender", title_st)
                 v.text("app_sub", "Azure Service Bus Explorer", sub_st)
             }
         }

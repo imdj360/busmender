@@ -85,12 +85,12 @@ fn AppState.new_rule(mut s: AppState) {
 fn AppState.edit_rule(mut s: AppState, name: str) {
     for r in s.rules.rules {
         if r.name != name { continue }
-        let fixed = if r.fixed.is_empty() { "" } else { "Blood SBX cannot change this filter without losing something: ${r.fixed}." }
+        let fixed = if r.fixed.is_empty() { "" } else { "BusMender cannot change this filter without losing something: ${r.fixed}." }
         let uses_match = false
         if r.filter is .Match { conditions } {
             uses_match = true
             if fixed.is_empty() && !sb_core.is_typeable(conditions) {
-                fixed = "A condition has characters that cannot be typed here. Change it with 'sbx change-filter'."
+                fixed = "A condition has characters that cannot be typed here. Change it with 'busmender change-filter'."
             }
         }
         s.rules.error = ""

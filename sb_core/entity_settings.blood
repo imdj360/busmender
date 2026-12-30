@@ -12,7 +12,7 @@ const FOREVER: str = "P10675199DT2H48M5.4775807S"
 const MAX_DAYS: u64 = 10_675_198
 const MANAGEMENT_NS: str = "http://schemas.microsoft.com/netservices/2010/10/servicebus/connect"
 
-/// The settings that Blood SBX shows, in the order that Azure expects them.
+/// The settings that BusMender shows, in the order that Azure expects them.
 priv fn known_settings(kind: EntityKind) -> Vec<str> {
     match kind {
         .Queue => ["LockDuration", "RequiresDuplicateDetection", "RequiresSession", "DefaultMessageTimeToLive", "DeadLetteringOnMessageExpiration", "MaxDeliveryCount"]
@@ -92,7 +92,7 @@ fn setting_text(entry: str, name: str) -> str {
     entry[from..to].clone()
 }
 
-/// The settings that Blood SBX shows, as far as `entry` has them.
+/// The settings that BusMender shows, as far as `entry` has them.
 pub fn parse_settings(entry: str) -> Vec<EntitySetting> {
     let out: Vec<EntitySetting> = []
     for name in known_settings(.Queue) {
@@ -102,7 +102,7 @@ pub fn parse_settings(entry: str) -> Vec<EntitySetting> {
 }
 
 /// Azure replaces the whole description on an update, so `entry` must be what it returned:
-/// everything except `changes` is sent back unchanged, including settings unknown to Blood SBX.
+/// everything except `changes` is sent back unchanged, including settings unknown to BusMender.
 pub fn change_settings(entry: str, changes: Vec<EntitySetting>) -> str fails { SbError } {
     let out = entry.clone()
     for c in changes {

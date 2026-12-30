@@ -610,7 +610,7 @@ static void sb_reply_address(char *out, size_t cap, const char *kind) {
     snprintf(out, cap, "%s-reply-%ld-%llu", kind, (long)getpid(), (unsigned long long)atomic_fetch_add(&next, 1));
 }
 
-// A token that Blood SBX signed says so; any other one came from Microsoft Entra.
+// A token that BusMender signed says so; any other one came from Microsoft Entra.
 static const char *sb_token_type(const char *token) {
     return strncmp(token, "SharedAccessSignature ", 22) == 0 ? "servicebus.windows.net:sastoken" : "jwt";
 }

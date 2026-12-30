@@ -16,7 +16,7 @@ test "a message can be sent later" {
         provide { sb_core.MemRead(demo_store()), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
             let out = change("send orders --body hi --id m1 --at 2h")?
             assert out.text.starts_with("Scheduled message #1001 on orders for ") && out.text.ends_with("Z.")
-            assert out.note == "To cancel it before then: sbx cancel orders --seq 1001 --yes"
+            assert out.note == "To cancel it before then: busmender cancel orders --seq 1001 --yes"
             assert b.copied_message().contains("id=m1\n") && b.scheduled() == 1
             let json = change("send orders --body hi --at 1d --json")?
             assert json.text.contains("\"sequenceNumber\": 1002") && json.text.contains("\"scheduledForUtc\": \"")

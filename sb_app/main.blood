@@ -14,7 +14,7 @@ pub fn main() -> u8 {
         let headless = false
 
         // Arguments are visible to every user of the computer; environment variables are not.
-        let conn = std.sys.Env.var("SBX_CONNECTION_STRING") ?? ""
+        let conn = std.sys.Env.var("BUSMENDER_CONNECTION_STRING") ?? ""
         let i: u64 = 0
         while i < args.len() {
             match args[i] {
@@ -54,7 +54,7 @@ pub fn main() -> u8 {
         let state = AppState.initial(cfg, read_only, proton_ver)
 
         if headless {
-            return ui.app.run("Blood SBX — Azure Service Bus Explorer", 1280.0, 800.0, move state, draw_app, apply_msg)
+            return ui.app.run("BusMender — Azure Service Bus Explorer", 1280.0, 800.0, move state, draw_app, apply_msg)
         }
 
         let jobs = std.sync.Channel.new<sb_client.LiveJob>(0)
@@ -116,7 +116,7 @@ priv fn run_window(
             mut state,
             { st, mut shell =>
                 let _ = st.read_only
-                shell.window(.Main, "Blood SBX — Azure Service Bus Explorer", 1280.0, 800.0)
+                shell.window(.Main, "BusMender — Azure Service Bus Explorer", 1280.0, 800.0)
                 shell.on_close(.Quit)
             },
             { _wid, st, mut v => draw_app(st, mut v) },
