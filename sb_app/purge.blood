@@ -21,7 +21,7 @@ pub fn Purge.is_confirmed(p: Purge) -> bool {
 /// Fixes which entity to purge and opens the dialog that asks for its name.
 fn AppState.ask_purge(mut s: AppState) {
     if s.read_only {
-        s.block_purge("Blocked by Safe Read-Only Mode")
+        s.block_purge(READ_ONLY_NOTE)
         return
     }
     if !s.sub_queue.is_dlq() || s.selected_entity.is_empty() || s.write_must_wait() { return }
@@ -36,7 +36,7 @@ fn AppState.ask_purge(mut s: AppState) {
 fn AppState.start_purge(mut s: AppState) {
     if s.read_only {
         s.modal = .None
-        s.block_purge("Blocked by Safe Read-Only Mode")
+        s.block_purge(READ_ONLY_NOTE)
         return
     }
     if !s.purge.is_confirmed() || s.write_must_wait() { return }

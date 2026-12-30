@@ -10,7 +10,7 @@ pub fn AppState.selected_scheduled(s: AppState) -> Option<sb_core.ServiceBusMess
 fn AppState.ask_cancel_scheduled(mut s: AppState) {
     if s.selected_scheduled() is .None { return }
     if s.read_only {
-        s.status_text = "Blocked by Safe Read-Only Mode"
+        s.status_text = READ_ONLY_NOTE
         s.status_is_error = true
         return
     }
@@ -20,7 +20,7 @@ fn AppState.ask_cancel_scheduled(mut s: AppState) {
 fn AppState.start_cancel(mut s: AppState, entity: str, seq: u64) {
     s.modal = .None
     if s.read_only {
-        s.status_text = "Blocked by Safe Read-Only Mode"
+        s.status_text = READ_ONLY_NOTE
         s.status_is_error = true
         return
     }

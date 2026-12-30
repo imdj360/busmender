@@ -108,6 +108,7 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 
 - **Browse** queues, topics and subscriptions, with message counts from Azure.
 - **Peek** at active and dead-lettered messages without locking them, 50 at a time, and filter them by ID, body, reason or property.
+- **Use the keyboard**: ↑ and ↓ move through the messages, ⌘F searches them, ⌘R refreshes, and Escape closes a dialog.
 - **Group** dead letters by reason, most common first. Click a reason to hide or show its messages. The counts cover the messages that are loaded, not the whole queue.
 - **Export** one message, a group or everything shown as JSON to your Downloads folder. Bodies are kept exactly as sent, and property values are written as text. Binary bodies are Base64.
 - **Send** a message, including to queues that require a session ID.

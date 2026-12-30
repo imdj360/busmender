@@ -106,7 +106,7 @@ priv fn AppState.apply_read(mut s: AppState, r: sb_client.ReadResult) {
         s.selected_entity = r.entity.clone()
         if r.error.is_empty() && s.open_filled_tab() {
             s.request_read(.Peek)
-            s.status_text = "Peeking ${s.selected_entity} (${s.sub_queue.label()})..."
+            s.status_text = "Loading messages of ${s.selected_entity}…"
             s.status_is_error = false
             return
         }
@@ -133,7 +133,7 @@ priv fn AppState.apply_read(mut s: AppState, r: sb_client.ReadResult) {
     s.status_text = if r.request.list_entities {
         "Connected to ${s.config.display_target()} — ${s.entities.len()} entities"
     } else {
-        "Peeked ${s.messages.len()} messages from ${s.selected_entity} (${s.sub_queue.label()})"
+        s.loaded_note()
     }
 }
 

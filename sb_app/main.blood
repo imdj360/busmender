@@ -61,6 +61,7 @@ pub fn main() -> u8 {
             return ui.app.run("BusMender — Azure Service Bus Explorer", 1280.0, 800.0, move state, draw_app, apply_msg)
         }
 
+        if state.config.mode == .Demo { state.modal = .Welcome }
         let jobs = std.sync.Channel.new<sb_client.LiveJob>(0)
         let results = std.sync.Channel.new<sb_client.LiveResult>(0)
         let vault_jobs = std.sync.Channel.new<sb_vault.VaultJob>(0)
@@ -133,6 +134,13 @@ priv fn run_window(
             { _wid, st, mut v => draw_app(st, mut v) },
             apply_msg,
         )
+        if state.reveal_pending && r.find_slot(.Main) is .Some(ix) {
+            if r.take_slot(ix) is .Some(slot) {
+                reveal_selected(mut slot.session.scene, mut state)
+                r.restore_slot(ix, move slot)
+            }
+            r.invalidate(.Main)
+        }
         if state.wants_zoom(std.time.wall_ns()) { WindowNative.title_double_click() }
         let saved = state.save_export(export_dir)
         let connections = state.pump_vault(vault_jobs, vault_results)

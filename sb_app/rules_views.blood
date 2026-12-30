@@ -10,6 +10,7 @@ fn draw_rules_modal(s: AppState, mut v: ui.View<Msg>) {
     let note_st = text_style(mut v, col_text_muted(), font_regular(12.0))
     let d = s.rules
     v.col("rul_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
         v.col("rul_card", ui.Box { w: ui.Sizing.fixed(640.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             if d.form is .Some(form) {
                 draw_rule_form(s, form, mut v)
@@ -28,7 +29,7 @@ fn draw_rules_modal(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
                 if !d.error.is_empty() { v.text("rul_error", d.error, text_style(mut v, col_red(), font_regular(12.0))) }
-                if s.read_only { v.text("rul_ro", "Read-Only Mode is ON, so nothing can be changed.", note_st) }
+                if s.read_only { v.text("rul_ro", "Read-Only is on, so nothing can be changed.", note_st) }
                 v.row("rul_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                     v.button_styled("rul_new", "+ New Filter", btn_primary_style(mut v, s.can_change_rules()), .NewRule)
                     v.spacer("rul_sp", .Fill, .Hug)
@@ -87,7 +88,7 @@ priv fn draw_rule_form(s: AppState, f: RuleForm, mut v: ui.View<Msg>) {
     draw_rule_field(mut v, FieldLabel { label: "Change matching messages", hint: "optional, such as SET priority = 'high'" }, f.action, .Action)
     if !f.fixed.is_empty() { v.text("rf_fixed", f.fixed, text_style(mut v, col_amber(), font_regular(12.0))) }
     if !s.rules.error.is_empty() { v.text("rf_error", s.rules.error, text_style(mut v, col_red(), font_regular(12.0))) }
-    if s.read_only { v.text("rf_ro", "Read-Only Mode is ON, so nothing can be saved.", note_st) }
+    if s.read_only { v.text("rf_ro", "Read-Only is on, so nothing can be saved.", note_st) }
     v.row("rf_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
         v.spacer("rf_sp", .Fill, .Hug)
         v.button_styled("rf_back", "Back", btn_secondary_style(mut v), .LeaveRuleForm)
@@ -108,6 +109,7 @@ fn draw_delete_modal(s: AppState, mut v: ui.View<Msg>) {
     let warn_st = text_style(mut v, col_amber(), font_regular(12.0))
     let d = s.deletion
     v.col("del_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
         v.col("del_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             v.text("del_title", "Permanently delete ${d.path}?", text_style(mut v, col_text(), font_bold(15.0)))
             v.col("del_warn", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>

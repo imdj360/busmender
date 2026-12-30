@@ -1,0 +1,138 @@
+namespace sb_app
+
+fn press(mut scene: ui.Scene<Msg>, mut s: AppState, key: ui.KeyIn, mods: ui.Mods) {
+    scene.input_with(mut s, .Key { key, mods }, draw_app, handle_click)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+}
+
+fn long_list() -> AppState {
+    let s = demo_window()
+    s.sub_queue = .Active
+    s.messages = []
+    for i in 1..41 { s.messages.push(sb_core.ServiceBusMessage { sequence_number: i, message_id: "m$i", body: "x" }) }
+    s.selected_seq = 1
+    s
+}
+
+test "the arrow keys move through the messages" {
+    let s = long_list()
+    let scene = demo_scene(s)
+    press(mut scene, mut s, .Down, ui.Mods {})
+    assert s.selected_seq == 2
+    press(mut scene, mut s, .Up, ui.Mods {})
+    press(mut scene, mut s, .Up, ui.Mods {})
+    assert s.selected_seq == 1
+}
+
+test "the arrow keys follow the groups of dead letters and skip closed ones" {
+    let s = demo_window()
+    let scene = demo_scene(s)
+    let groups = sb_core.group_by_reason(s.messages)
+    assert s.selected_seq == groups[0].messages[0].sequence_number
+    send_msg(mut s, .ToggleReason { reason: groups[1].reason.clone() })
+    press(mut scene, mut s, .Down, ui.Mods {})
+    assert s.selected_seq == groups[2].messages[0].sequence_number
+}
+
+test "the list scrolls to the message that the arrow keys select" {
+    let s = long_list()
+    let scene = demo_scene(s)
+    for _ in 0..30 {
+        press(mut scene, mut s, .Down, ui.Mods {})
+        reveal_selected(mut scene, mut s)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    }
+    assert s.selected_seq == 31
+    let .Some(list) = scene.rect_of(message_list()) else { assert false; return }
+    let .Some(card) = scene.rect_of(message_list().index(30)) else { assert false; return }
+    assert card.y >= list.y && card.bottom() <= list.bottom()
+    for _ in 0..30 {
+        press(mut scene, mut s, .Up, ui.Mods {})
+        reveal_selected(mut scene, mut s)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    }
+    let .Some(first) = scene.rect_of(message_list().index(0)) else { assert false; return }
+    assert first.y >= list.y && first.bottom() <= list.bottom()
+}
+
+test "a dialog keeps the arrow keys from the list" {
+    let s = long_list()
+    s.modal = .Connect
+    let scene = demo_scene(s)
+    press(mut scene, mut s, .Down, ui.Mods {})
+    assert s.selected_seq == 1
+}
+
+test "Escape closes every dialog" {
+    let dialogs: Vec<ModalKind> = [
+        .Welcome, .Connect, .Send, .ReplayNewId, .ReplayGroup, .Purge
+        .Entity, .CancelScheduled, .ScheduledOnTopic, .Rules, .DeleteEntity
+    ]
+    for dialog in dialogs {
+        let s = long_list()
+        s.modal = dialog
+        let scene = demo_scene(s)
+        press(mut scene, mut s, .Escape, ui.Mods {})
+        assert s.modal == .None
+    }
+}
+
+test "Escape closes a dialog while typing in it" {
+    let s = long_list()
+    s.modal = .Connect
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, ui.Id.root().child("root").child("conn_backdrop").child("conn_card").child("cm_input"))
+    press(mut scene, mut s, .Escape, ui.Mods {})
+    assert s.modal == .None
+}
+
+test "Cmd+F goes to the message search" {
+    let s = long_list()
+    let scene = demo_scene(s)
+    press(mut scene, mut s, .Char { ch: 102 }, ui.Mods { cmd: true })
+    scene.input_with(mut s, .Commit { text: "m7" }, draw_app, handle_click)
+    assert s.message_filter == "m7"
+}
+
+test "Cmd+R refreshes" {
+    let s = live_state(1u16, "orders")
+    let scene = demo_scene(s)
+    press(mut scene, mut s, .Char { ch: 114 }, ui.Mods { cmd: true })
+    assert s.pending_read == .Refresh
+}
+
+test "a click on a greyed button says how to turn Read-Only off" {
+    let s = demo_window()
+    for msg in [Msg.OpenSendModal, .OpenEditResend, .ReplaySelected, .PurgeDlq, .NewEntity] {
+        s.status_text = ""
+        send_msg(mut s, msg.clone())
+        assert s.modal == .None
+        assert s.status_text == READ_ONLY_NOTE
+    }
+}
+
+test "the number of tries is written out" {
+    assert tries_label(0) == ""
+    assert tries_label(1) == "tried once"
+    assert tries_label(10) == "tried 10 times"
+}
+
+test "the welcome dialog opens centered over the page" {
+    assert_dialog_centered(.Welcome, "wel_backdrop", "wel_card")
+}
+
+test "the welcome dialog leads to the demo or to a connection" {
+    let s = demo_window()
+    s.modal = .Welcome
+    let scene = demo_scene(s)
+    let buttons = ui.Id.root().child("root").child("wel_backdrop").child("wel_card")
+    click_corner(mut scene, mut s, buttons.child("wel_connect"))
+    assert s.modal == .Connect
+    s.modal = .Welcome
+    let again = demo_scene(s)
+    click_corner(mut again, mut s, buttons.child("wel_demo"))
+    assert s.modal == .None && s.config.mode == .Demo
+}

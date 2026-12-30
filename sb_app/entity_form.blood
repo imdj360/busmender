@@ -52,7 +52,7 @@ pub fn AppState.can_save_entity(s: AppState) -> bool {
 
 fn AppState.new_entity(mut s: AppState) {
     if s.read_only {
-        s.status_text = "Read-Only Mode is ON — disable it to create entities"
+        s.status_text = READ_ONLY_NOTE
         s.status_is_error = true
         return
     }

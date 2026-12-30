@@ -9,6 +9,8 @@ pub enum InspectorTab {
 @derive(Copy, Eq, Hash)
 pub enum ModalKind {
     None
+    /// Greets a user who started without a connection.
+    Welcome
     Connect
     Send
     ReplayNewId
@@ -36,6 +38,9 @@ pub enum Msg {
     SelectEntity { path: str }
     SelectSubQueue { sq: sb_core.SubQueue }
     SelectMessage { seq: u64 }
+    /// Selects the next or the previous message of the list.
+    MoveSelection { down: bool }
+    FocusSearch
     ToggleReason { reason: str }
     ToggleTopic { name: str }
     SetEntityFilter { text: str }
@@ -114,6 +119,8 @@ pub struct AppState {
     selected_entity: str = "orders"
     sub_queue: sb_core.SubQueue = .DeadLetter
     selected_seq: u64 = 0
+    /// The list has yet to scroll to the message that the arrow keys selected.
+    reveal_pending: bool = false
     entity_filter: str = ""
     message_filter: str = ""
     collapsed_reasons: Vec<str> = []
@@ -170,7 +177,7 @@ pub struct AppState {
     replay_source_msg: sb_core.ServiceBusMessage = sb_core.ServiceBusMessage { sequence_number: 0 }
     /// Message ID for an unedited replay; empty keeps the original.
     replay_new_id: str = ""
-    status_text: str = "Connected to demo namespace — Safe Read-Only Mode active"
+    status_text: str = ""
     status_is_error: bool = false
     proton_version: str = "qpid-proton"
     pending_export: Option<Export> = .None
@@ -204,7 +211,7 @@ pub fn AppState.initial(cfg: sb_core.ConnectionConfig, read_only: bool, proton_v
     if s.config.mode == .Demo {
         s.reload_demo_entities()
         s.reload_demo_messages()
-        s.status_text = "Demo Mode ready — showing orders/$$DeadLetterQueue (Safe Read-Only ON)"
+        s.status_text = DEMO_NOTE
     } else {
         s.selected_entity = s.config.entity_path.clone()
         s.pending_read = .Refresh
@@ -252,6 +259,51 @@ priv fn AppState.first_on_screen(s: AppState, filtered: Vec<sb_core.ServiceBusMe
         if !s.is_collapsed(g.reason) { return g.messages[0].sequence_number }
     }
     0
+}
+
+const READ_ONLY_NOTE: str = "Read-Only is on. To make changes, click “Read-Only ON” at the top right."
+const DEMO_NOTE: str = "Demo with sample data. Nothing here touches Azure."
+
+fn AppState.loaded_note(s: AppState) -> str {
+    "Loaded ${s.messages.len()} messages of ${s.selected_entity}"
+}
+
+/// Where a message card sits in the list, which also holds the headings of the reasons.
+@derive(Copy)
+struct ListedMessage {
+    index: u64
+    seq: u64
+}
+
+fn AppState.listed_messages(s: AppState) -> Vec<ListedMessage> {
+    let listed: Vec<ListedMessage> = []
+    let filtered = sb_core.filter_messages(s.messages, s.message_filter)
+    if !s.sub_queue.is_dlq() {
+        for i in 0..filtered.len() { listed.push(ListedMessage { index: i, seq: filtered[i].sequence_number }) }
+        return listed
+    }
+    let index: u64 = 0
+    for g in sb_core.group_by_reason(filtered) {
+        index += 1
+        if s.is_collapsed(g.reason) { continue }
+        for m in g.messages {
+            listed.push(ListedMessage { index, seq: m.sequence_number })
+            index += 1
+        }
+    }
+    listed
+}
+
+priv fn AppState.move_selection(mut s: AppState, down: bool) {
+    let listed = s.listed_messages()
+    if listed.is_empty() { return }
+    let to: u64 = 0
+    for i in 0..listed.len() {
+        if listed[i].seq != s.selected_seq { continue }
+        to = if down { if i + 1 < listed.len() { i + 1 } else { i } } else if i > 0 { i - 1 } else { 0 }
+    }
+    s.selected_seq = listed[to].seq
+    s.reveal_pending = true
 }
 
 /// What to say in place of the messages when there are none to show.
@@ -474,12 +526,12 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.collapsed_reasons = []
             if s.config.mode == .Demo {
                 s.reload_demo_messages()
-                s.status_text = "Peeked ${s.messages.len()} messages from $path (${s.sub_queue.label()})"
+                s.status_text = s.loaded_note()
                 s.status_is_error = false
             } else {
                 s.leave_view()
                 s.request_read(.Peek)
-                s.status_text = "Peeking $path..."
+                s.status_text = "Loading messages of ${s.selected_entity}…"
             }
         }
         .SelectSubQueue { sq } => {
@@ -487,17 +539,19 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.selected_seq = 0
             if s.config.mode == .Demo {
                 s.reload_demo_messages()
-                s.status_text = "Viewing ${s.selected_entity} — ${sq.label()} (${s.messages.len()})"
+                s.status_text = s.loaded_note()
                 s.status_is_error = false
             } else {
                 s.leave_view()
                 s.request_read(.Peek)
-                s.status_text = "Peeking ${s.selected_entity} (${sq.label()})..."
+                s.status_text = "Loading messages of ${s.selected_entity}…"
             }
         }
         .SelectMessage { seq } => {
             s.selected_seq = seq
         }
+        .MoveSelection { down } => { s.move_selection(down) }
+        .FocusSearch => { cmds.focus(message_pane_id().child("msg_search")) }
         .ToggleReason { reason } => {
             if s.is_collapsed(reason) {
                 let kept: Vec<str> = []
@@ -534,9 +588,9 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.read_only {
                 s.stop_group()
                 s.stop_purge()
-                s.status_text = "Safe Read-Only Mode ENABLED — write actions locked"
+                s.status_text = "Read-Only is on. Nothing can be changed."
             } else {
-                s.status_text = "Write Mode unlocked — Send, Replay & Purge enabled"
+                s.status_text = "Changes are allowed: you can send, replay and delete."
             }
             s.status_is_error = false
         }
@@ -572,7 +626,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.modal = .None
             s.reload_demo_entities()
             s.reload_demo_messages()
-            s.status_text = "Switched to Demo Mode (Safe Read-Only ON)"
+            s.status_text = DEMO_NOTE
             s.status_is_error = false
         }
         .ConnectEmulator => {
@@ -588,7 +642,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ConnectCloud => { s.submit_connection() }
         .OpenSendModal => {
             if s.read_only {
-                s.status_text = "Read-Only Mode is ON — disable it to send messages"
+                s.status_text = READ_ONLY_NOTE
                 s.status_is_error = true
                 return
             }
@@ -606,7 +660,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .OpenEditResend => {
             if s.read_only {
-                s.status_text = "Read-Only Mode is ON — disable it to edit & resend"
+                s.status_text = READ_ONLY_NOTE
                 s.status_is_error = true
                 return
             }
@@ -633,7 +687,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .CancelOnTopic => { s.start_cancel(s.scheduled_topic.clone(), s.scheduled_seq) }
         .SubmitSend => {
             if s.read_only {
-                s.status_text = "Blocked by Safe Read-Only Mode"
+                s.status_text = READ_ONLY_NOTE
                 s.status_is_error = true
                 s.modal = .None
                 return
@@ -689,7 +743,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .ReplaySelected => {
             if s.read_only {
-                s.status_text = "Blocked by Safe Read-Only Mode"
+                s.status_text = READ_ONLY_NOTE
                 s.status_is_error = true
                 return
             }
@@ -706,7 +760,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .ConfirmReplayNewId => {
             if s.read_only {
-                s.status_text = "Blocked by Safe Read-Only Mode"
+                s.status_text = READ_ONLY_NOTE
                 s.status_is_error = true
                 s.modal = .None
                 return
@@ -724,7 +778,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ConfirmReplayGroup => {
             s.modal = .None
             if s.read_only {
-                s.status_text = "Blocked by Safe Read-Only Mode"
+                s.status_text = READ_ONLY_NOTE
                 s.status_is_error = true
                 return
             }

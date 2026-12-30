@@ -24,6 +24,7 @@ fn draw_cancel_scheduled_modal(s: AppState, mut v: ui.View<Msg>) {
     let title_st = text_style(mut v, col_text(), font_bold(15.0))
     let warn_st = text_style(mut v, col_amber(), font_regular(12.0))
     v.col("csm_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
         v.col("csm_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             v.text("csm_title", "Cancel scheduled message #${s.selected_seq}?", title_st)
             v.col("csm_warn", ui.Box { w: .Fill, h: .Hug, style: warning_box_style(mut v) }) { mut v =>
@@ -43,6 +44,7 @@ fn draw_scheduled_on_topic_modal(s: AppState, mut v: ui.View<Msg>) {
     let title_st = text_style(mut v, col_text(), font_bold(15.0))
     let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
     v.col("sot_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
         v.col("sot_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             v.text("sot_title", "Scheduled as #${s.scheduled_seq} on ${s.scheduled_topic}", title_st)
             v.text("sot_txt", "Keep this number if you may want to cancel the message. A topic does not list what is scheduled on it. To cancel it later:", sub_st)

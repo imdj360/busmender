@@ -28,7 +28,7 @@ pub struct GroupReplay {
 /// Fixes which messages a group replay covers and opens the dialog that asks whether to start.
 fn AppState.prepare_group(mut s: AppState, reason: str) {
     if s.read_only {
-        s.status_text = "Blocked by Safe Read-Only Mode"
+        s.status_text = READ_ONLY_NOTE
         s.status_is_error = true
         return
     }
