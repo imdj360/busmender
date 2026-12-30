@@ -19,5 +19,8 @@ Package {
             c_flags: ["-I/opt/homebrew/include"]
             ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
         }
+        linux: Link {
+            ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+        }
     }
 }

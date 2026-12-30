@@ -1,0 +1,100 @@
+namespace sb_app
+
+/// 2026-12-30T22:00:00Z
+const TEST_NOW: i64 = 1_798_668_000
+
+fn AppState.schedule_from_dialog(mut s: AppState, at: str) {
+    s.clock_secs = TEST_NOW
+    send_msg(mut s, .OpenSendModal)
+    send_msg(mut s, .SetSendAt { text: at.clone() })
+    send_msg(mut s, .SubmitSend)
+}
+
+fn demo_state(entity: str) -> AppState {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), false, "test")
+    send_msg(mut s, .SelectSubQueue { sq: .Active })
+    send_msg(mut s, .SelectEntity { path: entity.clone() })
+    s
+}
+
+test "a message can be scheduled from the send dialog" {
+    let s = live_state(1u16, "orders")
+    s.schedule_from_dialog("2h")
+    let w = s.take_write()
+    assert w.kind == .Send && w.due_ms == 1_798_675_200_000
+    w.seq = 505
+    s.finish_write(w, "")
+    assert s.status_text == "Scheduled #505 on orders for 2026-12-31T00:00:00Z" && !s.status_is_error
+    assert s.modal == .None
+}
+
+test "a time that is not clear keeps the dialog open" {
+    let s = live_state(1u16, "orders")
+    s.schedule_from_dialog("tomorrow")
+    assert s.modal == .Send && s.status_is_error && s.pending_write is .None
+    send_msg(mut s, .SetSendAt { text: " " })
+    send_msg(mut s, .SubmitSend)
+    assert s.take_write().due_ms == 0
+}
+
+test "the next new message is not scheduled by accident" {
+    let s = live_state(1u16, "orders")
+    s.schedule_from_dialog("2h")
+    let _ = s.take_write()
+    s.write_running = false
+    send_msg(mut s, .OpenSendModal)
+    assert s.send_at == ""
+}
+
+test "the number of a message scheduled on a topic stays on screen" {
+    let s = live_state(1u16, "order-events/Subscriptions/billing-sub")
+    s.schedule_from_dialog("1d")
+    let w = s.take_write()
+    assert w.target == "order-events"
+    w.seq = 9
+    s.entities = [sb_core.EntityInfo { kind: .Topic, name: "order-events", path: "order-events" }]
+    s.finish_write(w, "")
+    assert s.modal == .ScheduledOnTopic
+    assert s.scheduled_seq == 9 && s.scheduled_topic == "order-events"
+    send_msg(mut s, .CancelOnTopic)
+    let c = s.take_write()
+    assert c.kind == .Cancel && c.target == "order-events" && c.seq == 9
+}
+
+test "a scheduled message is cancelled after a question" {
+    let s = active_state("orders", .Text)
+    send_msg(mut s, .AskCancelScheduled)
+    assert s.modal == .None
+    s.messages[0].scheduled_for_utc = "2026-12-31T08:00:00Z"
+    send_msg(mut s, .AskCancelScheduled)
+    assert s.modal == .CancelScheduled && s.pending_write is .None
+    send_msg(mut s, .ConfirmCancelScheduled)
+    let w = s.take_write()
+    assert w.kind == .Cancel && w.target == "orders" && w.seq == 7
+    s.finish_write(w, "it was sent")
+    assert s.status_is_error && s.status_text.contains("it was sent")
+}
+
+test "read-only mode blocks cancelling" {
+    let s = active_state("orders", .Text)
+    s.messages[0].scheduled_for_utc = "2026-12-31T08:00:00Z"
+    send_msg(mut s, .AskCancelScheduled)
+    s.read_only = true
+    send_msg(mut s, .ConfirmCancelScheduled)
+    assert s.pending_write is .None && s.status_is_error
+}
+
+test "the demo schedules and cancels" {
+    let s = demo_state("orders")
+    let before = s.messages.len()
+    s.schedule_from_dialog("2h")
+    assert !s.status_is_error && s.messages.len() == before + 1
+    let last = s.messages[before].clone()
+    assert last.scheduled_for_utc == "2026-12-31T00:00:00Z"
+    let .Some(info) = s.selected_entity_info() else { assert false; return }
+    assert info.active_count + info.scheduled_count == before + 1 && info.scheduled_count == 2
+    send_msg(mut s, .SelectMessage { seq: last.sequence_number })
+    send_msg(mut s, .AskCancelScheduled)
+    send_msg(mut s, .ConfirmCancelScheduled)
+    assert s.messages.len() == before && !s.status_is_error
+}

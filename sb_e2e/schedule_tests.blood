@@ -1,0 +1,25 @@
+namespace sb_e2e
+
+test "a message scheduled in the window can be cancelled there" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let s = live_state(b.port, "orders")
+        s.clock_secs = 1_798_668_000
+        send_msg(mut s, .OpenSendModal)
+        send_msg(mut s, .SetSendAt { text: "2h" })
+        send_msg(mut s, .SubmitSend)
+        run_pending(mut s)
+        assert s.status_text.contains("Scheduled #1001 on orders") && b.scheduled() == 1
+        s.sub_queue = .Active
+        s.messages = [sb_core.ServiceBusMessage { sequence_number: 1001, scheduled_for_utc: "2026-12-31T00:00:00Z" }]
+        s.selected_seq = 1001
+        for reason in ["", "already sent or cancelled"] {
+            send_msg(mut s, .AskCancelScheduled)
+            send_msg(mut s, .ConfirmCancelScheduled)
+            run_pending(mut s)
+            assert s.status_is_error == !reason.is_empty() && s.status_text.contains(reason)
+            assert b.scheduled() == 0
+        }
+    }
+}

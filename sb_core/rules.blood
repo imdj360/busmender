@@ -1,0 +1,274 @@
+namespace sb_core
+
+/// Which messages of the topic a rule lets into the subscription.
+@derive(Eq)
+pub enum RuleFilter {
+    Sql { expression: str }
+    /// Azure's correlation filter: every condition must match exactly. The message's own fields are
+    /// written as `sys.Label`, and other keys are application properties.
+    Match { conditions: Vec<MessageProp> }
+    Other { kind: str }
+}
+
+/// A named filter of a subscription.
+@derive(Eq)
+pub struct SubscriptionRule {
+    name: str
+    filter: RuleFilter
+    /// SQL that changes the matching messages; empty for none.
+    action: str = ""
+    /// Why Blood SBX cannot write this rule again without losing something; empty when it can.
+    fixed: str = ""
+}
+
+/// The message fields that a match filter can check, in the order that Azure expects them.
+const MATCH_FIELDS: [str; 8] = ["CorrelationId", "MessageId", "To", "ReplyTo", "Label", "SessionId", "ReplyToSessionId", "ContentType"]
+
+pub fn SubscriptionRule.can_change(r: SubscriptionRule) -> bool { r.fixed.is_empty() }
+
+pub fn RuleFilter.text(f: RuleFilter) -> str {
+    match f {
+        .Sql { expression } => expression.clone()
+        .Match { conditions } => match_text(conditions)
+        .Other { kind } => "($kind)"
+    }
+}
+
+pub fn RuleFilter.kind_name(f: RuleFilter) -> str {
+    match f {
+        .Sql { .. } => "SQL"
+        .Match { .. } => "Match"
+        .Other { .. } => "Other"
+    }
+}
+
+pub fn match_text(conditions: Vec<MessageProp>) -> str {
+    let out = ""
+    for c in conditions { out.push(if out.is_empty() { "${c.key}=${c.value}" } else { ", ${c.key}=${c.value}" }) }
+    out
+}
+
+/// Reads conditions such as `sys.Label=OrderCreated, tenant=acme`.
+pub fn parse_match(text: str) -> Vec<MessageProp> fails { SbError } {
+    let out: Vec<MessageProp> = []
+    for part in text.split(",") { out.push(parse_condition(part)?) }
+    check_conditions(out)?
+    out
+}
+
+/// Reads one condition, whose value may contain commas.
+pub fn parse_condition(text: str) -> MessageProp fails { SbError } {
+    let at = text.find("=") catch { NotFound => fail SbError.InvalidRule { reason: "a condition looks like key=value" } }
+    let key = text[0..at].trim()
+    let value = text[at + 1..].trim()
+    if key.is_empty() || value.is_empty() { fail SbError.InvalidRule { reason: "a condition looks like key=value" } }
+    if !std.text.ascii_lower_str(key).starts_with("sys.") { return MessageProp { key, value } }
+    let field = key[4..].clone()
+    // Azure's own name for what most tools call the subject.
+    if std.text.eq_ignore_ascii_case(field, "Subject") { field = "Label" }
+    for known in MATCH_FIELDS {
+        if std.text.eq_ignore_ascii_case(field, known) { return MessageProp { key: "sys.$known", value } }
+    }
+    fail SbError.InvalidRule { reason: "$key is not a message field; the fields are ${fields_text()}" }
+}
+
+priv fn fields_text() -> str {
+    let out = ""
+    for f in MATCH_FIELDS { out.push(if out.is_empty() { "sys.$f" } else { ", sys.$f" }) }
+    out
+}
+
+pub fn check_conditions(conditions: Vec<MessageProp>) fails { SbError } {
+    if conditions.is_empty() { fail SbError.InvalidRule { reason: "it needs at least one condition" } }
+    for i in 0..conditions.len() {
+        for j in 0..i {
+            if conditions[i].key == conditions[j].key { fail SbError.InvalidRule { reason: "${conditions[i].key} is given twice" } }
+        }
+    }
+}
+
+/// Whether `parse_match` reads the text of `conditions` back as the same conditions.
+pub fn is_typeable(conditions: Vec<MessageProp>) -> bool {
+    if (try parse_match(match_text(conditions))) is .Ok(read) { return read == conditions }
+    false
+}
+
+/// Whether `name` can name a rule, and is safe to use in a URL.
+pub fn is_rule_name(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && has_only(name, "._-$$")
+}
+
+/// What the user should know about `rules` together; empty when there is nothing.
+pub fn rules_note(rules: Vec<SubscriptionRule>) -> str {
+    if rules.is_empty() { return "Without a filter, this subscription receives no messages." }
+    if rules.len() == 1 { return "" }
+    for r in rules {
+        if r.filter is .Sql { expression } && expression.replace(" ", "") == "1=1" {
+            return "'${r.name}' matches every message, so the other filters do not narrow anything. Delete it if they should."
+        }
+    }
+    ""
+}
+
+/// The rules in the management API's answer. Azure escapes what users enter, so their text cannot
+/// be mistaken for markup.
+pub fn parse_rules(feed: str) -> Vec<SubscriptionRule> {
+    let out: Vec<SubscriptionRule> = []
+    for part in feed.split("<RuleDescription") {
+        let entry = part.clone()
+        let name = setting_value(entry, "Name") ?? ""
+        if name.is_empty() { continue }
+        let (kind, inner) = typed_element(entry, "Filter")
+        let (action_kind, action) = typed_element(entry, "Action")
+        let fixed = if has_parameters(inner) || has_parameters(action) { "it has parameters" } else { "" }
+        let filter = match kind {
+            "SqlFilter" | "TrueFilter" | "FalseFilter" => RuleFilter.Sql { expression: setting_value(inner, "SqlExpression") ?? "" }
+            "CorrelationFilter" => {
+                let (conditions, problem) = parse_conditions(inner)
+                fixed = problem
+                RuleFilter.Match { conditions }
+            }
+            _ => {
+                fixed = "its type is not known"
+                RuleFilter.Other { kind }
+            }
+        }
+        if !action_kind.is_empty() && action_kind != "EmptyRuleAction" && action_kind != "SqlRuleAction" { fixed = "the type of its action is not known" }
+        out.push(SubscriptionRule { name, filter, action: setting_value(action, "SqlExpression") ?? "", fixed })
+    }
+    out
+}
+
+priv fn has_parameters(inner: str) -> bool { inner.contains("<Parameters>") }
+
+/// The type and the content of `<tag i:type="…">` in `entry`.
+priv fn typed_element(entry: str, tag: str) -> (str, str) {
+    let at = entry.find("<$tag ") catch { NotFound => return ("", "") }
+    let rest = entry[at..].clone()
+    let end = rest.find(">") catch { NotFound => return ("", "") }
+    let head = rest[0..end].clone()
+    let kind = attribute_type(head)
+    if head.ends_with("/") { return (kind, "") }
+    let close = rest.find("</$tag>") catch { NotFound => return (kind, "") }
+    (kind, rest[end + 1..close].clone())
+}
+
+/// `string` for `<Value i:type="d6p1:string" …`.
+priv fn attribute_type(head: str) -> str {
+    let at = head.find(":type=\"") catch { NotFound => return "" }
+    let value = head[at + 7..].clone()
+    let end = value.find("\"") catch { NotFound => return "" }
+    let kind = value[0..end].clone()
+    let colon = kind.find(":") catch { NotFound => return kind }
+    kind[colon + 1..].clone()
+}
+
+/// The conditions of a correlation filter, and why they cannot be written again, if they cannot.
+priv fn parse_conditions(inner: str) -> (Vec<MessageProp>, str) {
+    let out: Vec<MessageProp> = []
+    let problem = ""
+    let fields = inner[0..inner.find("<Properties>") ?? inner.len()].clone()
+    let props = setting_text(inner, "Properties")
+    for f in MATCH_FIELDS {
+        if setting_value(fields, f) is .Some(value) { out.push(MessageProp { key: "sys.$f", value }) }
+    }
+    for part in props.split("<KeyValueOfstringanyType>") {
+        let entry = part.clone()
+        let .Some(key) = setting_value(entry, "Key") else { continue }
+        let (kind, raw) = typed_element(entry, "Value")
+        if kind != "string" { problem = "the value of $key is not text ($kind)" }
+        out.push(MessageProp { key, value: decoded(raw) })
+    }
+    (out, problem)
+}
+
+/// The content of a new or replaced rule.
+pub fn rule_entry(r: SubscriptionRule) -> str fails { SbError } {
+    if !r.can_change() { fail SbError.InvalidRule { reason: "Blood SBX cannot change '${r.name}': ${r.fixed}" } }
+    let filter = match r.filter {
+        .Sql { expression } => {
+            if expression.trim().is_empty() { fail SbError.InvalidRule { reason: "the SQL expression is empty" } }
+            "<Filter i:type=\"SqlFilter\"><SqlExpression>${escaped(expression)}</SqlExpression></Filter>"
+        }
+        .Match { conditions } => {
+            check_conditions(conditions)?
+            "<Filter i:type=\"CorrelationFilter\">${conditions_xml(conditions)}</Filter>"
+        }
+        .Other { kind } => fail SbError.InvalidRule { reason: "$kind is not a filter that Blood SBX can write" }
+    }
+    let action = if r.action.trim().is_empty() {
+        "<Action i:type=\"EmptyRuleAction\"/>"
+    } else {
+        "<Action i:type=\"SqlRuleAction\"><SqlExpression>${escaped(r.action)}</SqlExpression></Action>"
+    }
+    "<entry xmlns=\"http://www.w3.org/2005/Atom\"><content type=\"application/xml\"><RuleDescription xmlns=\"$MANAGEMENT_NS\" xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\">$filter$action</RuleDescription></content></entry>"
+}
+
+priv fn conditions_xml(conditions: Vec<MessageProp>) -> str {
+    let out = ""
+    for f in MATCH_FIELDS {
+        for c in conditions { if c.key == "sys.$f" { out.push("<$f>${escaped(c.value)}</$f>") } }
+    }
+    let props = ""
+    for c in conditions {
+        if c.key.starts_with("sys.") { continue }
+        props.push("<KeyValueOfstringanyType><Key>${escaped(c.key)}</Key><Value i:type=\"d6p1:string\" xmlns:d6p1=\"http://www.w3.org/2001/XMLSchema\">${escaped(c.value)}</Value></KeyValueOfstringanyType>")
+    }
+    if props.is_empty() { out } else { "$out<Properties>$props</Properties>" }
+}
+
+priv fn escaped(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    xml.escape_text(mut out, text)
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+/// Every message, as Azure lets a new subscription receive.
+priv fn default_rule() -> SubscriptionRule {
+    SubscriptionRule { name: "$$Default", filter: .Sql { expression: "1=1" } }
+}
+
+pub fn MemStore.rules(s: MemStore, path: str) -> Vec<SubscriptionRule> fails { SbError } {
+    for b in s.buckets { if b.entity.path == path && b.entity.kind == .Subscription { return b.rules.clone() } }
+    fail SbError.EntityNotFound { path: path.clone() }
+}
+
+/// Only stores the rule: demo topics hand every message to all their subscriptions.
+pub fn MemStore.put_rule(mut s: MemStore, path: str, rule: SubscriptionRule, replace: bool) fails { SbError } {
+    let _ = rule_entry(rule)?
+    for b in mut s.buckets {
+        if b.entity.path != path || b.entity.kind != .Subscription { continue }
+        for r in mut b.rules {
+            if !std.text.eq_ignore_ascii_case(r.name, rule.name) { continue }
+            if !replace { fail SbError.Refused { detail: "the filter ${rule.name} already exists" } }
+            r = rule.clone()
+            return
+        }
+        if replace { fail SbError.EntityNotFound { path: "$path/Rules/${rule.name}" } }
+        b.rules.push(rule.clone())
+        return
+    }
+    fail SbError.EntityNotFound { path: path.clone() }
+}
+
+pub fn MemStore.delete_rule(mut s: MemStore, path: str, name: str) fails { SbError } {
+    for b in mut s.buckets {
+        if b.entity.path != path { continue }
+        for i in 0..b.rules.len() {
+            if b.rules[i].name != name { continue }
+            let _ = b.rules.remove(i) catch { NotFound => break }
+            return
+        }
+    }
+    fail SbError.EntityNotFound { path: "$path/Rules/$name" }
+}
+
+/// Deletes the subscriptions of a topic too.
+pub fn MemStore.delete_entity(mut s: MemStore, path: str) fails { SbError } {
+    let left: Vec<DemoBucket> = []
+    for b in s.buckets {
+        if b.entity.path != path && b.entity.parent_topic != path { left.push(b.clone()) }
+    }
+    if left.len() == s.buckets.len() { fail SbError.EntityNotFound { path: path.clone() } }
+    s.buckets = left
+}

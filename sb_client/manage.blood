@@ -43,12 +43,13 @@ pub fn live_update_entity(
     changes: Vec<sb_core.EntitySetting>,
 ) needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     let entry = read_entry(cfg, path)?
-    let request = put_entry(cfg, path, sb_core.change_settings(entry, changes)?)?
+    let changed = sb_core.change_settings(entry, changes)?
+    let request = put_entry(cfg, path, changed)?
     request = with_header(move request, "If-Match", "*")?
     // Azure wants proof that the user may also write to where this entity forwards its messages.
     for pair in [("ForwardTo", "ServiceBusSupplementaryAuthorization"), ("ForwardDeadLetteredMessagesTo", "ServiceBusDlqSupplementaryAuthorization")] {
         let (setting, header) = pair
-        let target = sb_core.setting_value(entry, setting) ?? ""
+        let target = sb_core.setting_value(changed, setting) ?? ""
         if target.is_empty() { continue }
         request = with_header(move request, header, authorization_for(cfg, path_in_url(target))?)?
     }
@@ -58,12 +59,88 @@ pub fn live_update_entity(
     }
 }
 
+/// Deletes a topic together with its subscriptions.
+pub fn live_delete_entity(cfg: sb_core.ConnectionConfig, path: str) needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let topic = sb_core.send_target(path)
+    if topic != path && path[(topic.len() + "/Subscriptions/".len())..].contains("/") {
+        fail sb_core.SbError.Refused { detail: "$path is not a queue, topic or subscription" }
+    }
+    delete_at(cfg, path, entity_url(cfg, path)?, path)?
+}
+
+pub fn live_rules(
+    cfg: sb_core.ConnectionConfig,
+    path: str,
+) -> Vec<sb_core.SubscriptionRule> needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let out: Vec<sb_core.SubscriptionRule> = []
+    for page in 0..MAX_PAGES {
+        let request = http.ClientRequest.get("${rules_url(cfg, path, "")?}&$$skip=${page * PAGE_SIZE}&$$top=$PAGE_SIZE")
+        request = with_header(move request, "Authorization", authorization_for(cfg, path)?)?
+        let feed = send_management(request) catch {
+            sb_core.SbError.EntityNotFound { .. } => fail sb_core.SbError.EntityNotFound { path: path.clone() }
+            e => fail explain_refusal(cfg, e)
+        }
+        // For an unknown topic, Azure answers with this list instead of an error.
+        if feed.contains("Publicly Listed Services") { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
+        let rules = sb_core.parse_rules(feed)
+        for r in rules { out.push(r.clone()) }
+        if rules.len() < PAGE_SIZE { break }
+    }
+    out
+}
+
+pub fn live_put_rule(
+    cfg: sb_core.ConnectionConfig,
+    path: str,
+    rule: sb_core.SubscriptionRule,
+    replace: bool,
+) needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let request = http.ClientRequest.put(rules_url(cfg, path, rule.name)?).with_text_body(sb_core.rule_entry(rule)?)
+    request = with_header(move request, "Content-Type", ENTRY_TYPE)?
+    request = with_header(move request, "Authorization", authorization_for(cfg, path)?)?
+    if replace { request = with_header(move request, "If-Match", "*")? }
+    let _ = send_management(request) catch {
+        sb_core.SbError.EntityNotFound { .. } => fail sb_core.SbError.EntityNotFound { path: if replace { "$path/Rules/${rule.name}" } else { path.clone() } }
+        sb_core.SbError.Refused { detail } if detail == CONFLICT => {
+            fail sb_core.SbError.Refused { detail: if replace { "another change to ${rule.name} is still running" } else { "the filter ${rule.name} already exists" } }
+        }
+        e => fail explain_refusal(cfg, e)
+    }
+}
+
+pub fn live_delete_rule(cfg: sb_core.ConnectionConfig, path: str, name: str) needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    if name.is_empty() { fail sb_core.SbError.InvalidRule { reason: "the filter has no name" } }
+    delete_at(cfg, path, rules_url(cfg, path, name)?, "$path/Rules/$name")?
+}
+
+/// `what` names the thing at `url` when it does not exist.
+priv fn delete_at(cfg: sb_core.ConnectionConfig, path: str, url: str, what: str) needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let request = with_header(http.ClientRequest.delete(url), "Authorization", authorization_for(cfg, path)?)?
+    let _ = send_management(request) catch {
+        sb_core.SbError.EntityNotFound { .. } => fail sb_core.SbError.EntityNotFound { path: what.clone() }
+        sb_core.SbError.Refused { detail } if detail == CONFLICT => fail sb_core.SbError.Refused { detail: "another change to $path is still running" }
+        e => fail explain_refusal(cfg, e)
+    }
+}
+
+/// The address of one rule of a subscription, or of all of them when `name` is empty.
+priv fn rules_url(cfg: sb_core.ConnectionConfig, path: str, name: str) -> str fails { sb_core.SbError } {
+    if !sb_core.is_entity_path(path) || sb_core.send_target(path) == path {
+        fail sb_core.SbError.InvalidRule { reason: "only subscriptions have filters, such as my-topic/Subscriptions/my-sub" }
+    }
+    if !name.is_empty() && !sb_core.is_rule_name(name) {
+        fail sb_core.SbError.InvalidRule { reason: "a filter's name can only have letters, digits, and . _ - $$" }
+    }
+    let rule = if name.is_empty() { "" } else { "/$name" }
+    "${management_base(cfg)}/$path/Rules$rule?api-version=2021-05"
+}
+
 priv fn read_entry(cfg: sb_core.ConnectionConfig, path: str) -> str needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     let request = http.ClientRequest.get(entity_url(cfg, path)?)
     request = with_header(move request, "Authorization", authorization_for(cfg, path)?)?
     let entry = send_management(request) catch { e => fail explain_refusal(cfg, e) }
     // For an unknown entity, Azure answers with an empty list instead of an error.
-    if !entry.contains("Description ") { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
+    if !entry.contains("Description>") { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
     entry
 }
 
@@ -124,10 +201,16 @@ priv fn refusal_reason(body: str) -> str {
         let dot = detail.find(". ") catch { NotFound => 0 }
         if dot > 0 { detail = detail[(dot + 2)..].clone() }
     }
-    for noise in ["To know more visit", "TrackingId:"] {
-        let at = detail.find(noise) catch { NotFound => detail.len() }
-        detail = detail[0..at].clone()
-    }
-    let reason = detail.trim()
+    let reason = without_tracking(detail)
     if reason.is_empty() { "it gave no reason" } else { reason }
+}
+
+/// `text` without the links and IDs that Azure adds to its reasons.
+fn without_tracking(text: str) -> str {
+    let kept = text.clone()
+    for noise in ["To know more visit", "TrackingId:"] {
+        let at = kept.find(noise) catch { NotFound => kept.len() }
+        kept = kept[0..at].clone()
+    }
+    kept.trim()
 }

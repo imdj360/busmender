@@ -18,9 +18,13 @@ const PAGE: u32 = 1000
 pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let json = call.json
     match call.command {
-        .Help | .Saved | .Mcp { .. } | .Send { .. } => Output { text: "" }
+        .Help | .Saved | .Mcp { .. } | .Send { .. } | .AddFilter { .. } | .ChangeFilter { .. } => Output { text: "" }
         .Replay { entity, pick, .. } => preview_replay(plan_replay(entity, pick)?, json)
         .Purge { entity, .. } => preview_purge(entity, json)?
+        .Cancel { entity, seqs, .. } => preview_cancel(entity, seqs, json)
+        .Filters { entity } => list_filters(entity, json)?
+        .DeleteFilter { entity, name, .. } => preview_delete_filter(entity, name, json)?
+        .Delete { entity, .. } => preview_delete(entity, json)?
         .List { filter } => {
             let entities = sb_core.ServiceBusRead.list_entities()?.filter { e => sb_core.entity_matches(e, filter) }
             Output { text: if json { entities_to_json(entities, counts_known) } else { entity_table(entities, counts_known) } }
@@ -97,14 +101,15 @@ priv fn kind_name(kind: sb_core.EntityKind) -> str {
 }
 
 priv fn entity_table(entities: Vec<sb_core.EntityInfo>, counts_known: bool) -> str {
-    let rows: Vec<Vec<str>> = [["ENTITY", "KIND", "ACTIVE", "DEAD"]]
+    let rows: Vec<Vec<str>> = [["ENTITY", "KIND", "ACTIVE", "SCHEDULED", "DEAD"]]
     for e in entities {
-        // A topic holds no messages itself.
+        // A topic holds no messages itself, except scheduled ones.
         let counted = counts_known && e.kind != .Topic
         rows.push([
             printable(e.path),
             kind_name(e.kind),
             if counted { "${e.active_count}" } else { "-" },
+            if counts_known { "${e.scheduled_count}" } else { "-" },
             if counted { "${e.dlq_count}" } else { "-" },
         ])
     }
@@ -112,15 +117,18 @@ priv fn entity_table(entities: Vec<sb_core.EntityInfo>, counts_known: bool) -> s
 }
 
 priv fn message_table(msgs: Vec<sb_core.ServiceBusMessage>, sub_queue: sb_core.SubQueue) -> str {
-    let rows: Vec<Vec<str>> = [["SEQUENCE", "ENQUEUED", "MESSAGE ID", if sub_queue.is_dlq() { "REASON" } else { "SUBJECT" }, "BODY"]]
+    let scheduled = msgs.any { m => !m.scheduled_for_utc.is_empty() }
+    let titles: Vec<str> = ["SEQUENCE", "ENQUEUED"]
+    if scheduled { titles.push("SCHEDULED FOR") }
+    for title in ["MESSAGE ID", if sub_queue.is_dlq() { "REASON" } else { "SUBJECT" }, "BODY"] { titles.push(title.clone()) }
+    let rows: Vec<Vec<str>> = [titles]
     for m in msgs {
-        rows.push([
-            "${m.sequence_number}",
-            printable(m.enqueued_time_utc),
-            printable(m.message_id),
-            printable(if sub_queue.is_dlq() { m.dead_letter_reason } else { m.subject }),
-            printable(if m.body_format == .Text { sb_core.message_preview(m.body, 60) } else { m.body_note() }),
-        ])
+        let row: Vec<str> = ["${m.sequence_number}", printable(m.enqueued_time_utc)]
+        if scheduled { row.push(if m.scheduled_for_utc.is_empty() { "-" } else { m.scheduled_for_utc.clone() }) }
+        row.push(printable(m.message_id))
+        row.push(printable(if sub_queue.is_dlq() { m.dead_letter_reason } else { m.subject }))
+        row.push(printable(if m.body_format == .Text { sb_core.message_preview(m.body, 60) } else { m.body_note() }))
+        rows.push(row)
     }
     table(rows)
 }
@@ -145,6 +153,7 @@ priv fn entities_to_json(entities: Vec<sb_core.EntityInfo>, counts_known: bool) 
             w.field_null("activeCount")
             w.field_null("deadLetterCount")
         }
+        if counts_known { w.field_u64("scheduledCount", e.scheduled_count) } else { w.field_null("scheduledCount") }
         w.field_bool("requiresSession", e.requires_session)
         w.end_object()
     }
@@ -178,7 +187,7 @@ fn pretty(compact: str) -> str {
 }
 
 /// Lines up the columns of `rows`. The last column is not padded.
-priv fn table(rows: Vec<Vec<str>>) -> str {
+fn table(rows: Vec<Vec<str>>) -> str {
     let widths: Vec<u64> = Vec.filled(rows[0].len(), 0u64)
     for r in rows {
         for i in 0..r.len() { if width(r[i]) > widths[i] { widths[i] = width(r[i]) } }

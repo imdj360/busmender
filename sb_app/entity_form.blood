@@ -188,17 +188,31 @@ fn AppState.submit_entity(mut s: AppState) {
             s.status_is_error = false
             return
         }
-        let change = sb_client.EntityChange { config: s.config.clone(), create: s.entity_form.is_new(), kind: s.entity_form.kind, path, settings }
+        let action = if s.entity_form.is_new() {
+            sb_client.EntityAction.Create { kind: s.entity_form.kind, settings }
+        } else {
+            sb_client.EntityAction.Update { settings }
+        }
         s.entity_form.saving = true
-        if s.config.mode == .Demo { s.change_demo_entity(change) } else { s.pending_change = .Some(change) }
+        s.start_change(sb_client.EntityChange { config: s.config.clone(), path, action })
     } catch {
         FormError { detail } => { s.entity_form.error = detail }
     }
 }
 
-priv fn AppState.change_demo_entity(mut s: AppState, c: sb_client.EntityChange) {
+fn AppState.start_change(mut s: AppState, move c: sb_client.EntityChange) {
+    if s.config.mode != .Demo {
+        s.pending_change = .Some(c)
+        return
+    }
     let error = try {
-        if c.create { s.mem_store.create_entity(c.kind, c.path, c.settings)? } else { s.mem_store.update_entity(c.path, c.settings)? }
+        match c.action {
+            .Create { kind, settings } => s.mem_store.create_entity(kind, c.path, settings)?
+            .Update { settings } => s.mem_store.update_entity(c.path, settings)?
+            .Delete => s.mem_store.delete_entity(c.path)?
+            .PutRule { rule, replace } => s.mem_store.put_rule(c.path, rule, replace)?
+            .DeleteRule { name } => s.mem_store.delete_rule(c.path, name)?
+        }
         ""
     } catch { e => sb_core.error_text(e) }
     s.finish_change(c, error)
@@ -209,29 +223,44 @@ priv fn AppState.change_demo_entity(mut s: AppState, c: sb_client.EntityChange) 
 fn AppState.apply_change(mut s: AppState, c: sb_client.EntityChange, error: str) {
     s.write_running = false
     s.finish_change(c, error)
-    if !error.is_empty() || c.config != s.config { return }
+    if c.config != s.config { return }
+    let refresh = match c.action {
+        .Create { .. } | .Update { .. } => error.is_empty()
+        // Also after a failure, as Azure may have deleted it before the connection broke.
+        .Delete => true
+        .PutRule { .. } | .DeleteRule { .. } => false
+    }
+    if !refresh { return }
     s.request_read(.Refresh)
     s.read_keeps_status = true
 }
 
 priv fn AppState.finish_change(mut s: AppState, c: sb_client.EntityChange, error: str) {
+    match c.action {
+        .Create { kind, .. } => {
+            if s.finish_form("Could not create ${c.path}", "Created ${c.path}", error) && kind != .Topic && c.config == s.config {
+                s.selected_entity = c.path.clone()
+                s.leave_view()
+            }
+        }
+        .Update { .. } => { let _ = s.finish_form("Could not change ${c.path}", "Changed the settings of ${c.path}", error) }
+        .Delete => { s.finish_delete(c, error) }
+        .PutRule { rule, replace } => { s.finish_rules(c.path, "${if replace { "Changed" } else { "Added" }} the filter ${rule.name}", error) }
+        .DeleteRule { name } => { s.finish_rules(c.path, "Deleted the filter $name", error) }
+    }
+}
+
+/// Reports the change in the dialog or the status bar, and returns whether it succeeded.
+priv fn AppState.finish_form(mut s: AppState, failure: str, success: str, error: str) -> bool {
     let in_dialog = s.modal == .Entity && s.entity_form.saving
     s.entity_form.saving = false
-    if !error.is_empty() {
-        let text = if c.create { "Could not create ${c.path}: $error" } else { "Could not change ${c.path}: $error" }
-        if in_dialog {
-            s.entity_form.error = text
-        } else {
-            s.status_text = text
-            s.status_is_error = true
-        }
-        return
+    if !error.is_empty() && in_dialog {
+        s.entity_form.error = "$failure: $error"
+        return false
     }
+    s.status_is_error = !error.is_empty()
+    s.status_text = if error.is_empty() { success.clone() } else { "$failure: $error" }
+    if s.status_is_error { return false }
     if in_dialog { s.modal = .None }
-    s.status_text = if c.create { "Created ${c.path}" } else { "Changed the settings of ${c.path}" }
-    s.status_is_error = false
-    if c.create && c.kind != .Topic && c.config == s.config {
-        s.selected_entity = c.path.clone()
-        s.leave_view()
-    }
+    true
 }

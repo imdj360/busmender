@@ -54,6 +54,31 @@ test "the purge dialog opens centered over the page" {
     assert_dialog_centered(.Purge, "prg_backdrop", "prg_card")
 }
 
+test "the dialogs about scheduled messages open centered over the page" {
+    assert_dialog_centered(.CancelScheduled, "csm_backdrop", "csm_card")
+    assert_dialog_centered(.ScheduledOnTopic, "sot_backdrop", "sot_card")
+}
+
+test "the filter and delete dialogs open centered over the page" {
+    assert_dialog_centered(.Rules, "rul_backdrop", "rul_card")
+    assert_dialog_centered(.DeleteEntity, "del_backdrop", "del_card")
+}
+
+test "the filter dialog fits with many filters" {
+    let s = AppState.initial(sb_core.ConnectionConfig {}, false, "test")
+    s.modal = .Rules
+    s.rules.error = "Something went wrong"
+    for i in 0..60u64 { s.rules.rules.push(sb_core.SubscriptionRule { name: "rule-$i", filter: .Sql { expression: "a = $i" } }) }
+    let scene = ui.Scene.open<Msg>(4096, WINDOW_W, WINDOW_H)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let card = ui.Id.root().child("root").child("rul_backdrop").child("rul_card")
+    let .Some(r) = scene.rect_of(card) else { assert false; return }
+    assert r.y >= 0.0 && r.bottom() <= WINDOW_H
+    let .Some(buttons) = scene.rect_of(card.child("rul_btns")) else { assert false; return }
+    assert buttons.bottom() <= r.bottom()
+}
+
 test "the entity dialog opens centered over the page" {
     assert_dialog_centered(.Entity, "ent_backdrop", "ent_card")
 }

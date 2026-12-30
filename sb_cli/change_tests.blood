@@ -15,13 +15,13 @@ priv fn store_with(count: u64, detection: sb_core.DuplicateDetection) -> sb_core
     store
 }
 
-priv fn config_of(b: sb_testbroker.Broker) -> sb_core.ConnectionConfig {
+fn config_of(b: sb_testbroker.Broker) -> sb_core.ConnectionConfig {
     let cfg = sb_core.ConnectionConfig.emulator("")
     cfg.port = b.port
     cfg
 }
 
-priv fn change(line: str) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite } fails { sb_core.SbError, UsageError } {
+fn change(line: str) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite, std.sys.Clock } fails { sb_core.SbError, UsageError } {
     run_change(parse_args(line.split(" "))?)?
 }
 
@@ -52,6 +52,7 @@ layer PartialRead(store: sb_core.MemStore, settings_known: bool): sb_core.Servic
         for set in mut settings { if set.value == "false" { set.value = "False" } }
         settings
     }
+    fn rules(path: str) -> Vec<sb_core.SubscriptionRule> fails { sb_core.SbError } { store.rules(path)? }
     fn peek(entity_path: str, sub_queue: sb_core.SubQueue, from_seq: u64, max_count: u32) -> Vec<sb_core.ServiceBusMessage> fails { sb_core.SbError } {
         store.peek(entity_path, sub_queue, from_seq, max_count)?
     }

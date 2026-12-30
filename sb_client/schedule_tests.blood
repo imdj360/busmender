@@ -1,0 +1,102 @@
+namespace sb_client
+
+const DUE_MS: u64 = 1_900_000_000_123
+
+fn schedule(b: sb_testbroker.Broker, draft: sb_core.MessageDraft) -> u64 needs { AmqpNative } fails { sb_core.SbError } {
+    amqp_schedule(broker_config(b), "orders", draft, DUE_MS, "", 1_000u32)?
+}
+
+fn cancel(b: sb_testbroker.Broker, seqs: Vec<u64>) -> sb_core.CancelReport needs { AmqpNative } fails { sb_core.SbError } {
+    amqp_cancel_scheduled(broker_config(b), "orders", seqs, "", 1_000u32)?
+}
+
+test "scheduling delivers the whole message with its time and returns its number" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let draft = sb_core.MessageDraft { message_id: "m1", correlation_id: "c1", session_id: "s1", content_type: "text/plain", body: "later" }
+        assert schedule(b, draft)? == 1001
+        let copy = b.copied_message()
+        for part in [
+            "target=orders/$$management\n", "id=m1\n", "correlation=c1\n", "session=s1\n", "content_type=text/plain\n", "body=later\n",
+            "annotation:x-opt-scheduled-enqueue-time=timestamp:1900000000123\n", "envelope:message-id=m1\n", "envelope:session-id=s1\n",
+        ] { assert copy.contains(part) }
+        assert schedule(b, sb_core.MessageDraft { body: "no id" })? == 1002
+        assert b.scheduled() == 2
+    }
+}
+
+test "a large message can be scheduled" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let body = "0123456789"
+        while body.len() < 200_000 { body = "$body$body" }
+        assert schedule(b, sb_core.MessageDraft { body })? == 1001
+    }
+}
+
+test "a wrong number does not stop the others from being cancelled" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        for _ in 0..3 { let _ = schedule(b, sb_core.MessageDraft { body: "x" })? }
+        let r = cancel(b, [1001, 7, 1003])?
+        assert r.cancelled == [1001, 1003] && r.refused == [7] && r.stopped == ""
+        assert r.refusal == "Messages not found."
+        assert b.scheduled() == 1
+        assert cancel(b, [1001])?.refused == [1001]
+        assert cancel(b, [1002])?.cancelled == [1002]
+    }
+}
+
+test "cancelling stops when the broker cannot be reached" {
+    provide { AmqpNative } {
+        let cfg = sb_core.ConnectionConfig { mode: .Emulator, endpoint_host: "127.0.0.1", port: 1u16, use_tls: false }
+        let r = amqp_cancel_scheduled(cfg, "orders", [1, 2], "", 300u32)?
+        assert !r.stopped.is_empty() && r.cancelled.is_empty() && r.refused.is_empty() && r.uncertain == 0
+    }
+}
+
+test "an unanswered schedule says that the message may have been scheduled" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ ignore_sends: true })
+        defer b.stop()
+        let lost = try schedule(b, sb_core.MessageDraft { body: "x" })
+        assert "$lost".contains("may have been scheduled")
+    }
+}
+
+test "a refused schedule gives the reason" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ reject_sends: true })
+        defer b.stop()
+        let refused = try schedule(b, sb_core.MessageDraft { body: "x" })
+        assert refused is .Err(.Refused { .. }) && "$refused".contains("The queue is full.")
+    }
+}
+
+test "scheduling and cancelling on a topic are authorised" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed, FixedToken("unused") } {
+        let b = sb_testbroker.Broker.start(.{ require_tokens: true })
+        defer b.stop()
+        let cfg = broker_config(b)
+        cfg.shared_access_key_name = "Root"
+        cfg.shared_access_key = "secret"
+        provide { BrokerWrite(cfg) } {
+            let seq = sb_core.ServiceBusWrite.schedule("order-events", sb_core.MessageDraft { body: "x" }, DUE_MS)?
+            assert b.copied_message().contains("target=order-events/$$management\n")
+            let _ = sb_core.ServiceBusWrite.cancel_scheduled("order-events", [seq])?
+            assert b.scheduled() == 0
+        }
+    }
+}
+
+test "peek tells scheduled messages from those that were scheduled once" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 2, second_scheduled: true })
+        defer b.stop()
+        let msgs = amqp_peek(broker_config(b), "orders", .Active, 0, 50, "", 3_000u32)?
+        assert msgs[0].scheduled_for_utc == "" && msgs[1].scheduled_for_utc == "2030-03-17T17:46:40Z"
+    }
+}

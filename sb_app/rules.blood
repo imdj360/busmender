@@ -1,0 +1,253 @@
+namespace sb_app
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RuleField {
+    Name
+    Filter
+    Action
+}
+
+/// The dialog with the filters of one subscription.
+@derive(std.Default)
+pub struct RulesDialog {
+    path: str = ""
+    rules: Vec<sb_core.SubscriptionRule> = []
+    /// Tells the answer for this dialog from late ones for earlier dialogs.
+    read_id: u64 = 0
+    loading: bool = false
+    saving: bool = false
+    error: str = ""
+    /// The filter the user asked to delete, until they confirm.
+    deleting: str = ""
+    form: Option<RuleForm> = .None
+}
+
+/// One filter as the user types it.
+@derive(Eq)
+pub struct RuleForm {
+    /// The filter being changed; `.None` for a new one.
+    before: Option<sb_core.SubscriptionRule> = .None
+    name: str = ""
+    uses_match: bool = false
+    /// SQL, or conditions such as `sys.Label=OrderCreated, tenant=acme`.
+    filter: str = ""
+    action: str = ""
+    /// Why this filter can only be looked at; empty when it can be changed.
+    fixed: str = ""
+}
+
+pub fn AppState.can_save_rule(s: AppState) -> bool {
+    let .Some(f) = s.rules.form else { return false }
+    s.can_change_rules() && f.fixed.is_empty()
+}
+
+pub fn AppState.can_change_rules(s: AppState) -> bool { s.can_write() && !s.rules.loading && !s.rules.saving }
+
+fn AppState.open_rules(mut s: AppState, path: str) {
+    s.modal = .Rules
+    s.rules = RulesDialog { path: path.clone(), read_id: s.rules.read_id }
+    s.read_rules()
+}
+
+priv fn AppState.read_rules(mut s: AppState) {
+    if s.config.mode == .Demo {
+        s.rules.rules = s.mem_store.rules(s.rules.path) catch {
+            e => {
+                s.rules.error = sb_core.error_text(e)
+                []
+            }
+        }
+        return
+    }
+    s.rules.read_id += 1
+    s.rules.loading = true
+    s.pending_rules = .Some(sb_client.SettingsRequest { id: s.rules.read_id, config: s.config.clone(), path: s.rules.path.clone() })
+}
+
+fn AppState.apply_rules(mut s: AppState, r: sb_client.SettingsRequest, rules: Vec<sb_core.SubscriptionRule>, error: str) {
+    s.reads_running -= 1
+    if s.modal != .Rules || !s.rules.loading || s.rules.read_id != r.id { return }
+    if !error.is_empty() {
+        s.rules.error = "Could not read the filters: $error"
+        return
+    }
+    s.rules.loading = false
+    s.rules.rules = rules.clone()
+}
+
+fn AppState.new_rule(mut s: AppState) {
+    if !s.can_change_rules() { return }
+    s.rules.error = ""
+    s.rules.deleting = ""
+    s.rules.form = .Some(RuleForm {})
+}
+
+fn AppState.edit_rule(mut s: AppState, name: str) {
+    for r in s.rules.rules {
+        if r.name != name { continue }
+        let fixed = if r.fixed.is_empty() { "" } else { "Blood SBX cannot change this filter without losing something: ${r.fixed}." }
+        let uses_match = false
+        if r.filter is .Match { conditions } {
+            uses_match = true
+            if fixed.is_empty() && !sb_core.is_typeable(conditions) {
+                fixed = "A condition has characters that cannot be typed here. Change it with 'sbx change-filter'."
+            }
+        }
+        s.rules.error = ""
+        s.rules.deleting = ""
+        s.rules.form = .Some(RuleForm { before: .Some(r.clone()), name: r.name.clone(), uses_match, filter: r.filter.text(), action: r.action.clone(), fixed })
+        return
+    }
+}
+
+fn AppState.set_rule_field(mut s: AppState, field: RuleField, text: str) {
+    let .Some(f) = s.rules.form.clone() else { return }
+    let form = f.clone()
+    match field {
+        // Azure cannot rename a filter.
+        .Name => { if form.before is .None { form.name = text.clone() } }
+        .Filter => form.filter = text.clone()
+        .Action => form.action = text.clone()
+    }
+    s.rules.form = .Some(form)
+}
+
+fn AppState.set_rule_kind(mut s: AppState, uses_match: bool) {
+    let .Some(f) = s.rules.form.clone() else { return }
+    let form = f.clone()
+    form.uses_match = uses_match
+    s.rules.form = .Some(form)
+}
+
+fn RuleForm.rule(f: RuleForm) -> sb_core.SubscriptionRule fails { sb_core.SbError } {
+    let name = f.name.trim()
+    if name.is_empty() { fail sb_core.SbError.InvalidRule { reason: "enter a name" } }
+    if !sb_core.is_rule_name(name) { fail sb_core.SbError.InvalidRule { reason: "a name can only have letters, digits, and . _ - $$" } }
+    let filter = if f.uses_match {
+        sb_core.RuleFilter.Match { conditions: sb_core.parse_match(f.filter)? }
+    } else {
+        sb_core.RuleFilter.Sql { expression: f.filter.trim() }
+    }
+    let rule = sb_core.SubscriptionRule { name, filter, action: f.action.trim() }
+    let _ = sb_core.rule_entry(rule)?
+    rule
+}
+
+fn AppState.submit_rule(mut s: AppState) {
+    if !s.can_save_rule() { return }
+    let .Some(form) = s.rules.form.clone() else { return }
+    s.rules.error = ""
+    let rule = form.rule() catch {
+        e => {
+            s.rules.error = sb_core.error_text(e)
+            return
+        }
+    }
+    if form.before is .Some(before) && before == rule {
+        s.rules.form = .None
+        return
+    }
+    s.change_rules(.PutRule { rule, replace: form.before.is_some() })
+}
+
+fn AppState.confirm_delete_rule(mut s: AppState) {
+    if !s.can_change_rules() || s.rules.deleting.is_empty() { return }
+    s.rules.error = ""
+    s.change_rules(.DeleteRule { name: s.rules.deleting.clone() })
+}
+
+priv fn AppState.change_rules(mut s: AppState, move action: sb_client.EntityAction) {
+    s.rules.saving = true
+    s.start_change(sb_client.EntityChange { config: s.config.clone(), path: s.rules.path.clone(), action })
+}
+
+/// Reports a change of the filters of `path`, and reads them again when the dialog still shows them.
+fn AppState.finish_rules(mut s: AppState, path: str, done: str, error: str) {
+    let shown = s.modal == .Rules && s.rules.saving && s.rules.path == path
+    s.rules.saving = false
+    s.rules.deleting = ""
+    if !error.is_empty() && shown {
+        s.rules.error = error.clone()
+        return
+    }
+    s.status_text = if error.is_empty() { "$done on $path" } else { "Could not change the filters of $path: $error" }
+    s.status_is_error = !error.is_empty()
+    if shown { s.rules.form = .None }
+    // The dialog may have been closed and opened again before the change was done.
+    if s.modal == .Rules && s.rules.path == path { s.read_rules() }
+}
+
+/// What the user typed to confirm that `path` is deleted.
+@derive(std.Default)
+pub struct Deletion {
+    path: str = ""
+    typed: str = ""
+    running: bool = false
+    error: str = ""
+}
+
+pub fn Deletion.is_confirmed(d: Deletion) -> bool { !d.path.is_empty() && d.typed.trim() == d.path }
+
+/// What `path` held when the entities were last listed.
+pub fn AppState.deleted_with(s: AppState, path: str) -> str {
+    let subs: u64 = 0
+    let active: u64 = 0
+    let scheduled: u64 = 0
+    let dead: u64 = 0
+    let is_topic = false
+    for e in s.entities {
+        if e.path != path && e.parent_topic != path { continue }
+        if e.path == path && e.kind == .Topic { is_topic = true }
+        if e.parent_topic == path { subs += 1 }
+        active += e.active_count
+        scheduled += e.scheduled_count
+        dead += e.dlq_count
+    }
+    let counts = "$active active, $scheduled scheduled and $dead dead-lettered messages"
+    if is_topic { "its ${if subs == 1 { "1 subscription" } else { "$subs subscriptions" }}, with $counts" } else { counts }
+}
+
+fn AppState.ask_delete(mut s: AppState, path: str) {
+    if s.read_only || s.write_must_wait() { return }
+    s.deletion = Deletion { path: path.clone() }
+    s.modal = .DeleteEntity
+}
+
+fn AppState.confirm_delete(mut s: AppState) {
+    if !s.can_write() || s.deletion.running || !s.deletion.is_confirmed() { return }
+    s.deletion.running = true
+    s.deletion.error = ""
+    s.start_change(sb_client.EntityChange { config: s.config.clone(), path: s.deletion.path.clone(), action: .Delete })
+}
+
+fn AppState.finish_delete(mut s: AppState, c: sb_client.EntityChange, error: str) {
+    let shown = s.modal == .DeleteEntity && s.deletion.path == c.path
+    s.deletion.running = false
+    if !error.is_empty() {
+        if shown {
+            s.deletion.error = error.clone()
+        } else {
+            s.status_text = "Could not delete ${c.path}: $error"
+            s.status_is_error = true
+        }
+        return
+    }
+    if shown { s.modal = .None }
+    s.status_text = "Deleted ${c.path}"
+    s.status_is_error = false
+    if c.config != s.config { return }
+    let left: Vec<sb_core.EntityInfo> = []
+    let gone = false
+    for e in s.entities {
+        if e.path != c.path && e.parent_topic != c.path {
+            left.push(e.clone())
+        } else if e.path == s.selected_entity {
+            gone = true
+        }
+    }
+    s.entities = left
+    if !gone { return }
+    s.leave_view()
+    s.selected_entity = ""
+    for e in s.entities { if s.selected_entity.is_empty() && e.kind != .Topic { s.selected_entity = e.path.clone() } }
+}

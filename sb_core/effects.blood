@@ -8,12 +8,19 @@ pub service ServiceBusRead {
     fn list_entities() -> Vec<EntityInfo> fails { SbError }
     fn entity_counts(path: str) -> EntityCounts fails { SbError }
     fn entity_settings(path: str) -> Vec<EntitySetting> fails { SbError }
+    /// The filters of a subscription.
+    fn rules(path: str) -> Vec<SubscriptionRule> fails { SbError }
     fn peek(entity_path: str, sub_queue: SubQueue, from_seq: u64, max_count: u32) -> Vec<ServiceBusMessage> fails { SbError }
 }
 
 /// Mutating Service Bus capability, deliberately separated from `ServiceBusRead`.
 pub service ServiceBusWrite {
     fn send(target_path: str, draft: MessageDraft) fails { SbError }
+    /// Has Service Bus deliver the message at `due_ms`, in milliseconds since 1970, and returns its
+    /// sequence number. A topic cannot be peeked, so there the number is the only way to cancel it.
+    fn schedule(target_path: str, draft: MessageDraft, due_ms: u64) -> u64 fails { SbError }
+    /// Permanently removes scheduled messages, one after another.
+    fn cancel_scheduled(target_path: str, seqs: Vec<u64>) -> CancelReport fails { SbError }
     /// Sends a changed copy of an active message and leaves the original in place.
     fn resend(entity_path: str, target_path: str, seq: u64, change: MessageDraft) fails { SbError }
     /// Copies a dead letter to `target_path`, then removes the original.
@@ -25,13 +32,19 @@ pub service ServiceBusWrite {
     fn purge_dlq(entity_path: str, max_count: u32) -> PurgeReport fails { SbError }
 }
 
-/// Creates and changes entities. Separate from `ServiceBusWrite`, so code that may send messages
+/// Creates, changes and deletes entities. Separate from `ServiceBusWrite`, so code that may send messages
 /// cannot do this.
 pub service ServiceBusAdmin {
     /// Fails when `path` exists.
     fn create_entity(kind: EntityKind, path: str, settings: Vec<EntitySetting>) fails { SbError }
     /// Changes `changes` and keeps every other setting.
     fn update_entity(path: str, changes: Vec<EntitySetting>) fails { SbError }
+    /// Permanently deletes an entity with its messages, and a topic with its subscriptions.
+    fn delete_entity(path: str) fails { SbError }
+    /// Adds a filter to a subscription, or replaces the one with the same name. Fails when that
+    /// name exists without `replace`, or does not exist with it.
+    fn put_rule(path: str, rule: SubscriptionRule, replace: bool) fails { SbError }
+    fn delete_rule(path: str, name: str) fails { SbError }
 }
 
 /// Pure read-only helper: guaranteed at compile time never to mutate queues.
@@ -52,6 +65,7 @@ pub struct DemoBucket {
     dlq: Vec<ServiceBusMessage> = []
     /// Settings that differ from Azure's defaults.
     settings: Vec<EntitySetting> = []
+    rules: Vec<SubscriptionRule> = []
     next_seq: u64 = 100
 }
 
@@ -163,20 +177,29 @@ pub fn MemStore.seeded() -> MemStore {
         },
     ]
 
+    orders_active.push(ServiceBusMessage {
+        sequence_number: 1045
+        message_id: "ord-reminder-9842"
+        correlation_id: "corr-checkout-88b4"
+        subject: "PaymentReminder"
+        enqueued_time_utc: "2026-12-30T15:55:00Z"
+        scheduled_for_utc: "2027-01-02T09:00:00Z"
+        body: r#"{"orderId":"ORD-9842","customerId":"cust-119","reminder":1}"#
+        props: [MessageProp { key: "source", value: "billing-jobs" }]
+    })
+
     buckets.push(DemoBucket {
         entity: EntityInfo {
             kind: .Queue
             name: "orders"
             path: "orders"
             duplicate_detection: .Off
-            active_count: orders_active.len()
             dlq_count: orders_dlq.len()
-            scheduled_count: 1
             max_size_mb: 5120
         }
         active: orders_active
         dlq: orders_dlq
-        next_seq: 1045
+        next_seq: 1046
     })
 
     // 2. payments queue
@@ -299,6 +322,7 @@ pub fn MemStore.seeded() -> MemStore {
         }
         active: billing_active
         dlq: []
+        rules: [default_rule()]
         next_seq: 5013
     })
 
@@ -328,6 +352,10 @@ pub fn MemStore.seeded() -> MemStore {
         }
         active: []
         dlq: ship_dlq
+        rules: [
+            SubscriptionRule { name: "created-orders", filter: .Match { conditions: [MessageProp { key: "sys.Label", value: "OrderCreated" }] } },
+            SubscriptionRule { name: "urgent", filter: .Sql { expression: "priority = 'urgent'" }, action: "SET express = true" },
+        ]
         next_seq: 5014
     })
 
@@ -338,7 +366,8 @@ pub fn MemStore.list_entities(s: MemStore) -> Vec<EntityInfo> {
     let out: Vec<EntityInfo> = []
     for b in s.buckets {
         let info = b.entity.clone()
-        info.active_count = b.active.len()
+        info.scheduled_count = b.active.count { m => !m.scheduled_for_utc.is_empty() }
+        info.active_count = b.active.len() - info.scheduled_count
         info.dlq_count = b.dlq.len()
         out.push(info)
     }
@@ -359,6 +388,8 @@ pub fn MemStore.peek(
                 .DeadLetter => b.dlq
             }
             let out: Vec<ServiceBusMessage> = []
+            // As on Azure, a topic does not show the messages scheduled on it.
+            if b.entity.kind == .Topic { return out }
             let limit = if max_count == 0 { 100u64 } else { max_count.to_u64() }
             for m in src {
                 if m.sequence_number >= from_seq && out.len() < limit {
@@ -380,6 +411,39 @@ pub fn MemStore.send(mut s: MemStore, entity_path: str, draft: MessageDraft) -> 
         content_type: if draft.content_type.is_empty() { "application/json" } else { draft.content_type.clone() }
         body: draft.body.clone()
     })?
+}
+
+/// Unlike Service Bus, never delivers the message.
+pub fn MemStore.schedule(mut s: MemStore, target_path: str, draft: MessageDraft, due_ms: u64) -> u64 fails { SbError } {
+    for b in mut s.buckets {
+        if b.entity.path != target_path || b.entity.kind == .Subscription { continue }
+        let seq = b.next_seq
+        b.next_seq += 1
+        b.active.push(ServiceBusMessage {
+            sequence_number: seq
+            message_id: if draft.message_id.is_empty() { "msg-$seq" } else { draft.message_id.clone() }
+            correlation_id: draft.correlation_id.clone()
+            session_id: draft.session_id.clone()
+            content_type: draft.content_type.clone()
+            scheduled_for_utc: utc_text(due_ms)
+            body: draft.body.clone()
+        })
+        return seq
+    }
+    fail SbError.EntityNotFound { path: target_path.clone() }
+}
+
+pub fn MemStore.cancel_scheduled(mut s: MemStore, target_path: str, seq: u64) fails { SbError } {
+    for b in mut s.buckets {
+        if b.entity.path != target_path { continue }
+        for i in 0..b.active.len() {
+            if b.active[i].sequence_number != seq || b.active[i].scheduled_for_utc.is_empty() { continue }
+            let _ = b.active.remove(i) catch { NotFound => break }
+            return
+        }
+        fail SbError.MessageNotFound { seq }
+    }
+    fail SbError.EntityNotFound { path: target_path.clone() }
 }
 
 /// Enqueues `msg` on a queue, or on every subscription of a topic, like the real service.
@@ -504,6 +568,9 @@ pub layer MemRead(store: MemStore): ServiceBusRead {
     }
     fn entity_settings(path: str) -> Vec<EntitySetting> fails { SbError } {
         store.entity_settings(path)?
+    }
+    fn rules(path: str) -> Vec<SubscriptionRule> fails { SbError } {
+        store.rules(path)?
     }
     fn peek(entity_path: str, sub_queue: SubQueue, from_seq: u64, max_count: u32) -> Vec<ServiceBusMessage> fails { SbError } {
         store.peek(entity_path, sub_queue, from_seq, max_count)?

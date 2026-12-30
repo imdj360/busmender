@@ -75,10 +75,56 @@ fn preview_purge(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRe
     Output { text: "Would permanently delete $how_many from ${printable(entity)}. This cannot be undone.", note }
 }
 
+/// Cannot look the messages up, as a topic does not show them.
+fn preview_cancel(entity: str, seqs: Vec<u64>, json: bool) -> Output {
+    let note = ASK_CONFIRMATION.clone()
+    if json { return Output { text: result_json("wouldCancel", seqs.len(), [], [], false, ""), note } }
+    Output { text: "Would cancel ${scheduled_count(seqs.len())}, ${numbers(seqs)} on ${printable(sb_core.send_target(entity))}. This cannot be undone.", note }
+}
+
+priv fn scheduled(target: str, seq: u64, due: str, json: bool) -> Output {
+    if !json {
+        return Output {
+            text: "Scheduled message #$seq on ${printable(target)} for $due."
+            note: "To cancel it before then: sbx cancel ${printable(target)} --seq $seq --yes"
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("scheduled", 1)
+    w.field_u64("sequenceNumber", seq)
+    w.field_str("scheduledForUtc", due)
+    w.field_str("error", "")
+    w.end_object()
+    Output { text: pretty(w.finish()) }
+}
+
+priv fn cancelled(target: str, wanted: u64, r: sb_core.CancelReport, json: bool) -> Output {
+    let n = r.cancelled.len()
+    let failed = n < wanted
+    let stopped = if r.uncertain == 0 { r.stopped.clone() } else { "message #${r.uncertain} may or may not be cancelled: ${r.stopped}" }
+    if json { return Output { text: result_json("cancelled", n, [], r.refused, false, if stopped.is_empty() { r.refusal.clone() } else { stopped }), failed } }
+    let notes: Vec<str> = []
+    if !r.refused.is_empty() { notes.push("Not scheduled, or already sent or cancelled: ${numbers(r.refused)} (${printable(r.refusal)})") }
+    if !stopped.is_empty() { notes.push("Stopped early: ${printable(stopped)}") }
+    Output { text: "Cancelled $n of ${scheduled_count(wanted)} on ${printable(target)}.", note: lines(notes), failed }
+}
+
+priv fn scheduled_count(n: u64) -> str { if n == 1 { "1 scheduled message" } else { "$n scheduled messages" } }
+
 /// Runs a command for which `Command.changes` holds.
-pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite } fails { sb_core.SbError } {
+pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite, std.sys.Clock } fails { sb_core.SbError } {
     match call.command {
-        .Send { entity, draft } => {
+        .Send { entity, draft, at: .Some(at) } => {
+            let due_ms = sb_core.parse_send_time(at, std.time.wall_ns() / 1_000_000_000)?
+            let target = sb_core.send_target(entity)
+            scheduled(target, sb_core.ServiceBusWrite.schedule(target, draft, due_ms)?, sb_core.utc_text(due_ms), call.json)
+        }
+        .Cancel { entity, seqs, confirmed: true } => {
+            let target = sb_core.send_target(entity)
+            cancelled(target, seqs.len(), sb_core.ServiceBusWrite.cancel_scheduled(target, seqs)?, call.json)
+        }
+        .Send { entity, draft, .. } => {
             sb_core.ServiceBusWrite.send(entity, draft)?
             Output { text: if call.json { result_json("sent", 1, [], [], false, "") } else { "Sent 1 message to ${printable(entity)}." } }
         }

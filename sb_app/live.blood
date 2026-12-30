@@ -44,6 +44,12 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         s.reads_running += 1
         return .Some(.ReadSettings { request })
     }
+    if s.pending_rules is .Some(r) && s.reads_running < MAX_READS {
+        let request = r.clone()
+        s.pending_rules = .None
+        s.reads_running += 1
+        return .Some(.ReadRules { request })
+    }
     if s.pending_read == .None || s.reads_running >= MAX_READS { return .None }
     s.last_read_id += 1
     let more = s.pending_read == .More && !s.messages.is_empty()
@@ -80,6 +86,7 @@ pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult)
         .Read { result: read } => s.apply_read(read)
         .Purge { batch, report } => s.apply_purge(batch, report)
         .Manage { change, error } => s.apply_change(change, error)
+        .ReadRules { request, rules, error } => s.apply_rules(request, rules, error)
         .ReadSettings { request, settings, error } => s.apply_settings(request, settings, error)
         .Write { write, error, report } => s.apply_write(write, error, report)
     }
@@ -151,6 +158,7 @@ priv fn AppState.apply_write(mut s: AppState, w: sb_client.LiveWrite, error: str
     if s.status_is_error {
         s.status_text = match w.kind {
             .Send => "AMQP send failed: $error"
+            .Cancel => "Could not cancel #${w.seq}: $error"
             .Resend => "Resend failed: $error"
             .Replay => "DLQ replay failed: $error"
         }
@@ -158,10 +166,12 @@ priv fn AppState.apply_write(mut s: AppState, w: sb_client.LiveWrite, error: str
     }
     s.status_text = match w.kind {
         .Send => "Sent message to ${w.target} via AMQP 1.0"
+        .Cancel => "Cancelled #${w.seq} on ${w.target}"
         .Resend => "Sent a copy of #${w.seq} to ${w.target}"
         .Replay => "Replayed DLQ #${w.seq} to ${w.target}"
     }
     if w.kind == .Replay { s.forget_replayed(w, [w.seq]) }
+    if w.due_ms > 0 { s.show_scheduled(w.target, w.seq, w.due_ms) }
     s.refresh_after(w)
 }
 
@@ -210,6 +220,7 @@ pub fn AppState.leave_namespace(mut s: AppState) {
     s.read_keeps_status = false
     s.pending_recount = []
     s.pending_settings = .None
+    s.pending_rules = .None
     s.entities = []
 }
 

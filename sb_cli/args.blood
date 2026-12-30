@@ -34,7 +34,19 @@ pub enum Command {
     /// Without `confirmed`, only tells what it would do.
     Purge { entity: str, confirmed: bool }
     /// A `body` of `-` stands for standard input.
-    Send { entity: str, draft: sb_core.MessageDraft }
+    /// `at` is when to deliver it, as the user wrote it.
+    Send { entity: str, draft: sb_core.MessageDraft, at: Option<str> }
+    /// Cancels scheduled messages. Without `confirmed`, only tells what it would do.
+    Cancel { entity: str, seqs: Vec<u64>, confirmed: bool }
+    /// The filters of a subscription.
+    Filters { entity: str }
+    AddFilter { entity: str, name: str, filter: sb_core.RuleFilter, action: str }
+    /// Keeps the parts that are `.None`.
+    ChangeFilter { entity: str, name: str, filter: Option<sb_core.RuleFilter>, action: Option<str> }
+    /// Without `confirmed`, only tells what it would do.
+    DeleteFilter { entity: str, name: str, confirmed: bool }
+    /// Deletes a queue, topic or subscription. Without `confirmed`, only tells what it would do.
+    Delete { entity: str, confirmed: bool }
     /// Serves the read commands to an AI assistant until standard input closes, and also replay and
     /// send when `allow_changes` is set.
     Mcp { allow_changes: bool }
@@ -57,10 +69,18 @@ pub struct UsageError {
 const MAX_MESSAGES: u64 = 5000
 const FLAGS: [str; 8] = ["--help", "--json", "--demo", "--emulator", "--dlq", "--all", "--yes", "--allow-changes"]
 
-/// Whether running `c` can change the namespace.
+/// Whether running `c` changes entities or filters.
+pub fn Command.manages(c: Command) -> bool {
+    match c {
+        .AddFilter { .. } | .ChangeFilter { .. } | .DeleteFilter { confirmed: true, .. } | .Delete { confirmed: true, .. } => true
+        _ => false
+    }
+}
+
+/// Whether running `c` sends or removes messages.
 pub fn Command.changes(c: Command) -> bool {
     match c {
-        .Send { .. } | .Replay { confirmed: true, .. } | .Purge { confirmed: true, .. } => true
+        .Send { .. } | .Replay { confirmed: true, .. } | .Purge { confirmed: true, .. } | .Cancel { confirmed: true, .. } => true
         _ => false
     }
 }
@@ -80,6 +100,11 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let confirmed = false
     let allow_changes = false
     let draft = sb_core.MessageDraft {}
+    let at: Option<str> = .None
+    let filter_name = ""
+    let sql: Option<str> = .None
+    let conditions: Vec<sb_core.MessageProp> = []
+    let action: Option<str> = .None
 
     if args.is_empty() { return Invocation { command: .Help } }
 
@@ -134,6 +159,14 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             "--yes" => { confirmed = true }
             "--allow-changes" => { allow_changes = true }
             "--body" => { draft.body = value_of(args, a, inline, mut i)? }
+            "--at" => { at = .Some(value_of(args, a, inline, mut i)?) }
+            "--name" => { filter_name = value_of(args, a, inline, mut i)? }
+            "--sql" => { sql = .Some(value_of(args, a, inline, mut i)?) }
+            "--match" => {
+                let typed = value_of(args, a, inline, mut i)?
+                conditions.push(sb_core.parse_condition(typed) catch { e => fail UsageError { detail: "--match: ${sb_core.error_text(e)}" } })
+            }
+            "--action" => { action = .Some(value_of(args, a, inline, mut i)?) }
             "--id" => { draft.message_id = value_of(args, a, inline, mut i)? }
             "--correlation-id" => { draft.correlation_id = value_of(args, a, inline, mut i)? }
             "--session" => { draft.session_id = value_of(args, a, inline, mut i)? }
@@ -186,9 +219,50 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
         }
         "send" => {
             max_words = 2
-            for o in ["--body", "--id", "--correlation-id", "--session", "--content-type"] { options.push(o.clone()) }
+            for o in ["--body", "--at", "--id", "--correlation-id", "--session", "--content-type"] { options.push(o.clone()) }
             if !given.contains("--body") { fail UsageError { detail: "--body is missing; use '--body -' to read it from standard input" } }
-            Command.Send { entity, draft }
+            Command.Send { entity, draft, at }
+        }
+        "cancel" => {
+            max_words = 2
+            for o in ["--seq", "--yes"] { options.push(o.clone()) }
+            let seqs: Vec<u64> = []
+            for p in picks { if p is .Sequences { list } { seqs = list.clone() } }
+            if picks.len() > 1 { fail UsageError { detail: "--seq can be given once; separate the numbers with commas" } }
+            if seqs.is_empty() && !given.contains("--all") && !given.contains("--reason") {
+                fail UsageError { detail: "--seq is missing; it takes the numbers of the scheduled messages to cancel" }
+            }
+            Command.Cancel { entity, seqs, confirmed }
+        }
+        "filters" => {
+            max_words = 2
+            Command.Filters { entity }
+        }
+        "add-filter" | "change-filter" => {
+            max_words = 2
+            for o in ["--name", "--sql", "--match", "--action"] { options.push(o.clone()) }
+            need_name(filter_name)?
+            let wanted = filter_of(sql, conditions)?
+            if name == "add-filter" {
+                let .Some(f) = wanted else { fail UsageError { detail: "choose the messages with --sql or --match" } }
+                Command.AddFilter { entity, name: filter_name, filter: f, action: action ?? "" }
+            } else {
+                if wanted is .None && action is .None { fail UsageError { detail: "say what to change with --sql, --match or --action" } }
+                Command.ChangeFilter { entity, name: filter_name, filter: wanted, action }
+            }
+        }
+        "delete-filter" => {
+            max_words = 2
+            for o in ["--name", "--yes"] { options.push(o.clone()) }
+            need_name(filter_name)?
+            Command.DeleteFilter { entity, name: filter_name, confirmed }
+        }
+        "delete" => {
+            max_words = 2
+            options.push("--yes")
+            // Never the entity of the connection string, which is easy to forget about.
+            if entity.is_empty() { fail UsageError { detail: "name the queue, topic or subscription to delete" } }
+            Command.Delete { entity, confirmed }
         }
         _ => fail UsageError { detail: "unknown command '$name'" }
     }
@@ -196,8 +270,22 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     for o in given {
         if !options.contains(o) { fail UsageError { detail: "$o does not apply to '$name'" } }
     }
-    if source == .Demo && (command.changes() || allow_changes) { fail UsageError { detail: "the demo data cannot be changed from here" } }
+    if source == .Demo && (command.changes() || command.manages() || allow_changes) { fail UsageError { detail: "the demo data cannot be changed from here" } }
     Invocation { command, source, json }
+}
+
+priv fn need_name(name: str) fails { UsageError } {
+    if name.is_empty() { fail UsageError { detail: "--name is missing; 'sbx filters' lists the names" } }
+}
+
+priv fn filter_of(sql: Option<str>, conditions: Vec<sb_core.MessageProp>) -> Option<sb_core.RuleFilter> fails { UsageError } {
+    if sql is .Some(expression) {
+        if !conditions.is_empty() { fail UsageError { detail: "choose one of --sql and --match" } }
+        return .Some(.Sql { expression: expression.clone() })
+    }
+    if conditions.is_empty() { return .None }
+    sb_core.check_conditions(conditions) catch { e => fail UsageError { detail: "--match: ${sb_core.error_text(e)}" } }
+    .Some(.Match { conditions: conditions.clone() })
 }
 
 /// Reads numbers separated by commas.
@@ -235,7 +323,12 @@ pub fn with_entity(command: Command, fallback: str) -> Command fails { UsageErro
         }
         .Replay { entity, pick, confirmed } => .Replay { entity: entity_or(entity, fallback)?, pick: pick.clone(), confirmed }
         .Purge { entity, confirmed } => .Purge { entity: entity_or(entity, fallback)?, confirmed }
-        .Send { entity, draft } => .Send { entity: entity_or(entity, fallback)?, draft: draft.clone() }
+        .Send { entity, draft, at } => .Send { entity: entity_or(entity, fallback)?, draft: draft.clone(), at: at.clone() }
+        .Cancel { entity, seqs, confirmed } => .Cancel { entity: entity_or(entity, fallback)?, seqs: seqs.clone(), confirmed }
+        .Filters { entity } => .Filters { entity: entity_or(entity, fallback)? }
+        .AddFilter { entity, name, filter, action } => .AddFilter { entity: entity_or(entity, fallback)?, name: name.clone(), filter: filter.clone(), action: action.clone() }
+        .ChangeFilter { entity, name, filter, action } => .ChangeFilter { entity: entity_or(entity, fallback)?, name: name.clone(), filter: filter.clone(), action: action.clone() }
+        .DeleteFilter { entity, name, confirmed } => .DeleteFilter { entity: entity_or(entity, fallback)?, name: name.clone(), confirmed }
         .Reasons { entity, max } => .Reasons { entity: entity_or(entity, fallback)?, max }
         _ => command.clone()
     }

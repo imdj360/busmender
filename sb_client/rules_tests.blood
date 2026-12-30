@@ -1,0 +1,71 @@
+namespace sb_client
+
+const SUB: str = "events/Subscriptions/billing"
+const RULE_FEED: str = r#"<feed><title type="text">Rules</title><entry><content><RuleDescription><Filter i:type="TrueFilter"><SqlExpression>1=1</SqlExpression></Filter><Action i:type="EmptyRuleAction"/><Name>$Default</Name></RuleDescription></content></entry></feed>"#
+
+priv fn sql_rule(name: str) -> sb_core.SubscriptionRule {
+    sb_core.SubscriptionRule { name: name.clone(), filter: .Sql { expression: "a > 1" } }
+}
+
+test "the filters of a subscription are read" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused") } {
+        http.ClientStubCtrl.on_get("/$SUB/Rules", 200, RULE_FEED)
+        let rules = live_rules(cloud_config(""), SUB)?
+        assert rules.len() == 1 && rules[0].name == "$$Default"
+        assert (http.ClientStubCtrl.requests()[0].headers.get("Authorization") ?? "").starts_with("SharedAccessSignature ")
+    }
+}
+
+test "a subscription of an unknown topic has no filters to show" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused") } {
+        http.ClientStubCtrl.on_get("/$SUB/Rules", 200, "<feed><title type=\"text\">Publicly Listed Services</title></feed>")
+        assert (try live_rules(cloud_config(""), SUB)) == .Err(sb_core.SbError.EntityNotFound { path: SUB })
+    }
+}
+
+test "a new filter never replaces one, and a changed one never adds one" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        let target = "/$SUB/Rules/big?api-version=2021-05"
+        http.ClientStubCtrl.on(.Put, .Target { target }, 201, "")
+        sb_core.ServiceBusAdmin.put_rule(SUB, sql_rule("big"), false)?
+        sb_core.ServiceBusAdmin.put_rule(SUB, sql_rule("big"), true)?
+        let sent = http.ClientStubCtrl.requests()
+        assert no_header(sent[0], "If-Match") && sent[1].headers.get("If-Match") is .Some("*")
+        assert sent_body(sent[0]).contains("<SqlExpression>a &gt; 1</SqlExpression>")
+        assert sent[0].headers.get("Content-Type") is .Some("application/atom+xml;type=entry;charset=utf-8")
+    }
+}
+
+test "refused filters say why" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        http.ClientStubCtrl.on(.Put, .Target { target: "/$SUB/Rules/big?api-version=2021-05" }, 409, "<Error><Code>409</Code><Detail>x</Detail></Error>")
+        assert "${try sb_core.ServiceBusAdmin.put_rule(SUB, sql_rule("big"), false)}".contains("the filter big already exists")
+        http.ClientStubCtrl.on(.Put, .Target { target: "/$SUB/Rules/bad?api-version=2021-05" }, 400, "<Error><Code>400</Code><Detail>There was an error parsing the SQL expression. [Token line=1]  TrackingId:9</Detail></Error>")
+        let bad = "${try sb_core.ServiceBusAdmin.put_rule(SUB, sql_rule("bad"), false)}"
+        assert bad.contains("error parsing the SQL expression. [Token line=1]") && !bad.contains("Tracking")
+        http.ClientStubCtrl.on(.Put, .Target { target: "/$SUB/Rules/gone?api-version=2021-05" }, 404, "")
+        assert "${try sb_core.ServiceBusAdmin.put_rule(SUB, sql_rule("gone"), true)}".contains("$SUB/Rules/gone")
+    }
+}
+
+test "only the named entity or filter is deleted" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        http.ClientStubCtrl.on(.Delete, .Target { target: "/orders?api-version=2021-05" }, 200, "")
+        http.ClientStubCtrl.on(.Delete, .Target { target: "/$SUB/Rules/$$Default?api-version=2021-05" }, 200, "")
+        sb_core.ServiceBusAdmin.delete_entity("orders")?
+        sb_core.ServiceBusAdmin.delete_rule(SUB, "$$Default")?
+        http.ClientStubCtrl.on(.Delete, .Target { target: "/gone?api-version=2021-05" }, 404, "")
+        assert (try sb_core.ServiceBusAdmin.delete_entity("gone")) == .Err(sb_core.SbError.EntityNotFound { path: "gone" })
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "a name that would delete something else is not sent" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        for bad in ["", "a/..", "a?b", "/", "$SUB/Rules/big"] { assert (try sb_core.ServiceBusAdmin.delete_entity(bad)).is_err() }
+        for bad in ["", "..", "a/b", "a?b"] { assert (try sb_core.ServiceBusAdmin.delete_rule(SUB, bad)).is_err() }
+        assert (try sb_core.ServiceBusAdmin.delete_rule("orders", "$$Default")).is_err()
+        assert (try sb_core.ServiceBusAdmin.put_rule("orders", sql_rule("x"), false)).is_err()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

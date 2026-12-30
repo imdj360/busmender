@@ -56,6 +56,57 @@ int32_t sb_amqp_send(
     uint32_t *err_len
 );
 
+// Returned when the service answered and refused. Nothing was changed.
+#define SB_AMQP_REFUSED (-4)
+
+// Has the service deliver a message at `due_ms`, in milliseconds since 1970. *seq becomes its
+// sequence number.
+int32_t sb_amqp_schedule(
+    const char *host,
+    uint16_t port,
+    int32_t use_tls,
+    const char *sas_token,
+    const char *entity_path,
+    const char *message_id,
+    const char *correlation_id,
+    const char *session_id,
+    const char *content_type,
+    const char *body,
+    size_t body_len,
+    uint64_t due_ms,
+    uint32_t timeout_ms,
+    uint64_t *seq,
+    uint8_t *err_buf,
+    size_t err_cap,
+    uint32_t *err_len
+);
+
+// What sb_amqp_cancel_scheduled reports for each message.
+enum {
+    SB_CANCEL_NOT_TRIED = 0,
+    SB_CANCEL_DONE = 1,
+    SB_CANCEL_REFUSED = 2,
+    SB_CANCEL_UNCERTAIN = 3,
+};
+
+// Cancels the scheduled messages `seqs`, one after another. Returns 0 when each was tried; err_buf
+// then says why the first refused one was refused. Otherwise err_buf says why it stopped.
+int32_t sb_amqp_cancel_scheduled(
+    const char *host,
+    uint16_t port,
+    int32_t use_tls,
+    const char *sas_token,
+    const char *entity_path,
+    const uint64_t *seqs,
+    size_t count,
+    uint32_t timeout_ms,
+    uint8_t *results,
+    size_t results_cap,
+    uint8_t *err_buf,
+    size_t err_cap,
+    uint32_t *err_len
+);
+
 // Sends a changed copy of active message `seq`; the original stays in the queue. Empty fields
 // keep their original values.
 int32_t sb_amqp_resend(

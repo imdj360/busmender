@@ -43,6 +43,8 @@ pub struct BrokerOptions {
     short_peeks: bool = false
     /// Pause for 400 ms after every hundred dead letters sent.
     pausing: bool = false
+    /// Active message 2 is scheduled, and the others were once.
+    second_scheduled: bool = false
     /// Refuse every peek this many times as too busy before answering it.
     busy_peeks: u16 = 0
 }
@@ -66,6 +68,7 @@ pub fn Broker.start(o: BrokerOptions) -> Broker needs { MockBrokerNative } {
     if o.slow_releases { flags += 512 }
     if o.short_peeks { flags += 1024 }
     if o.pausing { flags += 2048 }
+    if o.second_scheduled { flags += 4096 }
     flags += o.busy_peeks.to_u32() * 65536
     let port: u16 = 0
     let handle = MockBrokerNative.start(o.dlq_messages, o.active_messages, o.body_size, o.sender_credit_delay_ms, flags, mut port)
@@ -107,6 +110,11 @@ pub fn Broker.dlq_sent(b: Broker) -> u32 needs { MockBrokerNative } {
 /// Peeks asked for, including refused ones.
 pub fn Broker.peeks(b: Broker) -> u32 needs { MockBrokerNative } {
     MockBrokerNative.stat(b.handle, 5)
+}
+
+/// Scheduled messages that were not cancelled.
+pub fn Broker.scheduled(b: Broker) -> u32 needs { MockBrokerNative } {
+    MockBrokerNative.stat(b.handle, 6)
 }
 
 /// `key=value` lines describing the last message the client sent.

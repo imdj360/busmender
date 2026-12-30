@@ -1,0 +1,45 @@
+namespace sb_core
+
+const TIME_FORMS: str = "write a delay such as 30m, 2h or 1d, or a time such as 2026-12-31T08:00:00Z"
+const MAX_DELAY_SECS: i64 = 3650 * 86_400
+
+/// When to send, in milliseconds since 1970: a delay from `now_secs`, or a date and time with its
+/// time zone. Service Bus would send at once for a time in the past, so that is refused.
+pub fn parse_send_time(text: str, now_secs: i64) -> u64 fails { SbError } {
+    let t = text.trim()
+    let due_ms = if delay_secs(t) is .Some(delay) {
+        if delay > MAX_DELAY_SECS { fail SbError.InvalidTime { reason: "the time is more than ten years away" } }
+        (now_secs + delay) * 1000
+    } else {
+        let at = std.time.parse_rfc3339(t) catch {
+            std.Malformed { .. } => {
+                if (try std.time.parse_rfc3339("${t}Z")) is .Ok(_) {
+                    fail SbError.InvalidTime { reason: "the time zone is missing; add Z for UTC, or an offset such as +01:00" }
+                }
+                fail SbError.InvalidTime { reason: TIME_FORMS.clone() }
+            }
+        }
+        at.ns / 1_000_000
+    }
+    if due_ms <= now_secs * 1000 { fail SbError.InvalidTime { reason: "the time is in the past" } }
+    if due_ms > (now_secs + MAX_DELAY_SECS) * 1000 { fail SbError.InvalidTime { reason: "the time is more than ten years away" } }
+    due_ms.to_u64()
+}
+
+/// The seconds in a delay such as `2h`. More than ten years may come out as any larger number.
+priv fn delay_secs(t: str) -> Option<i64> {
+    if t.len() < 2 { return .None }
+    let unit: u64 = match t.byte(t.len() - 1) {
+        'm' => 60
+        'h' => 3600
+        'd' => 86_400
+        _ => return .None
+    }
+    let n = std.num.parse_u64(t[0..t.len() - 1]) catch { Malformed | std.Overflow => return .None }
+    let capped: u64 = if n > 10_000_000 { 10_000_000 } else { n }
+    .Some((capped * unit).to_i64())
+}
+
+pub fn utc_text(ms: u64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: (ms / 1000).to_i64() * 1_000_000_000 })
+}

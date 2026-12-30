@@ -13,14 +13,14 @@ fn peek_command(entity: str, sub_queue: sb_core.SubQueue, from_seq: u64, max: u3
 test "list shows each entity with its counts" {
     provide { sb_core.MemRead(demo_store()) } {
         let lines = run_with(.List { filter: "orders" }, false, true)?.text.split("\n")
-        assert lines[0] == "ENTITY  KIND   ACTIVE  DEAD"
-        assert lines[1] == "orders  Queue  3       3"
+        assert lines[0] == "ENTITY  KIND   ACTIVE  SCHEDULED  DEAD"
+        assert lines[1] == "orders  Queue  3       1          3"
     }
 }
 
 test "unknown counts are not shown as zero" {
     provide { sb_core.MemRead(demo_store()) } {
-        assert run_with(.List { filter: "orders" }, false, false)?.text.contains("orders  Queue  -       -")
+        assert run_with(.List { filter: "orders" }, false, false)?.text.contains("orders  Queue  -       -          -")
         let json = run_with(.List { filter: "orders" }, true, false)?.text
         assert json.contains("\"kind\": \"queue\"")
         assert json.contains("\"activeCount\": null")
@@ -128,6 +128,7 @@ test "peek reads a real AMQP connection" {
 layer LimitedRead(store: sb_core.MemStore, most: u32): sb_core.ServiceBusRead {
     fn list_entities() -> Vec<sb_core.EntityInfo> fails { sb_core.SbError } { store.list_entities() }
     fn entity_counts(path: str) -> sb_core.EntityCounts fails { sb_core.SbError } { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
+    fn rules(path: str) -> Vec<sb_core.SubscriptionRule> fails { sb_core.SbError } { store.rules(path)? }
     fn entity_settings(path: str) -> Vec<sb_core.EntitySetting> fails { sb_core.SbError } { store.entity_settings(path)? }
     fn peek(entity_path: str, sub_queue: sb_core.SubQueue, from_seq: u64, max_count: u32) -> Vec<sb_core.ServiceBusMessage> fails { sb_core.SbError } {
         if max_count > most { fail sb_core.SbError.TooLarge { mebibytes: 100 } }

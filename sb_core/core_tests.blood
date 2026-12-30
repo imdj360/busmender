@@ -115,7 +115,7 @@ test "mem store replay delivers to the chosen queue" {
     let store = MemStore.seeded()
     let _ = store.replay_dlq("orders", "inventory-sync", 981, .None)?
     assert store.peek("inventory-sync", .Active, 0, 50)?.len() == 2
-    assert store.peek("orders", .Active, 0, 50)?.len() == 3
+    assert store.peek("orders", .Active, 0, 50)?.len() == 4
     assert store.peek("orders", .DeadLetter, 0, 50)?.len() == 2
 }
 

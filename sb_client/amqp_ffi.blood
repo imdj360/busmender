@@ -33,6 +33,35 @@ shareable extern service AmqpNative {
         mut err_buf: [u8],
         mut err_len: u32,
     ) -> i32 = "sb_amqp_send"
+    fn schedule(
+        host: std.ffi.CStr,
+        port: u16,
+        use_tls: i32,
+        sas_token: std.ffi.CStr,
+        entity_path: std.ffi.CStr,
+        message_id: std.ffi.CStr,
+        correlation_id: std.ffi.CStr,
+        session_id: std.ffi.CStr,
+        content_type: std.ffi.CStr,
+        body: [u8],
+        due_ms: u64,
+        timeout_ms: u32,
+        mut seq: u64,
+        mut err_buf: [u8],
+        mut err_len: u32,
+    ) -> i32 = "sb_amqp_schedule"
+    fn cancel_scheduled(
+        host: std.ffi.CStr,
+        port: u16,
+        use_tls: i32,
+        sas_token: std.ffi.CStr,
+        entity_path: std.ffi.CStr,
+        seqs: [u64],
+        timeout_ms: u32,
+        mut results: [u8],
+        mut err_buf: [u8],
+        mut err_len: u32,
+    ) -> i32 = "sb_amqp_cancel_scheduled"
     fn resend(
         host: std.ffi.CStr,
         port: u16,
@@ -116,7 +145,8 @@ const PEEK_BUFFER_START: u64 = 2 * 1024 * 1024
 const PEEK_BUFFER_MAX: u64 = 64 * 1024 * 1024
 const BUFFER_TOO_SMALL: i32 = -2
 const BUSY: i32 = -3
-const RESULT_REPLAYED: u8 = 1
+const REFUSED: i32 = -4
+const RESULT_DONE: u8 = 1
 const RESULT_REFUSED: u8 = 2
 const RESULT_UNCERTAIN: u8 = 3
 
@@ -199,6 +229,78 @@ pub fn amqp_send(
         let msg = std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "AMQP send failed"
         fail sb_core.SbError.Transport { detail: msg }
     }
+}
+
+/// Has Service Bus deliver a message at `due_ms` and returns its sequence number.
+pub fn amqp_schedule(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    draft: sb_core.MessageDraft,
+    due_ms: u64,
+    sas_token: str,
+    timeout_ms: u32,
+) -> u64 needs { AmqpNative } fails { sb_core.SbError } {
+    let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let err_len: u32 = 0
+    let seq: u64 = 0
+    let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
+    let body_bytes = std.bytes.of_str(draft.body)
+    let rc = provide { std.mem.Arena } {
+        let c_host = cstr(cfg.endpoint_host)?
+        let c_sas = cstr(sas_token)?
+        let c_ent = cstr(entity_path)?
+        let c_mid = cstr(draft.message_id)?
+        let c_cid = cstr(draft.correlation_id)?
+        let c_sid = cstr(draft.session_id)?
+        let c_ct = cstr(draft.content_type)?
+        AmqpNative.schedule(
+            c_host, cfg.port, use_tls, c_sas, c_ent,
+            c_mid, c_cid, c_sid, c_ct,
+            body_bytes.view_of(), due_ms, timeout_ms, mut seq,
+            mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
+        )
+    }
+    if rc == 0 { return seq }
+    let detail = std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "scheduling failed"
+    if rc == REFUSED { fail sb_core.SbError.Refused { detail: without_tracking(detail) } }
+    fail sb_core.SbError.Transport { detail }
+}
+
+/// Cancels the scheduled messages `seqs`. A failure to connect is reported as having stopped before
+/// the first one.
+pub fn amqp_cancel_scheduled(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    seqs: Vec<u64>,
+    sas_token: str,
+    timeout_ms: u32,
+) -> sb_core.CancelReport needs { AmqpNative } fails { sb_core.SbError } {
+    let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let err_len: u32 = 0
+    let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
+    let results: Vec<u8> = Vec.filled(seqs.len(), 0u8)
+    let rc = provide { std.mem.Arena } {
+        let c_host = cstr(cfg.endpoint_host)?
+        let c_sas = cstr(sas_token)?
+        let c_ent = cstr(entity_path)?
+        AmqpNative.cancel_scheduled(
+            c_host, cfg.port, use_tls, c_sas, c_ent, seqs.view_of(), timeout_ms,
+            mut results.items.slice_mut(0, results.len()),
+            mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
+        )
+    }
+    let msg = std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "cancelling failed"
+    let report = sb_core.CancelReport {}
+    if rc != 0 { report.stopped = msg } else { report.refusal = without_tracking(msg) }
+    for i in 0..seqs.len() {
+        match results[i] {
+            RESULT_DONE => report.cancelled.push(seqs[i])
+            RESULT_REFUSED => report.refused.push(seqs[i])
+            RESULT_UNCERTAIN => { report.uncertain = seqs[i] }
+            _ => ()
+        }
+    }
+    report
 }
 
 /// Sends a changed copy of active message `seq` of `entity_path` to `target_path`. The original
@@ -335,7 +437,7 @@ pub fn amqp_replay_many(
     if rc != 0 { report.stopped = msg } else { report.refusal = msg }
     for i in 0..items.len() {
         match results[i] {
-            RESULT_REPLAYED => report.replayed.push(items[i].seq)
+            RESULT_DONE => report.replayed.push(items[i].seq)
             RESULT_REFUSED => report.refused.push(items[i].seq)
             RESULT_UNCERTAIN => { report.uncertain = items[i].seq }
             _ => ()
@@ -410,6 +512,7 @@ priv fn decode_message(m: std.json.Cursor) -> sb_core.ServiceBusMessage fails { 
         subject: m.str_or("subject", "")?
         delivery_count: m.u64_or("delivery_count", 0)?.to_u32()
         enqueued_time_utc: m.str_or("enqueued_time_utc", "")?
+        scheduled_for_utc: m.str_or("scheduled_for_utc", "")?
         dead_letter_reason: m.str_or("dead_letter_reason", "")?
         dead_letter_error_description: m.str_or("dead_letter_error_description", "")?
         body: m.str_or("body", "")?

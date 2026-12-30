@@ -10,6 +10,7 @@ test "an exported message keeps every field" {
         subject: "OrderCreated"
         delivery_count: 10
         enqueued_time_utc: "2026-12-30T15:03:55Z"
+        scheduled_for_utc: "2026-12-31T08:00:00Z"
         dead_letter_reason: "Boom"
         dead_letter_error_description: "It said \"no\""
         body: "line 1\nline 2 \\ é"
@@ -26,6 +27,7 @@ test "an exported message keeps every field" {
     assert o.str_or("subject", "")? == "OrderCreated"
     assert o.field("deliveryCount")?.as_u64()? == 10
     assert o.str_or("enqueuedTimeUtc", "")? == "2026-12-30T15:03:55Z"
+    assert o.str_or("scheduledForUtc", "")? == "2026-12-31T08:00:00Z"
     assert o.str_or("deadLetterReason", "")? == "Boom"
     assert o.str_or("deadLetterErrorDescription", "")? == "It said \"no\""
     assert o.str_or("body", "")? == "line 1\nline 2 \\ é"

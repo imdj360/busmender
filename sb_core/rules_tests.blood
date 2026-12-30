@@ -1,0 +1,97 @@
+namespace sb_core
+
+/// As Azure returned it, apart from the rules `any` and `typed`.
+const RULES_FEED: str = r#"<feed xmlns="http://www.w3.org/2005/Atom"><title type="text">Rules</title><entry xml:base="https://ns/t/Subscriptions/s/Rules"><title type="text">$Default</title><content type="application/xml"><RuleDescription xmlns="http://schemas.microsoft.com/netservices/2010/10/servicebus/connect" xmlns:i="http://www.w3.org/2001/XMLSchema-instance"><Filter i:type="TrueFilter"><SqlExpression>1=1</SqlExpression><CompatibilityLevel>20</CompatibilityLevel></Filter><Action i:type="EmptyRuleAction"/><CreatedAt>2026-12-30T22:38:31Z</CreatedAt><Name>$Default</Name></RuleDescription></content></entry><entry><title type="text">big</title><content type="application/xml"><RuleDescription><Filter i:type="SqlFilter"><SqlExpression>amount &gt; 100 AND region = 'eu'</SqlExpression><CompatibilityLevel>20</CompatibilityLevel><Parameters/></Filter><Action i:type="SqlRuleAction"><SqlExpression>SET seen = 1</SqlExpression><CompatibilityLevel>20</CompatibilityLevel></Action><Name>big</Name></RuleDescription></content></entry><entry><title type="text">corr</title><content type="application/xml"><RuleDescription><Filter i:type="CorrelationFilter"><CorrelationId>c1</CorrelationId><Label>A &amp; B</Label><Properties><KeyValueOfstringanyType><Key>tenant</Key><Value i:type="d6p1:string" xmlns:d6p1="http://www.w3.org/2001/XMLSchema">acme</Value></KeyValueOfstringanyType></Properties></Filter><Action i:type="EmptyRuleAction"/><Name>corr</Name></RuleDescription></content></entry><entry><content><RuleDescription><Filter i:type="CorrelationFilter"><Properties><KeyValueOfstringanyType><Key>size</Key><Value i:type="d6p1:int" xmlns:d6p1="http://www.w3.org/2001/XMLSchema">5</Value></KeyValueOfstringanyType></Properties></Filter><Action i:type="EmptyRuleAction"/><Name>typed</Name></RuleDescription></content></entry><entry><content><RuleDescription><Filter i:type="NewFilter"><X>1</X></Filter><Action i:type="EmptyRuleAction"/><Name>any</Name></RuleDescription></content></entry></feed>"#
+
+fn condition(key: str, value: str) -> MessageProp { MessageProp { key: key.clone(), value: value.clone() } }
+
+test "the filters of a subscription are read as Azure describes them" {
+    let rules = parse_rules(RULES_FEED)
+    assert rules.len() == 5
+    assert rules[0] == SubscriptionRule { name: "$$Default", filter: .Sql { expression: "1=1" } }
+    assert rules[1] == SubscriptionRule { name: "big", filter: .Sql { expression: "amount > 100 AND region = 'eu'" }, action: "SET seen = 1" }
+    assert rules[2].filter == .Match { conditions: [condition("sys.CorrelationId", "c1"), condition("sys.Label", "A & B"), condition("tenant", "acme")] }
+    assert rules[2].can_change()
+}
+
+test "a filter that would lose something when it is written again cannot be changed" {
+    let rules = parse_rules(RULES_FEED)
+    assert rules[3].filter.text() == "size=5" && rules[3].fixed.contains("size")
+    assert !rules[3].can_change() && !rules[4].can_change()
+    assert rules[4].filter.text().contains("NewFilter")
+    let with_parameters = parse_rules(RULES_FEED.replace("<Parameters/>", "<Parameters><KeyValueOfstringanyType/></Parameters>"))
+    assert !with_parameters[1].can_change()
+    assert (try rule_entry(rules[3])).is_err()
+}
+
+test "a rule reads back as it was written" {
+    let rules: Vec<SubscriptionRule> = [
+        SubscriptionRule { name: "a", filter: .Sql { expression: "x < 1 AND y = '<b> & c'" }, action: "SET z = '>'" },
+        SubscriptionRule { name: "b", filter: .Match { conditions: [condition("sys.MessageId", "m"), condition("sys.Label", "<l>"), condition("a&b", "c>d")] } },
+    ]
+    for r in rules {
+        let entry = rule_entry(r)?
+        let read = parse_rules(entry.replace("</RuleDescription>", "<Name>${r.name}</Name></RuleDescription>"))
+        assert read.len() == 1 && read[0] == r
+    }
+}
+
+test "Azure wants the parts of a match filter in its own order" {
+    let entry = rule_entry(SubscriptionRule { name: "a", filter: .Match { conditions: [condition("p", "1"), condition("sys.ContentType", "c"), condition("sys.CorrelationId", "i")] } })?
+    let id = entry.find("<CorrelationId>")?
+    let content = entry.find("<ContentType>")?
+    let props = entry.find("<Properties>")?
+    assert id < content && content < props
+}
+
+test "match conditions are typed as key=value" {
+    let want: Vec<MessageProp> = [condition("sys.Label", "OrderCreated"), condition("tenant", "a=b")]
+    assert parse_match(" sys.label = OrderCreated , tenant=a=b ")? == want
+    assert parse_match("sys.Subject=OrderCreated,tenant=a=b")? == want
+    assert match_text(want) == "sys.Label=OrderCreated, tenant=a=b"
+    for bad in ["", "tenant", "=x", "tenant=", "sys.Nope=1", "a=1,a=2", "sys.label=1,sys.Subject=2", "a=1,,b=2"] {
+        assert (try parse_match(bad)) is .Err(.InvalidRule { .. })
+    }
+}
+
+test "conditions that cannot be typed on one line are recognised" {
+    assert is_typeable([condition("a", "b")])
+    for bad in [condition("a", "b,c"), condition("a=b", "c"), condition("a", " b"), condition("sys.own", "c")] { assert !is_typeable([bad.clone()]) }
+}
+
+test "rule names that could change the request are refused" {
+    for good in ["$$Default", "big.orders-2_x"] { assert is_rule_name(good) }
+    for bad in ["", "a/b", "a?b", "..", ".", "a b", "a%2f"] { assert !is_rule_name(bad) }
+}
+
+test "filters that do not do what they seem to are pointed out" {
+    let all = SubscriptionRule { name: "$$Default", filter: .Sql { expression: " 1 = 1 " } }
+    let big = SubscriptionRule { name: "big", filter: .Sql { expression: "amount > 1" } }
+    assert rules_note([]).contains("receives no messages")
+    assert rules_note([all.clone(), big.clone()]).contains("'$$Default' matches every message")
+    assert rules_note([all]) == "" && rules_note([big]) == ""
+}
+
+test "demo entities and filters can be deleted" {
+    let s = MemStore.seeded()
+    let sub = "order-events/Subscriptions/audit"
+    s.create_entity(.Subscription, sub, [])?
+    assert s.rules(sub)?.len() == 1
+    let big = SubscriptionRule { name: "big", filter: .Sql { expression: "a > 1" } }
+    s.put_rule(sub, big, false)?
+    assert (try s.put_rule(sub, big, false)).is_err()
+    big.action = "SET a = 1"
+    s.put_rule(sub, big, true)?
+    assert s.rules(sub)?[1].action == "SET a = 1"
+    s.delete_rule(sub, "$$Default")?
+    assert s.rules(sub)?.len() == 1
+    assert (try s.delete_rule(sub, "$$Default")).is_err()
+    assert (try s.put_rule(sub, SubscriptionRule { name: "new", filter: .Sql { expression: "a" } }, true)).is_err()
+    let before = s.list_entities().len()
+    s.delete_entity("orders")?
+    assert s.list_entities().len() == before - 1
+    // Its three subscriptions go with it.
+    s.delete_entity("order-events")?
+    assert s.list_entities().len() == before - 5
+    assert (try s.delete_entity("orders")) is .Err(.EntityNotFound { .. })
+}

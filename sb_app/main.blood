@@ -111,6 +111,7 @@ priv fn run_window(
     defer r.close()
     let running = true
     while running {
+        state.clock_secs = std.time.wall_ns() / 1_000_000_000
         running = r.next(
             mut state,
             { st, mut shell =>

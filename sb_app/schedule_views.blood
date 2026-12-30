@@ -1,0 +1,57 @@
+namespace sb_app
+
+fn dialog_styles(mut v: ui.View<Msg>) -> (ui.StyleId, ui.StyleId) {
+    let backdrop = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000, 0.65))
+        overlay: true
+        blocks_input: true
+    })
+    let card = v.style(ui.Style {
+        bg: .Some(col_pane())
+        border: .Some(col_border_strong())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.45
+    })
+    (backdrop, card)
+}
+
+fn draw_cancel_scheduled_modal(s: AppState, mut v: ui.View<Msg>) {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let title_st = text_style(mut v, col_text(), font_bold(15.0))
+    let warn_st = text_style(mut v, col_amber(), font_regular(12.0))
+    v.col("csm_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("csm_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("csm_title", "Cancel scheduled message #${s.selected_seq}?", title_st)
+            v.col("csm_warn", ui.Box { w: .Fill, h: .Hug, style: warning_box_style(mut v) }) { mut v =>
+                v.text("csm_txt", "It is deleted from ${s.selected_entity} and will never be delivered. Export it first if you may need it.", warn_st)
+            }
+            v.row("csm_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("csm_sp", .Fill, .Hug)
+                v.button_styled("csm_keep", "Keep It", btn_secondary_style(mut v), .CloseModal)
+                v.button_styled("csm_go", "Cancel Message", btn_danger_style(mut v, s.can_write()), .ConfirmCancelScheduled)
+            }
+        }
+    }
+}
+
+fn draw_scheduled_on_topic_modal(s: AppState, mut v: ui.View<Msg>) {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let title_st = text_style(mut v, col_text(), font_bold(15.0))
+    let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
+    v.col("sot_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("sot_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("sot_title", "Scheduled as #${s.scheduled_seq} on ${s.scheduled_topic}", title_st)
+            v.text("sot_txt", "Keep this number if you may want to cancel the message. A topic does not list what is scheduled on it. To cancel it later:", sub_st)
+            v.text("sot_cmd", "sbx cancel ${s.scheduled_topic} --seq ${s.scheduled_seq} --yes", text_style(mut v, col_text(), font_mono(12.0)))
+            v.row("sot_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.button_styled("sot_cancel", "Cancel Message Now", btn_danger_style(mut v, s.can_write()), .CancelOnTopic)
+                v.spacer("sot_sp", .Fill, .Hug)
+                v.button_styled("sot_ok", "Done", btn_primary_style(mut v, true), .CloseModal)
+            }
+        }
+    }
+}

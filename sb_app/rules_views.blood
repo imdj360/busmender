@@ -1,0 +1,127 @@
+namespace sb_app
+
+/// The list scrolls once it is taller than this.
+const RULES_MAX_H: f32 = 330.0
+const RULE_ROW_H: f32 = 62.0
+
+fn draw_rules_modal(s: AppState, mut v: ui.View<Msg>) {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let title_st = text_style(mut v, col_text(), font_bold(15.0))
+    let note_st = text_style(mut v, col_text_muted(), font_regular(12.0))
+    let d = s.rules
+    v.col("rul_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("rul_card", ui.Box { w: ui.Sizing.fixed(640.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            if d.form is .Some(form) {
+                draw_rule_form(s, form, mut v)
+            } else {
+                v.text("rul_title", "Filters of ${d.path}", title_st)
+                v.text("rul_sub", "A message of the topic arrives here when at least one filter matches it.", note_st)
+                if d.loading {
+                    if d.error.is_empty() { v.text("rul_loading", "Reading the filters...", note_st) }
+                } else {
+                    draw_rule_list(s, mut v)
+                    let note = sb_core.rules_note(d.rules)
+                    if !note.is_empty() && d.error.is_empty() {
+                        v.col("rul_note", ui.Box { w: .Fill, h: .Hug, style: warning_box_style(mut v) }) { mut v =>
+                            v.text("rul_note_txt", note, text_style(mut v, col_amber(), font_regular(12.0)))
+                        }
+                    }
+                }
+                if !d.error.is_empty() { v.text("rul_error", d.error, text_style(mut v, col_red(), font_regular(12.0))) }
+                if s.read_only { v.text("rul_ro", "Read-Only Mode is ON, so nothing can be changed.", note_st) }
+                v.row("rul_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("rul_new", "+ New Filter", btn_primary_style(mut v, s.can_change_rules()), .NewRule)
+                    v.spacer("rul_sp", .Fill, .Hug)
+                    v.button_styled("rul_close", "Close", btn_secondary_style(mut v), .CloseModal)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_rule_list(s: AppState, mut v: ui.View<Msg>) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(col_card())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let wanted = RULE_ROW_H * s.rules.rules.len().to_f32()
+    let height = if wanted > RULES_MAX_H { RULES_MAX_H } else { wanted }
+    v.scroll("rul_scroll", ui.Box { w: .Fill, h: ui.Sizing.fixed(height), gap: 6.0 }) { mut v =>
+        for i in 0..s.rules.rules.len() {
+            let r = s.rules.rules[i]
+            let asked = s.rules.deleting == r.name
+            v.row_ix(i, ui.Box { w: .Fill, h: ui.Sizing.fixed(RULE_ROW_H - 6.0), gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                v.col("r_texts", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("r_name", "${sb_core.message_preview(r.name, 40)}  •  ${r.filter.kind_name()}${if r.action.is_empty() { "" } else { "  •  changes the message" }}", text_style(mut v, col_text(), font_semibold(12.0)))
+                    v.text("r_text", if asked { "Delete this filter? It cannot be undone." } else { sb_core.message_preview(r.filter.text(), 56) }, text_style(mut v, if asked { col_amber() } else { col_text_secondary() }, font_mono(11.0)))
+                }
+                if asked {
+                    v.button_styled("r_keep", "Keep", small_button_style(mut v, true), .AskDeleteRule { name: "" })
+                    v.button_styled("r_gone", if s.rules.saving { "Deleting…" } else { "Delete" }, btn_danger_style(mut v, s.can_change_rules()), .ConfirmDeleteRule)
+                } else {
+                    v.button_styled("r_edit", if s.read_only || !r.can_change() { "Open" } else { "Edit" }, small_button_style(mut v, true), .EditRule { name: r.name.clone() })
+                    v.button_styled("r_del", "Delete", small_button_style(mut v, s.can_change_rules()), .AskDeleteRule { name: r.name.clone() })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_rule_form(s: AppState, f: RuleForm, mut v: ui.View<Msg>) {
+    let note_st = text_style(mut v, col_text_muted(), font_regular(12.0))
+    v.text("rf_title", if f.before.is_some() { "Filter ${f.name}" } else { "New Filter" }, text_style(mut v, col_text(), font_bold(15.0)))
+    if f.before is .None { draw_rule_field(mut v, FieldLabel { label: "Name", hint: "letters, digits, . _ - $$" }, f.name, .Name) }
+    v.row("rf_kinds", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.button_styled("rf_sql", "SQL", kind_style(mut v, !f.uses_match), .SetRuleKind { uses_match: false })
+        v.button_styled("rf_match", "Match", kind_style(mut v, f.uses_match), .SetRuleKind { uses_match: true })
+    }
+    if f.uses_match {
+        draw_rule_field(mut v, FieldLabel { label: "Conditions, which must all match", hint: "sys.Label=OrderCreated, tenant=acme" }, f.filter, .Filter)
+        v.text("rf_help", "sys.Label is the subject. Also: sys.CorrelationId, sys.MessageId, sys.To, sys.ReplyTo, sys.SessionId, sys.ReplyToSessionId, sys.ContentType. Other names are message properties with text values.", note_st)
+    } else {
+        draw_rule_field(mut v, FieldLabel { label: "SQL expression", hint: "amount > 100 AND region = 'eu'" }, f.filter, .Filter)
+    }
+    draw_rule_field(mut v, FieldLabel { label: "Change matching messages", hint: "optional, such as SET priority = 'high'" }, f.action, .Action)
+    if !f.fixed.is_empty() { v.text("rf_fixed", f.fixed, text_style(mut v, col_amber(), font_regular(12.0))) }
+    if !s.rules.error.is_empty() { v.text("rf_error", s.rules.error, text_style(mut v, col_red(), font_regular(12.0))) }
+    if s.read_only { v.text("rf_ro", "Read-Only Mode is ON, so nothing can be saved.", note_st) }
+    v.row("rf_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.spacer("rf_sp", .Fill, .Hug)
+        v.button_styled("rf_back", "Back", btn_secondary_style(mut v), .LeaveRuleForm)
+        let action = if s.rules.saving { "Saving…" } else if f.before.is_some() { "Save" } else { "Add" }
+        v.button_styled("rf_go", action, btn_primary_style(mut v, s.can_save_rule()), .SubmitRule)
+    }
+}
+
+priv fn draw_rule_field(mut v: ui.View<Msg>, text: FieldLabel, value: str, field: RuleField) {
+    v.col("rf_$field", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.text("l", text.label, text_style(mut v, col_text_secondary(), font_medium(11.5)))
+        v.field("f", text.hint, value, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetRuleField { field, text } })
+    }
+}
+
+fn draw_delete_modal(s: AppState, mut v: ui.View<Msg>) {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let warn_st = text_style(mut v, col_amber(), font_regular(12.0))
+    let d = s.deletion
+    v.col("del_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("del_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("del_title", "Permanently delete ${d.path}?", text_style(mut v, col_text(), font_bold(15.0)))
+            v.col("del_warn", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>
+                v.text("del_what", "This also deletes ${s.deleted_with(d.path)}, as last counted, and anything that arrived since.", warn_st)
+                v.text("del_undo", "It cannot be undone. Programs that use it will start to fail.", warn_st)
+            }
+            v.text("del_ask", "Type ${d.path} to confirm:", text_style(mut v, col_text_secondary(), font_regular(12.0)))
+            v.field("del_name", d.path, d.typed, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetDeleteName { text } })
+            if !d.error.is_empty() { v.text("del_error", d.error, text_style(mut v, col_red(), font_regular(12.0))) }
+            v.row("del_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("del_sp", .Fill, .Hug)
+                v.button_styled("del_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
+                v.button_styled("del_go", if d.running { "Deleting…" } else { "Delete" }, btn_danger_style(mut v, s.can_write() && d.is_confirmed()), .ConfirmDelete)
+            }
+        }
+    }
+}

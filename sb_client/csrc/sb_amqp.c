@@ -823,9 +823,13 @@ static void sb_append_body(sb_strbuf *out, pn_data_t *body) {
     }
 }
 
+enum { SB_STATE_SCHEDULED = 2 };
+
 static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
     uint64_t seq = 0;
     int64_t enqueued_ms = 0;
+    int64_t scheduled_ms = 0;
+    int64_t state = 0;
 
     pn_data_t *ann = pn_message_annotations(msg);
     pn_data_rewind(ann);
@@ -839,6 +843,10 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
                         seq = (uint64_t)pn_data_get_long(ann);
                     } else if (k.size == 19 && strncmp(k.start, "x-opt-enqueued-time", 19) == 0) {
                         enqueued_ms = (int64_t)pn_data_get_timestamp(ann);
+                    } else if (sb_bytes_eq(k, "x-opt-scheduled-enqueue-time")) {
+                        scheduled_ms = (int64_t)pn_data_get_timestamp(ann);
+                    } else if (sb_bytes_eq(k, "x-opt-message-state")) {
+                        state = sb_get_integer(ann);
                     }
                 }
             } else {
@@ -853,6 +861,9 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
 
     char enq_buf[64] = "";
     if (enqueued_ms > 0) sb_format_utc(enq_buf, sizeof(enq_buf), enqueued_ms);
+    // A message keeps its scheduled time after it became active, so only the state tells.
+    char sched_buf[64] = "";
+    if (state == SB_STATE_SCHEDULED) sb_format_utc(sched_buf, sizeof(sched_buf), scheduled_ms);
 
     // Extract DLQ reason/desc and custom application properties.
     pn_atom_t dlq_reason = {.type = PN_NULL};
@@ -911,6 +922,8 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
     sb_sb_append(out, dc_buf);
     sb_sb_append(out, ",\"enqueued_time_utc\":");
     sb_sb_append_json_str(out, enq_buf);
+    sb_sb_append(out, ",\"scheduled_for_utc\":");
+    sb_sb_append_json_str(out, sched_buf);
     sb_sb_append(out, ",\"dead_letter_reason\":");
     sb_append_atom(out, dlq_reason);
     sb_sb_append(out, ",\"dead_letter_error_description\":");
@@ -1470,6 +1483,26 @@ static int sb_send_and_confirm(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *
     }
 }
 
+static pn_message_t *sb_new_message(
+    const char *message_id, const char *correlation_id, const char *session_id,
+    const char *content_type, const char *body, size_t body_len
+) {
+    pn_message_t *m = pn_message();
+    if (message_id && message_id[0]) {
+        pn_atom_t id = { .type = PN_STRING, .u.as_bytes = pn_bytes(strlen(message_id), message_id) };
+        pn_message_set_id(m, id);
+    }
+    if (correlation_id && correlation_id[0]) {
+        pn_atom_t cid = { .type = PN_STRING, .u.as_bytes = pn_bytes(strlen(correlation_id), correlation_id) };
+        pn_message_set_correlation_id(m, cid);
+    }
+    if (session_id && session_id[0]) pn_message_set_group_id(m, session_id);
+    if (content_type && content_type[0]) pn_message_set_content_type(m, content_type);
+    pn_message_set_inferred(m, true);
+    pn_data_put_binary(pn_message_body(m), pn_bytes(body_len, body ? body : ""));
+    return m;
+}
+
 typedef struct {
     sb_strbuf out;
     bool any;
@@ -1590,20 +1623,7 @@ int32_t sb_amqp_send(
         return rc;
     }
 
-    pn_message_t *m = pn_message();
-    if (message_id && message_id[0]) {
-        pn_atom_t id = { .type = PN_STRING, .u.as_bytes = pn_bytes(strlen(message_id), message_id) };
-        pn_message_set_id(m, id);
-    }
-    if (correlation_id && correlation_id[0]) {
-        pn_atom_t cid = { .type = PN_STRING, .u.as_bytes = pn_bytes(strlen(correlation_id), correlation_id) };
-        pn_message_set_correlation_id(m, cid);
-    }
-    if (session_id && session_id[0]) pn_message_set_group_id(m, session_id);
-    if (content_type && content_type[0]) pn_message_set_content_type(m, content_type);
-    pn_message_set_inferred(m, true);
-    pn_data_put_binary(pn_message_body(m), pn_bytes(body_len, body ? body : ""));
-
+    pn_message_t *m = sb_new_message(message_id, correlation_id, session_id, content_type, body, body_len);
     int sent = sb_send_and_confirm(&ctx, ssn, entity_path, m);
     pn_message_free(m);
     sb_ctx_close(&ctx);
@@ -1611,6 +1631,261 @@ int32_t sb_amqp_send(
     *err_len = 0;
     err_buf[0] = '\0';
     return 0;
+}
+
+// ── Scheduled messages ────────────────────────────────────────────────────────
+
+static void sb_response_reason(pn_message_t *resp, char *out, size_t cap) {
+    pn_data_t *p = pn_message_properties(resp);
+    pn_data_rewind(p);
+    if (!pn_data_next(p) || pn_data_type(p) != PN_MAP) return;
+    pn_bytes_t key;
+    pn_data_enter(p);
+    while (sb_next_map_entry(p, &key)) {
+        if (!sb_bytes_eq(key, "statusDescription") && !sb_bytes_eq(key, "status-description")) continue;
+        if (pn_data_type(p) != PN_STRING) continue;
+        pn_bytes_t text = pn_data_get_string(p);
+        snprintf(out, cap, "%.*s", (int)text.size, text.start);
+    }
+    pn_data_exit(p);
+}
+
+// Sends one request to `$management` of `entity_path` and returns the answer when it is a success,
+// or NULL with ctx->err. *refused tells that the service said no, and *sent that it was asked. The
+// request is not repeated, as it changes something.
+static pn_message_t *sb_manage(
+    sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, const char *operation,
+    pn_message_t *req, bool *sent, bool *refused
+) {
+    char address[512], reply_addr[128], tx_name[140], rx_name[140];
+    snprintf(address, sizeof(address), "%s/$management", entity_path);
+    sb_reply_address(reply_addr, sizeof(reply_addr), "mgmt");
+    snprintf(tx_name, sizeof(tx_name), "%s-tx", reply_addr);
+    snprintf(rx_name, sizeof(rx_name), "%s-rx", reply_addr);
+
+    pn_message_set_reply_to(req, reply_addr);
+    pn_data_t *props = pn_message_properties(req);
+    pn_data_put_map(props);
+    pn_data_enter(props);
+    pn_data_put_string(props, pn_bytes(9, "operation"));
+    pn_data_put_string(props, pn_bytes(strlen(operation), operation));
+    pn_data_exit(props);
+
+    pn_link_t *tx = pn_sender(ssn, tx_name);
+    pn_terminus_set_address(pn_link_target(tx), address);
+    pn_terminus_set_address(pn_link_source(tx), reply_addr);
+    pn_link_open(tx);
+    pn_link_t *rx = pn_receiver(ssn, rx_name);
+    pn_terminus_set_address(pn_link_source(rx), address);
+    pn_terminus_set_address(pn_link_target(rx), reply_addr);
+    pn_link_flow(rx, 1);
+    pn_link_open(rx);
+
+    for (;;) {
+        pn_event_t *ev;
+        while ((ev = pn_connection_driver_next_event(&ctx->driver)) != NULL) {
+            if (sb_check_remote_error(ctx, ev)) return NULL;
+            if (pn_event_type(ev) != PN_DELIVERY) continue;
+            pn_delivery_t *dlv = pn_event_delivery(ev);
+            if (pn_event_link(ev) != rx || pn_delivery_partial(dlv) || !pn_delivery_readable(dlv)) continue;
+
+            size_t len = 0;
+            pn_bytes_t raw = sb_recv_delivery_bytes(dlv, &len);
+            pn_delivery_update(dlv, PN_ACCEPTED);
+            pn_delivery_settle(dlv);
+            pn_message_t *resp = pn_message();
+            bool decoded = raw.start && pn_message_decode(resp, raw.start, len) == 0;
+            free((void *)raw.start);
+            int64_t status = decoded ? sb_response_status(resp) : 0;
+            pn_link_close(tx);
+            pn_link_close(rx);
+            if (status >= 200 && status < 300) return resp;
+            *refused = status != 0;
+            if (!*refused) {
+                snprintf(ctx->err, sizeof(ctx->err), "the answer could not be read");
+            } else if (status == SB_STATUS_BUSY) {
+                snprintf(ctx->err, sizeof(ctx->err), "too many requests right now; try again in a moment");
+            } else {
+                snprintf(ctx->err, sizeof(ctx->err), "status %lld", (long long)status);
+                sb_response_reason(resp, ctx->err, sizeof(ctx->err));
+            }
+            pn_message_free(resp);
+            return NULL;
+        }
+        if (!*sent && pn_link_credit(tx) > 0) {
+            if (sb_send_message_on_link(tx, req, "mg1") != 0) {
+                snprintf(ctx->err, sizeof(ctx->err), "failed to encode the request");
+                return NULL;
+            }
+            *sent = true;
+        }
+        if (sb_ctx_pump(ctx) != 0) return NULL;
+    }
+}
+
+static void sb_put_entry(pn_data_t *d, const char *key, const char *value) {
+    if (!value || !value[0]) return;
+    pn_data_put_string(d, pn_bytes(strlen(key), key));
+    pn_data_put_string(d, pn_bytes(strlen(value), value));
+}
+
+// Returns NULL when out of memory.
+static pn_message_t *sb_schedule_request(pn_message_t *msg, const char *message_id, const char *session_id, uint64_t due_ms) {
+    pn_data_t *ann = pn_message_annotations(msg);
+    pn_data_put_map(ann);
+    pn_data_enter(ann);
+    pn_data_put_symbol(ann, pn_bytes(28, "x-opt-scheduled-enqueue-time"));
+    pn_data_put_timestamp(ann, (pn_timestamp_t)due_ms);
+    pn_data_exit(ann);
+
+    size_t len = 0;
+    char *raw = NULL;
+    int rc = PN_OVERFLOW;
+    for (size_t cap = 4096; rc == PN_OVERFLOW; cap *= 2) {
+        char *grown = (char *)realloc(raw, cap);
+        if (!grown) break;
+        raw = grown;
+        len = cap;
+        rc = pn_message_encode(msg, raw, &len);
+    }
+    if (rc != 0) {
+        free(raw);
+        return NULL;
+    }
+
+    pn_message_t *req = pn_message();
+    pn_data_t *body = pn_message_body(req);
+    pn_data_put_map(body);
+    pn_data_enter(body);
+    pn_data_put_string(body, pn_bytes(8, "messages"));
+    pn_data_put_list(body);
+    pn_data_enter(body);
+    pn_data_put_map(body);
+    pn_data_enter(body);
+    sb_put_entry(body, "message-id", message_id);
+    sb_put_entry(body, "session-id", session_id);
+    pn_data_put_string(body, pn_bytes(7, "message"));
+    pn_data_put_binary(body, pn_bytes(len, raw));
+    pn_data_exit(body);
+    pn_data_exit(body);
+    pn_data_exit(body);
+    free(raw);
+    return req;
+}
+
+static uint64_t sb_first_sequence(pn_message_t *resp) {
+    pn_data_t *d = pn_message_body(resp);
+    pn_bytes_t key;
+    pn_data_rewind(d);
+    if (!pn_data_next(d) || pn_data_type(d) != PN_MAP) return 0;
+    pn_data_enter(d);
+    while (sb_next_map_entry(d, &key)) {
+        if (!sb_bytes_eq(key, "sequence-numbers")) continue;
+        pn_data_enter(d);
+        return pn_data_next(d) ? (uint64_t)sb_get_integer(d) : 0;
+    }
+    return 0;
+}
+
+int32_t sb_amqp_schedule(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path,
+    const char *message_id, const char *correlation_id, const char *session_id, const char *content_type,
+    const char *body, size_t body_len, uint64_t due_ms, uint32_t timeout_ms, uint64_t *seq,
+    uint8_t *err_buf, size_t err_cap, uint32_t *err_len
+) {
+    if (!host || !entity_path || !seq || !err_buf || !err_len) {
+        return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_schedule");
+    }
+    *seq = 0;
+    sb_amqp_ctx ctx;
+    char err[1024] = "";
+    if (sb_ctx_open(&ctx, host, port, use_tls, timeout_ms, err, sizeof(err)) != 0) {
+        return write_err(err_buf, err_cap, err_len, err);
+    }
+    pn_session_t *ssn = pn_session(ctx.driver.connection);
+    pn_session_open(ssn);
+
+    bool sent = false, refused = false;
+    if (sb_cbs_auth(&ctx, ssn, host, &(sb_grant){ entity_path, sas_token }, 1) == 0) {
+        pn_message_t *msg = sb_new_message(message_id, correlation_id, session_id, content_type, body, body_len);
+        pn_message_t *req = sb_schedule_request(msg, message_id, session_id, due_ms);
+        pn_message_free(msg);
+        pn_message_t *resp = req ? sb_manage(&ctx, ssn, entity_path, "com.microsoft:schedule-message", req, &sent, &refused) : NULL;
+        if (resp) *seq = sb_first_sequence(resp);
+        if (resp && *seq == 0) snprintf(ctx.err, sizeof(ctx.err), "the answer has no sequence number");
+        pn_message_free(resp);
+        pn_message_free(req);
+    }
+    if (*seq == 0) {
+        const char *cause = ctx.err[0] ? ctx.err : "failed to encode the message";
+        if (sent && !refused) snprintf(err, sizeof(err), "%s; the message may have been scheduled", cause);
+        else snprintf(err, sizeof(err), "%s", cause);
+    }
+    sb_ctx_close(&ctx);
+    if (*seq == 0) {
+        int32_t rc = write_err(err_buf, err_cap, err_len, err);
+        return refused ? SB_AMQP_REFUSED : rc;
+    }
+    *err_len = 0;
+    err_buf[0] = '\0';
+    return 0;
+}
+
+static pn_message_t *sb_cancel_request(uint64_t seq) {
+    pn_message_t *req = pn_message();
+    pn_data_t *d = pn_message_body(req);
+    pn_data_put_map(d);
+    pn_data_enter(d);
+    pn_data_put_string(d, pn_bytes(16, "sequence-numbers"));
+    pn_data_put_array(d, false, PN_LONG);
+    pn_data_enter(d);
+    pn_data_put_long(d, (int64_t)seq);
+    pn_data_exit(d);
+    pn_data_exit(d);
+    return req;
+}
+
+// Asks for one message at a time. When the service refuses a request because of one number, it leaves
+// the other messages of that request scheduled but impossible to cancel.
+int32_t sb_amqp_cancel_scheduled(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path,
+    const uint64_t *seqs, size_t count, uint32_t timeout_ms, uint8_t *results, size_t results_cap,
+    uint8_t *err_buf, size_t err_cap, uint32_t *err_len
+) {
+    if (!host || !entity_path || !seqs || !results || results_cap < count || !err_buf || !err_len) {
+        return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_cancel_scheduled");
+    }
+    memset(results, SB_CANCEL_NOT_TRIED, count);
+    sb_amqp_ctx ctx;
+    char detail[1024] = "";
+    if (sb_ctx_open(&ctx, host, port, use_tls, timeout_ms, detail, sizeof(detail)) != 0) {
+        return write_err(err_buf, err_cap, err_len, detail);
+    }
+    pn_session_t *ssn = pn_session(ctx.driver.connection);
+    pn_session_open(ssn);
+
+    bool stopped = sb_cbs_auth(&ctx, ssn, host, &(sb_grant){ entity_path, sas_token }, 1) != 0;
+    for (size_t i = 0; i < count && !stopped; i++) {
+        bool sent = false, refused = false;
+        ctx.deadline_ms = now_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
+        pn_message_t *req = sb_cancel_request(seqs[i]);
+        pn_message_t *resp = sb_manage(&ctx, ssn, entity_path, "com.microsoft:cancel-scheduled-message", req, &sent, &refused);
+        pn_message_free(req);
+        if (resp) {
+            results[i] = SB_CANCEL_DONE;
+        } else if (refused) {
+            results[i] = SB_CANCEL_REFUSED;
+            if (!detail[0]) snprintf(detail, sizeof(detail), "%s", ctx.err);
+        } else {
+            if (sent) results[i] = SB_CANCEL_UNCERTAIN;
+            stopped = true;
+        }
+        pn_message_free(resp);
+    }
+    if (stopped) snprintf(detail, sizeof(detail), "%s", ctx.err);
+    sb_ctx_close(&ctx);
+    int32_t rc = write_err(err_buf, err_cap, err_len, detail);
+    return stopped ? rc : 0;
 }
 
 int32_t sb_amqp_resend(

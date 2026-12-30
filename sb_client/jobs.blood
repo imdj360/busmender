@@ -8,6 +8,8 @@ pub enum WriteKind {
     Send
     Resend
     Replay
+    /// Cancel the scheduled message `seq` of `target`.
+    Cancel
 }
 
 /// A send, resend or replay as it was when the user submitted it, so that clicks made while it
@@ -16,7 +18,10 @@ pub struct LiveWrite {
     kind: WriteKind
     config: sb_core.ConnectionConfig
     source: str = ""
+    /// The message to resend, replay or cancel. After a scheduled send, the number it was given.
     seq: u64 = 0
+    /// When Service Bus should deliver a message that is sent, in milliseconds since 1970; 0 for now.
+    due_ms: u64 = 0
     target: str
     change: Option<sb_core.MessageDraft> = .None
     /// Dead letters to replay together, instead of `seq` with `change`.
@@ -61,27 +66,37 @@ pub struct PurgeBatch {
     max: u32
 }
 
-/// Which entity to read the settings of. `id` tells the answers apart.
+/// Which entity to read the settings or filters of. `id` tells the answers apart.
 pub struct SettingsRequest {
     id: u64
     config: sb_core.ConnectionConfig
     path: str
 }
 
-/// Creates `path` with `settings`, or changes only those settings of it.
+@derive(Eq)
+pub enum EntityAction {
+    Create { kind: sb_core.EntityKind, settings: Vec<sb_core.EntitySetting> }
+    /// Changes only these settings.
+    Update { settings: Vec<sb_core.EntitySetting> }
+    Delete
+    /// Adds a filter to a subscription, or replaces the one with the same name.
+    PutRule { rule: sb_core.SubscriptionRule, replace: bool }
+    DeleteRule { name: str }
+}
+
+/// What to do to the entity `path`.
 @derive(Eq)
 pub struct EntityChange {
     config: sb_core.ConnectionConfig
-    create: bool
-    kind: sb_core.EntityKind
     path: str
-    settings: Vec<sb_core.EntitySetting>
+    action: EntityAction
 }
 
 pub enum LiveJob {
     Manage { change: EntityChange }
     Purge { batch: PurgeBatch }
     Read { request: ReadRequest }
+    ReadRules { request: SettingsRequest }
     ReadSettings { request: SettingsRequest }
     Write { write: LiveWrite }
 }
@@ -91,6 +106,7 @@ pub enum LiveResult {
     Manage { change: EntityChange, error: str }
     Purge { batch: PurgeBatch, report: sb_core.PurgeReport }
     Read { result: ReadResult }
+    ReadRules { request: SettingsRequest, rules: Vec<sb_core.SubscriptionRule>, error: str }
     ReadSettings { request: SettingsRequest, settings: Vec<sb_core.EntitySetting>, error: str }
     /// `error` is empty when the write succeeded. `report` is only about `write.items`.
     Write { write: LiveWrite, error: str, report: sb_core.ReplayReport }
@@ -112,6 +128,14 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
                 } catch { e => .ReadSettings { request: request.clone(), settings: [], error: sb_core.error_text(e) } }
             }
         }
+        .ReadRules { request } => {
+            provide { BrokerRead(request.config.clone()) } {
+                try {
+                    let rules = sb_core.ServiceBusRead.rules(request.path)?
+                    .ReadRules { request: request.clone(), rules, error: "" }
+                } catch { e => .ReadRules { request: request.clone(), rules: [], error: sb_core.error_text(e) } }
+            }
+        }
         .Manage { change } => {
             provide { BrokerAdmin(change.config.clone()) } {
                 try {
@@ -131,8 +155,9 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
         .Write { write } => {
             provide { BrokerWrite(write.config.clone()) } {
                 try {
-                    let report = run_write(write)?
-                    .Write { write: write.clone(), error: "", report }
+                    let done = write.clone()
+                    let report = run_write(mut done)?
+                    .Write { write: done, error: "", report }
                 } catch {
                     e => .Write { write: write.clone(), error: sb_core.error_text(e), report: sb_core.ReplayReport {} }
                 }
@@ -179,11 +204,22 @@ priv fn first_with_messages(entities: Vec<sb_core.EntityInfo>) -> str {
 }
 
 /// Holds `ServiceBusWrite` only.
-priv fn run_write(w: LiveWrite) -> sb_core.ReplayReport needs { sb_core.ServiceBusWrite } fails { sb_core.SbError } {
+priv fn run_write(mut w: LiveWrite) -> sb_core.ReplayReport needs { sb_core.ServiceBusWrite } fails { sb_core.SbError } {
     if !w.items.is_empty() { return sb_core.ServiceBusWrite.replay_many(w.source, w.target, w.items)? }
     let draft = w.change ?? sb_core.MessageDraft {}
     match w.kind {
-        .Send => sb_core.ServiceBusWrite.send(w.target, draft)?
+        .Send => {
+            if w.due_ms > 0 {
+                w.seq = sb_core.ServiceBusWrite.schedule(w.target, draft, w.due_ms)?
+            } else {
+                sb_core.ServiceBusWrite.send(w.target, draft)?
+            }
+        }
+        .Cancel => {
+            let r = sb_core.ServiceBusWrite.cancel_scheduled(w.target, [w.seq])?
+            if !r.stopped.is_empty() { fail sb_core.SbError.Transport { detail: r.stopped } }
+            if r.cancelled.is_empty() { fail sb_core.SbError.Refused { detail: "it is not scheduled, or was already sent or cancelled (${r.refusal})" } }
+        }
         .Resend => sb_core.ServiceBusWrite.resend(w.source, w.target, w.seq, draft)?
         .Replay => sb_core.ServiceBusWrite.replay_dlq(w.source, w.target, w.seq, w.change)?
     }
@@ -192,10 +228,12 @@ priv fn run_write(w: LiveWrite) -> sb_core.ReplayReport needs { sb_core.ServiceB
 
 /// Holds `ServiceBusAdmin` only.
 priv fn run_change(c: EntityChange) needs { sb_core.ServiceBusAdmin } fails { sb_core.SbError } {
-    if c.create {
-        sb_core.ServiceBusAdmin.create_entity(c.kind, c.path, c.settings)?
-    } else {
-        sb_core.ServiceBusAdmin.update_entity(c.path, c.settings)?
+    match c.action {
+        .Create { kind, settings } => sb_core.ServiceBusAdmin.create_entity(kind, c.path, settings)?
+        .Update { settings } => sb_core.ServiceBusAdmin.update_entity(c.path, settings)?
+        .Delete => sb_core.ServiceBusAdmin.delete_entity(c.path)?
+        .PutRule { rule, replace } => sb_core.ServiceBusAdmin.put_rule(c.path, rule, replace)?
+        .DeleteRule { name } => sb_core.ServiceBusAdmin.delete_rule(c.path, name)?
     }
 }
 

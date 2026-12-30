@@ -1,0 +1,97 @@
+namespace sb_cli
+
+const SHIPPING: str = "order-events/Subscriptions/shipping-sub"
+
+/// Remembers what was asked of it, one line for each change.
+layer NotedAdmin(): sb_core.ServiceBusAdmin, Notes {
+    let notes: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn create_entity(kind: sb_core.EntityKind, path: str, settings: Vec<sb_core.EntitySetting>) fails { sb_core.SbError } { write_down(notes, "create $path $kind ${settings.len()}") }
+    fn update_entity(path: str, changes: Vec<sb_core.EntitySetting>) fails { sb_core.SbError } { write_down(notes, "update $path ${changes.len()}") }
+    fn delete_entity(path: str) fails { sb_core.SbError } { write_down(notes, "delete $path") }
+    fn put_rule(path: str, rule: sb_core.SubscriptionRule, replace: bool) fails { sb_core.SbError } {
+        write_down(notes, "${if replace { "replace" } else { "add" }} $path ${rule.name}: ${rule.filter.text()} | ${rule.action}")
+    }
+    fn delete_rule(path: str, name: str) fails { sb_core.SbError } { write_down(notes, "delete $path $name") }
+    fn all() -> Vec<str> { std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(notes, |mut n: Vec<str>| { n.clone() }) }
+}
+
+priv fn write_down(notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>, line: str) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(notes, |mut n: Vec<str>| { n.push(line.clone()) })
+}
+
+service Notes {
+    fn all() -> Vec<str>
+}
+
+priv fn manage(args: Vec<str>) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusAdmin } fails { sb_core.SbError, UsageError } {
+    let call = parse_args(args)?
+    assert call.command.manages()
+    run_manage(call)?
+}
+
+priv fn show(line: str) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError, UsageError } {
+    let call = parse_args(line.split(" "))?
+    assert !call.command.manages() && !call.command.changes()
+    run_command(call, true)?
+}
+
+test "filters are listed with their action" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let out = show("filters $SHIPPING")?
+        assert out.text.contains("created-orders  Match  sys.Label=OrderCreated  -")
+        assert out.text.contains("urgent          SQL    priority = 'urgent'     SET express = true")
+        let json = show("filters $SHIPPING --json")?
+        assert json.text.contains("\"sys.Label\": \"OrderCreated\"") && json.text.contains("\"sql\": \"priority = 'urgent'\"")
+        let refused1: Option<Output> = try show("filters orders")
+        assert refused1 is .None
+    }
+}
+
+test "a filter is added with SQL or with conditions" {
+    provide { sb_core.MemRead(demo_store()), NotedAdmin } {
+        let out = manage(["add-filter", SHIPPING, "--name", "big", "--sql", "amount > 100"])?
+        assert out.text == "Added the filter big on $SHIPPING."
+        let _ = manage(["add-filter", SHIPPING, "--name", "eu", "--match", "region=a,b", "--match", "sys.subject=X", "--action", "SET a = 1"])?
+        assert Notes.all() == ["add $SHIPPING big: amount > 100 | ", "add $SHIPPING eu: region=a,b, sys.Label=X | SET a = 1"]
+    }
+}
+
+test "a change keeps what is not named and tells what it was" {
+    provide { sb_core.MemRead(demo_store()), NotedAdmin } {
+        let out = manage(["change-filter", SHIPPING, "--name", "urgent", "--sql", "priority = 'high'"])?
+        assert out.note == "It was: priority = 'urgent'; action: SET express = true"
+        let _ = manage(["change-filter", SHIPPING, "--name", "urgent", "--action="])?
+        assert Notes.all() == ["replace $SHIPPING urgent: priority = 'high' | SET express = true", "replace $SHIPPING urgent: priority = 'urgent' | "]
+        let refused2: Option<Output> = try manage(["change-filter", SHIPPING, "--name", "nope", "--sql", "a"])
+        assert refused2 is .None
+        assert Notes.all().len() == 2
+    }
+}
+
+test "deleting only tells what it would do without --yes" {
+    provide { sb_core.MemRead(demo_store()), NotedAdmin } {
+        assert show("delete-filter $SHIPPING --name urgent")?.text == "Would delete the filter urgent (priority = 'urgent') from $SHIPPING."
+        assert show("delete orders")?.text == "Would permanently delete orders with its messages (3 active, 1 scheduled, 3 dead letters). This cannot be undone."
+        let topic = show("delete order-events")?
+        assert topic.text.contains("with its 2 subscriptions billing-sub, shipping-sub and all their messages") && topic.note == ASK_CONFIRMATION
+        let refused3: Option<Output> = try show("delete nope")
+        assert refused3 is .None
+        assert Notes.all().is_empty()
+        let _ = manage(["delete-filter", SHIPPING, "--name", "urgent", "--yes"])?
+        assert manage(["delete", "orders", "--yes"])?.text == "Deleted orders."
+        assert Notes.all() == ["delete $SHIPPING urgent", "delete orders"]
+    }
+}
+
+test "unclear filter and delete commands are refused" {
+    for pair in [
+        ("delete", "name the queue"), ("delete --yes", "name the queue"), ("delete a b", "unexpected"), ("delete a --all", "does not apply"),
+        ("add-filter s --sql a", "--name is missing"), ("add-filter s --name a", "--sql or --match"), ("add-filter s --name a --sql b --match c=d", "one of"),
+        ("add-filter s --name a --match c", "key=value"), ("add-filter s --name a --match c=1 --match c=2", "twice"),
+        ("change-filter s --name a", "what to change"), ("delete-filter s", "--name is missing"), ("delete a --yes --demo", "demo data"),
+    ] {
+        let (line, reason) = pair
+        assert usage_error(line).contains(reason)
+    }
+}

@@ -91,6 +91,25 @@ pub fn live_send(
     amqp_send(cfg, entity, draft, token_for(cfg, entity)?, 10_000u32)?
 }
 
+pub fn live_schedule(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    draft: sb_core.MessageDraft,
+    due_ms: u64,
+) -> u64 needs { AmqpNative, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let entity = sb_core.trim_entity_path(entity_path)
+    amqp_schedule(cfg, entity, draft, due_ms, token_for(cfg, entity)?, 10_000u32)?
+}
+
+pub fn live_cancel_scheduled(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    seqs: Vec<u64>,
+) -> sb_core.CancelReport needs { AmqpNative, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let entity = sb_core.trim_entity_path(entity_path)
+    amqp_cancel_scheduled(cfg, entity, seqs, token_for(cfg, entity)?, 10_000u32)?
+}
+
 /// Sends a changed copy of active message `seq` to `target_path` and leaves the original in place.
 pub fn live_resend(
     cfg: sb_core.ConnectionConfig,
@@ -153,6 +172,9 @@ pub layer BrokerRead(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusRead need
     fn entity_settings(path: str) -> Vec<sb_core.EntitySetting> fails { sb_core.SbError } {
         live_entity_settings(cfg, path)?
     }
+    fn rules(path: str) -> Vec<sb_core.SubscriptionRule> fails { sb_core.SbError } {
+        live_rules(cfg, path)?
+    }
     fn peek(entity_path: str, sub_queue: sb_core.SubQueue, from_seq: u64, max_count: u32) -> Vec<sb_core.ServiceBusMessage> fails { sb_core.SbError } {
         live_peek(cfg, entity_path, sub_queue, from_seq, max_count)?
     }
@@ -162,6 +184,12 @@ pub layer BrokerRead(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusRead need
 pub layer BrokerWrite(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusWrite needs { AmqpNative, std.sys.Clock, AccessTokens } {
     fn send(target_path: str, draft: sb_core.MessageDraft) fails { sb_core.SbError } {
         live_send(cfg, target_path, draft)?
+    }
+    fn schedule(target_path: str, draft: sb_core.MessageDraft, due_ms: u64) -> u64 fails { sb_core.SbError } {
+        live_schedule(cfg, target_path, draft, due_ms)?
+    }
+    fn cancel_scheduled(target_path: str, seqs: Vec<u64>) -> sb_core.CancelReport fails { sb_core.SbError } {
+        live_cancel_scheduled(cfg, target_path, seqs)?
     }
     fn resend(entity_path: str, target_path: str, seq: u64, change: sb_core.MessageDraft) fails { sb_core.SbError } {
         live_resend(cfg, entity_path, target_path, seq, change)?
@@ -177,12 +205,21 @@ pub layer BrokerWrite(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusWrite ne
     }
 }
 
-/// Creates and changes entities of the namespace that `cfg` connects to.
+/// Creates, changes and deletes entities of the namespace that `cfg` connects to.
 pub layer BrokerAdmin(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusAdmin needs { http.Client, std.sys.Clock, AccessTokens } {
     fn create_entity(kind: sb_core.EntityKind, path: str, settings: Vec<sb_core.EntitySetting>) fails { sb_core.SbError } {
         live_create_entity(cfg, kind, path, settings)?
     }
     fn update_entity(path: str, changes: Vec<sb_core.EntitySetting>) fails { sb_core.SbError } {
         live_update_entity(cfg, path, changes)?
+    }
+    fn delete_entity(path: str) fails { sb_core.SbError } {
+        live_delete_entity(cfg, path)?
+    }
+    fn put_rule(path: str, rule: sb_core.SubscriptionRule, replace: bool) fails { sb_core.SbError } {
+        live_put_rule(cfg, path, rule, replace)?
+    }
+    fn delete_rule(path: str, name: str) fails { sb_core.SbError } {
+        live_delete_rule(cfg, path, name)?
     }
 }

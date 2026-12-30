@@ -32,6 +32,17 @@ test "the source can be chosen once" {
     assert usage_error("list --demo --saved prod") == "choose one of --demo, --emulator and --saved"
 }
 
+test "scheduling and cancelling have their own options" {
+    let .Send { at, .. } = parsed("send orders --body x --at 2h")?.command else { assert false; return }
+    assert at is .Some("2h")
+    assert parsed("cancel orders --seq 5,6,5 --yes")?.command == .Cancel { entity: "orders", seqs: [5, 6], confirmed: true }
+    assert usage_error("cancel orders --yes") == "--seq is missing; it takes the numbers of the scheduled messages to cancel"
+    assert usage_error("cancel orders --seq 1 --seq 2") == "--seq can be given once; separate the numbers with commas"
+    assert usage_error("cancel orders --all") == "--all does not apply to 'cancel'"
+    assert usage_error("cancel orders --seq 1 --yes --demo") == "the demo data cannot be changed from here"
+    assert usage_error("peek orders --at 2h") == "--at does not apply to 'peek'"
+}
+
 test "asking for help wins" {
     assert parse_args([])?.command == .Help
     assert parsed("help")?.command == .Help
@@ -44,7 +55,7 @@ test "asking for help wins" {
 }
 
 test "a mistake is refused instead of ignored" {
-    assert usage_error("delete orders") == "unknown command 'delete'"
+    assert usage_error("remove orders") == "unknown command 'remove'"
     assert usage_error("peek orders --dql") == "unknown option '--dql'"
     assert usage_error("peek orders --max") == "--max needs a value"
     assert usage_error("peek orders --max lots") == "--max needs a number from 1 to 5000"
@@ -91,7 +102,7 @@ test "replay needs one clear choice of dead letters" {
 
 test "send takes a body and optional fields" {
     let want = sb_core.MessageDraft { message_id: "m1", correlation_id: "c1", session_id: "s1", content_type: "text/plain", body: "-" }
-    assert parsed("send orders --body - --id m1 --correlation-id c1 --session s1 --content-type text/plain")?.command == .Send { entity: "orders", draft: want }
+    assert parsed("send orders --body - --id m1 --correlation-id c1 --session s1 --content-type text/plain")?.command == .Send { entity: "orders", draft: want, at: .None }
     assert usage_error("send orders").starts_with("--body is missing")
     assert parsed("send orders --body x")?.command.changes()
 }
@@ -113,7 +124,7 @@ test "help is a command, not a value" {
 
 test "a value that looks like an option is written after an equals sign" {
     assert parsed("peek orders --filter=--x=1 --max=7")?.command == .Peek { entity: "orders", sub_queue: .Active, from_seq: 0, max: 7, filter: "--x=1" }
-    assert parsed("send orders --body=")?.command == .Send { entity: "orders", draft: sb_core.MessageDraft {} }
+    assert parsed("send orders --body=")?.command == .Send { entity: "orders", draft: sb_core.MessageDraft {}, at: .None }
     // Otherwise a forgotten value would send the name of the next option.
     assert usage_error("send orders --body --id m1") == "--body needs a value; write --body=--id if you mean that text"
     assert usage_error("purge orders --yes=no") == "--yes takes no value"

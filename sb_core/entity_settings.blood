@@ -81,7 +81,15 @@ pub fn duration_iso(text: str) -> Option<str> {
 /// The text of `<name>` in the management API's description of one entity.
 pub fn setting_value(entry: str, name: str) -> Option<str> {
     let .Some((from, to)) = setting_range(entry, name) else { return .None }
-    .Some(xml.decode(std.bytes.of_str(entry[from..to].clone()).view_of()))
+    .Some(decoded(entry[from..to].clone()))
+}
+
+fn decoded(text: str) -> str { xml.decode(std.bytes.of_str(text).view_of()) }
+
+/// Everything between `<name>` and `</name>` as it is written, or an empty text.
+fn setting_text(entry: str, name: str) -> str {
+    let .Some((from, to)) = setting_range(entry, name) else { return "" }
+    entry[from..to].clone()
 }
 
 /// The settings that Blood SBX shows, as far as `entry` has them.
@@ -147,7 +155,7 @@ pub fn is_entity_path(path: str) -> bool {
 }
 
 /// Whether `text` consists of ASCII letters, digits and the characters in `others`.
-priv fn has_only(text: str, others: str) -> bool {
+fn has_only(text: str, others: str) -> bool {
     let bytes = std.bytes.of_str(text)
     let extra = std.bytes.of_str(others)
     for i in 0..text.len() {
@@ -182,6 +190,7 @@ pub fn MemStore.create_entity(mut s: MemStore, kind: EntityKind, path: str, sett
     let name = if kind == .Subscription { path[(topic.len() + "/Subscriptions/".len())..].clone() } else { path.clone() }
     s.buckets.push(DemoBucket {
         entity: EntityInfo { kind, name, path: path.clone(), parent_topic: if kind == .Subscription { topic } else { "" }, duplicate_detection: .Off }
+        rules: if kind == .Subscription { [default_rule()] } else { [] }
     })
     s.update_entity(path, settings)?
 }

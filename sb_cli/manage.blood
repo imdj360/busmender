@@ -1,0 +1,127 @@
+namespace sb_cli
+
+fn list_filters(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let rules = sb_core.ServiceBusRead.rules(entity)?
+    let note = sb_core.rules_note(rules)
+    if json { return Output { text: filters_to_json(rules), note } }
+    if rules.is_empty() { return Output { text: "", note } }
+    let rows: Vec<Vec<str>> = [["NAME", "KIND", "FILTER", "ACTION"]]
+    for r in rules { rows.push([printable(r.name), r.filter.kind_name(), printable(r.filter.text()), printable(if r.action.is_empty() { "-" } else { r.action })]) }
+    Output { text: table(rows), note }
+}
+
+priv fn filters_to_json(rules: Vec<sb_core.SubscriptionRule>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for r in rules {
+        w.begin_object()
+        w.field_str("name", r.name)
+        w.field_str("kind", std.text.ascii_lower_str(r.filter.kind_name()))
+        if r.filter is .Sql { expression } { w.field_str("sql", expression) }
+        if r.filter is .Match { conditions } {
+            w.key("match")
+            w.begin_object()
+            for c in conditions { w.field_str(c.key, c.value) }
+            w.end_object()
+        }
+        w.field_str("action", r.action)
+        w.field_bool("canChange", r.can_change())
+        w.end_object()
+    }
+    w.end_array()
+    pretty(w.finish())
+}
+
+priv fn rule_named(entity: str, name: str) -> sb_core.SubscriptionRule needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    for r in sb_core.ServiceBusRead.rules(entity)? { if r.name == name { return r.clone() } }
+    fail sb_core.SbError.InvalidRule { reason: "$entity has no filter named '$name'" }
+}
+
+fn preview_delete_filter(entity: str, name: str, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let r = rule_named(entity, name)?
+    let note = ASK_CONFIRMATION.clone()
+    if json { return Output { text: managed_json("wouldDelete", name, entity), note } }
+    Output { text: "Would delete the filter ${printable(name)} (${printable(r.filter.text())}) from ${printable(entity)}.", note }
+}
+
+fn preview_delete(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    // Fails for an entity that does not exist.
+    let _ = sb_core.ServiceBusRead.entity_settings(entity)?
+    let note = ASK_CONFIRMATION.clone()
+    if json { return Output { text: managed_json("wouldDelete", entity, ""), note } }
+    Output { text: "Would permanently delete ${printable(entity)}${contents_of(entity)}. This cannot be undone.", note }
+}
+
+/// What is deleted together with `entity`, as far as that can be read.
+priv fn contents_of(entity: str) -> str needs { sb_core.ServiceBusRead } {
+    let subs: Vec<sb_core.EntityInfo> = []
+    let is_topic = false
+    if (try sb_core.ServiceBusRead.list_entities()) is .Ok(listed) {
+        for e in listed {
+            if e.path == entity && e.kind == .Topic { is_topic = true }
+            if e.parent_topic == entity { subs.push(e.clone()) }
+        }
+    }
+    if is_topic {
+        if subs.is_empty() { return ", which has no subscriptions" }
+        let out = " with ${if subs.len() == 1 { "its subscription" } else { "its ${subs.len()} subscriptions" }}"
+        for i in 0..subs.len() { out.push("${if i == 0 { " " } else { ", " }}${printable(subs[i].name)}") }
+        return "$out and all their messages"
+    }
+    if (try sb_core.ServiceBusRead.entity_counts(entity)) is .Ok(c) {
+        return " with its messages (${c.active} active, ${c.scheduled} scheduled, ${c.dead_letter} dead letters)"
+    }
+    " with everything in it"
+}
+
+/// Runs a command for which `Command.manages` holds.
+pub fn run_manage(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusAdmin } fails { sb_core.SbError } {
+    match call.command {
+        .AddFilter { entity, name, filter, action } => {
+            sb_core.ServiceBusAdmin.put_rule(entity, sb_core.SubscriptionRule { name: name.clone(), filter: filter.clone(), action: action.clone() }, false)?
+            managed("added", name, entity, call.json)
+        }
+        .ChangeFilter { entity, name, filter, action } => {
+            let before = rule_named(entity, name)?
+            let rule = before.clone()
+            if filter is .Some(f) { rule.filter = f.clone() }
+            if action is .Some(a) { rule.action = a.clone() }
+            sb_core.ServiceBusAdmin.put_rule(entity, rule, true)?
+            let out = managed("changed", name, entity, call.json)
+            let old = "It was: ${printable(before.filter.text())}${if before.action.is_empty() { "" } else { "; action: ${printable(before.action)}" }}"
+            out.note = if out.note.is_empty() { old } else { "$old\n${out.note}" }
+            out
+        }
+        .DeleteFilter { entity, name, confirmed: true } => {
+            sb_core.ServiceBusAdmin.delete_rule(entity, name)?
+            managed("deleted", name, entity, call.json)
+        }
+        .Delete { entity, confirmed: true } => {
+            sb_core.ServiceBusAdmin.delete_entity(entity)?
+            Output { text: if call.json { managed_json("deleted", entity, "") } else { "Deleted ${printable(entity)}." } }
+        }
+        _ => Output { text: "" }
+    }
+}
+
+/// Reports a change of a filter, and what the filters that are left mean together.
+priv fn managed(done: str, name: str, entity: str, json: bool) -> Output needs { sb_core.ServiceBusRead } {
+    let note = if (try sb_core.ServiceBusRead.rules(entity)) is .Ok(rules) { sb_core.rules_note(rules) } else { "" }
+    if json { return Output { text: managed_json(done, name, entity), note } }
+    let verb = match done {
+        "added" => "Added"
+        "changed" => "Changed"
+        _ => "Deleted"
+    }
+    Output { text: "$verb the filter ${printable(name)} on ${printable(entity)}.", note }
+}
+
+/// `subscription` is empty when an entity was deleted instead of a filter.
+priv fn managed_json(done: str, name: str, subscription: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str(done, name)
+    if !subscription.is_empty() { w.field_str("subscription", subscription) }
+    w.end_object()
+    pretty(w.finish())
+}

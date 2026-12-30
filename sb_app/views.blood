@@ -24,6 +24,10 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             .ReplayGroup => draw_replay_group_modal(s, mut v)
             .Purge => draw_purge_modal(s, mut v)
             .Entity => draw_entity_modal(s, mut v)
+            .CancelScheduled => draw_cancel_scheduled_modal(s, mut v)
+            .ScheduledOnTopic => draw_scheduled_on_topic_modal(s, mut v)
+            .Rules => draw_rules_modal(s, mut v)
+            .DeleteEntity => draw_delete_modal(s, mut v)
             .None => ()
         }
     }
@@ -224,9 +228,9 @@ priv fn draw_message_list(s: AppState, mut v: ui.View<Msg>) {
     let hdr_st = text_style(mut v, col_text(), font_semibold(14.0))
     let meta_st = text_style(mut v, col_text_muted(), font_regular(11.0))
 
-    let (active_cnt, dlq_cnt, max_mb) = match s.selected_entity_info() {
-        .Some(info) => (info.active_count, info.dlq_count, info.max_size_mb)
-        .None => (0u64, 0u64, 0u64)
+    let (active_cnt, dlq_cnt, max_mb, scheduled) = match s.selected_entity_info() {
+        .Some(info) => (info.active_count, info.dlq_count, info.max_size_mb, if info.scheduled_count == 0 { "" } else { "  •  ${info.scheduled_count} scheduled" })
+        .None => (0u64, 0u64, 0u64, "")
     }
 
     let tab_active_st = if s.sub_queue == .Active {
@@ -264,11 +268,14 @@ priv fn draw_message_list(s: AppState, mut v: ui.View<Msg>) {
             v.row("ent_title_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.text("ent_title", s.selected_entity, hdr_st)
                 v.spacer("ent_title_sp", .Fill, .Hug)
-                if s.selected_entity_info().is_some() {
+                if s.selected_entity_info() is .Some(e) {
+                    if e.kind == .Subscription {
+                        v.button_styled("ent_rules", "Filters", small_button_style(mut v, true), .OpenRules { path: e.path.clone() })
+                    }
                     v.button_styled("ent_settings", "Settings", small_button_style(mut v, true), .EditEntity { path: s.selected_entity.clone() })
                 }
             }
-            v.text("ent_meta", "AMQP 1.0  •  Max ${max_mb} MB  •  ${s.shown_label(filtered.len())}", meta_st)
+            v.text("ent_meta", "AMQP 1.0  •  Max ${max_mb} MB  •  ${s.shown_label(filtered.len())}$scheduled", meta_st)
         }
 
         v.row("subq_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -381,11 +388,18 @@ priv fn draw_message_card(s: AppState, m: sb_core.ServiceBusMessage, mut v: ui.V
             v.text("mc_seq", "#$seq", seq_st)
             v.text("mc_id", if m.message_id.is_empty() { "(no message id)" } else { m.message_id }, id_st)
             v.spacer("mc_sp", .Fill, .Hug)
-            v.text("mc_dc", "${m.delivery_count}x", dc_st)
+            if m.scheduled_for_utc.is_empty() {
+                v.text("mc_dc", "${m.delivery_count}x", dc_st)
+            } else {
+                v.text("mc_dc", "Scheduled", text_style(mut v, col_amber(), font_semibold(10.5)))
+            }
         }
         v.text("mc_prev", preview, preview_st)
         if !m.subject.is_empty() {
             v.text("mc_subj", "${m.subject}  •  ${m.enqueued_time_utc}", seq_st)
+        }
+        if !m.scheduled_for_utc.is_empty() {
+            v.text("mc_due", "Delivers ${m.scheduled_for_utc}", text_style(mut v, col_amber(), font_tabular(11.0)))
         }
         v.on_click(.SelectMessage { seq })
     }
@@ -475,6 +489,14 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>) {
                 if !m.dead_letter_error_description.is_empty() {
                     v.text("dlq_bd", m.dead_letter_error_description, dlq_desc_st)
                 }
+            }
+        }
+
+        if !m.scheduled_for_utc.is_empty() {
+            v.row("sched_banner", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: warning_box_style(mut v) }) { mut v =>
+                v.text("sched_txt", "Scheduled for ${m.scheduled_for_utc}. Receivers do not see it before then.", text_style(mut v, col_amber(), font_regular(12.0)))
+                v.spacer("sched_sp", .Fill, .Hug)
+                v.button_styled("btn_cancel_sched", "Cancel Message…", btn_danger_style(mut v, s.can_write()), .AskCancelScheduled)
             }
         }
 
@@ -854,6 +876,9 @@ priv fn draw_entity_modal(s: AppState, mut v: ui.View<Msg>) {
             if !f.error.is_empty() { v.text("ef_error", f.error, text_style(mut v, col_red(), font_regular(12.0))) }
             if s.read_only { v.text("ef_ro", "Read-Only Mode is ON, so nothing can be saved.", note_st) }
             v.row("ef_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if !f.is_new() {
+                    v.button_styled("ef_delete", "Delete…", btn_danger_style(mut v, s.can_write()), .AskDeleteEntity { path: f.path.clone() })
+                }
                 v.spacer("ef_sp", .Fill, .Hug)
                 v.button_styled("ef_cancel", if s.read_only { "Close" } else { "Cancel" }, btn_secondary_style(mut v), .CloseModal)
                 let action = if f.saving { "Saving…" } else if f.is_new() { "Create" } else { "Save" }
@@ -863,7 +888,7 @@ priv fn draw_entity_modal(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn kind_style(mut v: ui.View<Msg>, chosen: bool) -> ui.StyleId {
+fn kind_style(mut v: ui.View<Msg>, chosen: bool) -> ui.StyleId {
     if chosen { btn_primary_style(mut v, true) } else { btn_secondary_style(mut v) }
 }
 
@@ -911,7 +936,7 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
         .ReplayEdit => "Edit & Replay DLQ #${s.replay_source_seq}"
     }
     let submit_label = match s.send_mode {
-        .New => "Send Message"
+        .New => if s.send_at.trim().is_empty() { "Send Message" } else { "Schedule Message" }
         .ResendCopy => "Send Copy"
         .ReplayEdit => "Replay Message"
     }
@@ -951,6 +976,11 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
                     v.text("sm_ctl", "Content-Type", lbl_st)
                     v.field("sm_ct", "application/json", s.send_content_type, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendContentType { text } })
                 }
+            }
+
+            if s.send_mode == .New {
+                v.text("sm_atl", "Deliver At", lbl_st)
+                v.field("sm_at", "now, or 30m, 2h, 1d, 2026-12-31T08:00:00Z", s.send_at, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendAt { text } })
             }
 
             v.text("sm_bl", "Payload Body", lbl_st)

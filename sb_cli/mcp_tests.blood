@@ -12,7 +12,7 @@ priv fn served(lines: Vec<str>, store: sb_core.MemStore, fallback_entity: str) -
     }
 }
 
-priv fn tool_call(params: str) -> str {
+fn tool_call(params: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{$params,$META}}"
 }
 
@@ -24,7 +24,7 @@ priv fn call(tool: str, arguments: str, store: sb_core.MemStore, fallback_entity
 }
 
 /// The text of a tool result, decoded.
-priv fn text_of(answer: str) -> str fails { std.json.Bad } {
+fn text_of(answer: str) -> str fails { std.json.Bad } {
     let bytes = std.bytes.of_str(answer)
     let root = std.json.Cursor.new(bytes.view_of())
     root.field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
@@ -100,7 +100,7 @@ test "a bad call is answered, and the server goes on" {
 }
 
 /// Like `served`, with a server that may change things. The entity `orders` is the default.
-priv fn served_with_changes(lines: Vec<str>) -> str needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite } fails { mcp.Error, mcp.stdio.Error, std.Malformed } {
+fn served_with_changes(lines: Vec<str>) -> str needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite, std.sys.Clock } fails { mcp.Error, mcp.stdio.Error, std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         for l in lines { std.sys.Stdio.Capture.feed_text("$l\n") }
         serve_mcp_with_changes("orders", true)?

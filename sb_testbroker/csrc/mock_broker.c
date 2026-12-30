@@ -2,6 +2,10 @@
 // `$management` peeks, CBS tokens.
 // It serves one connection at a time on its own thread.
 
+#ifndef __APPLE__
+#define _DEFAULT_SOURCE  // -std=c11 hides clock_gettime and usleep on Linux
+#endif
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -35,11 +39,12 @@ enum { RELEASES_PER_TURN = 20, DRAIN_TURNS = 10 };
 enum { MAX_DLQ = 1000, MAX_AUDIENCES = 8, MAX_SENDERS = 8 };
 enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 4, FLAG_IGNORE_SENDS = 8, FLAG_DETECT_DUPLICATES = 16,
        FLAG_BINARY_BODY = 32, FLAG_LIST_BODY = 64, FLAG_LONG_DESCRIPTION = 128, FLAG_ALTERNATE_STATUS = 256,
-       FLAG_SLOW_RELEASES = 512, FLAG_SHORT_PEEKS = 1024, FLAG_PAUSING = 2048 };
+       FLAG_SLOW_RELEASES = 512, FLAG_SHORT_PEEKS = 1024, FLAG_PAUSING = 2048, FLAG_SECOND_SCHEDULED = 4096 };
+enum { MAX_SCHEDULED = 64, FIRST_SCHEDULED_SEQ = 1001 };
 enum { PAUSE_AFTER = 100, PAUSE_MS = 400 };
 enum { BUSY_PEEKS_SHIFT = 16 };  // the upper half of the flags is a count
 enum { SHORT_PEEK = 10 };
-enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3, STAT_DLQ_SENT = 4, STAT_PEEKS = 5 };
+enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3, STAT_DLQ_SENT = 4, STAT_PEEKS = 5, STAT_SCHEDULED = 6 };
 
 typedef enum { MSG_AVAILABLE, MSG_LOCKED, MSG_REMOVED } msg_state;
 
@@ -63,6 +68,9 @@ typedef struct {
     uint32_t dlq_sent;
     uint32_t peeks;
     int64_t paused_until_ms;
+    uint32_t scheduled_count;
+    bool cancelled[MAX_SCHEDULED];
+    bool stuck[MAX_SCHEDULED];
 } broker;
 
 typedef struct {
@@ -158,6 +166,13 @@ static pn_message_t *make_message(const broker *b, uint32_t seq, bool dead) {
     pn_data_put_long(a, seq);
     put_sym(a, "x-opt-partition-key");
     put_str(a, "session-7");
+    if ((b->flags & FLAG_SECOND_SCHEDULED) && !dead) {
+        // A message keeps its time after it became active.
+        put_sym(a, "x-opt-scheduled-enqueue-time");
+        pn_data_put_timestamp(a, 1900000000000);
+        put_sym(a, "x-opt-message-state");
+        pn_data_put_int(a, seq == 2 ? 2 : 0);
+    }
     pn_data_exit(a);
 
     pn_data_t *p = pn_message_properties(m);
@@ -256,6 +271,7 @@ static void append_map(char *out, size_t cap, const char *prefix, pn_data_t *d) 
                 append(out, cap, "%s:%s=string:%.*s\n", prefix, key, (int)v.u.as_bytes.size, v.u.as_bytes.start);
                 break;
             case PN_BOOL: append(out, cap, "%s:%s=bool:%d\n", prefix, key, v.u.as_bool); break;
+            case PN_TIMESTAMP: append(out, cap, "%s:%s=timestamp:%lld\n", prefix, key, (long long)v.u.as_timestamp); break;
             case PN_UINT: append(out, cap, "%s:%s=uint:%u\n", prefix, key, v.u.as_uint); break;
             default: append(out, cap, "%s:%s=%s\n", prefix, key, pn_type_name(v.type)); break;
         }
@@ -513,6 +529,108 @@ static pn_message_t *answer_peek(const broker *b, const char *address, pn_messag
     return reply;
 }
 
+static bool bytes_are(pn_bytes_t b, const char *s) { return b.size == strlen(s) && memcmp(b.start, s, b.size) == 0; }
+
+// Moves `d` into the value of `key` in the map that it is at.
+static bool enter_value(pn_data_t *d, const char *key) {
+    if (pn_data_type(d) != PN_MAP) return false;
+    pn_data_enter(d);
+    while (pn_data_next(d)) {
+        bool found = pn_data_type(d) == PN_STRING && bytes_are(pn_data_get_string(d), key);
+        if (!pn_data_next(d)) return false;
+        if (found) return true;
+    }
+    return false;
+}
+
+static bool is_operation(pn_message_t *req, const char *name) {
+    pn_data_t *p = pn_message_properties(req);
+    pn_data_rewind(p);
+    return pn_data_next(p) && enter_value(p, "operation") && pn_data_type(p) == PN_STRING && bytes_are(pn_data_get_string(p), name);
+}
+
+static pn_message_t *refusal(int status, const char *why) {
+    pn_message_t *m = pn_message();
+    pn_data_t *p = pn_message_properties(m);
+    pn_data_put_map(p);
+    pn_data_enter(p);
+    put_str(p, "statusCode");
+    pn_data_put_int(p, status);
+    put_str(p, "statusDescription");
+    put_str(p, why);
+    pn_data_exit(p);
+    return m;
+}
+
+static pn_message_t *answer_schedule(broker *b, const char *address, pn_message_t *req) {
+    if (b->flags & FLAG_REJECT_SENDS) return refusal(403, "The queue is full.");
+    pn_data_t *d = pn_message_body(req);
+    pn_data_rewind(d);
+    if (!pn_data_next(d) || !enter_value(d, "messages") || pn_data_type(d) != PN_LIST) return refusal(400, "no messages");
+    pn_data_enter(d);
+    if (!pn_data_next(d) || pn_data_type(d) != PN_MAP) return refusal(400, "no message");
+    char envelope[512] = "";
+    pn_message_t *m = NULL;
+    pn_data_enter(d);
+    while (pn_data_next(d)) {
+        pn_bytes_t k = pn_data_get_string(d);
+        if (!pn_data_next(d)) break;
+        if (bytes_are(k, "message") && pn_data_type(d) == PN_BINARY) {
+            pn_bytes_t raw = pn_data_get_binary(d);
+            m = pn_message();
+            pn_message_decode(m, raw.start, raw.size);
+        } else {
+            pn_bytes_t v = pn_data_get_string(d);
+            append(envelope, sizeof envelope, "envelope:%.*s=%.*s\n", (int)k.size, k.start, (int)v.size, v.start);
+        }
+    }
+    if (!m || b->scheduled_count == MAX_SCHEDULED) {
+        pn_message_free(m);
+        return refusal(400, "cannot schedule this");
+    }
+    record_copy(b, address, m);
+    append(b->copied, sizeof b->copied, "%s", envelope);
+    pn_message_free(m);
+
+    pn_message_t *reply = pn_message();
+    pn_data_t *body = pn_message_body(reply);
+    pn_data_put_map(body);
+    pn_data_enter(body);
+    put_str(body, "sequence-numbers");
+    pn_data_put_array(body, false, PN_LONG);
+    pn_data_enter(body);
+    pn_data_put_long(body, FIRST_SCHEDULED_SEQ + b->scheduled_count++);
+    pn_data_exit(body);
+    pn_data_exit(body);
+    put_status(b, reply, "statusCode", "status-code", 200);
+    return reply;
+}
+
+// Like the real service, accepts only an array of longs, and cancels all of them or none. After a
+// refusal, the messages that were scheduled still are, but can no longer be cancelled.
+static pn_message_t *answer_cancel(broker *b, pn_message_t *req) {
+    pn_data_t *d = pn_message_body(req);
+    pn_data_rewind(d);
+    if (!pn_data_next(d) || !enter_value(d, "sequence-numbers") || pn_data_type(d) != PN_ARRAY || pn_data_get_array_type(d) != PN_LONG) {
+        return refusal(400, "sequence-numbers must be an array of long");
+    }
+    int64_t wanted[MAX_SCHEDULED];
+    size_t count = 0;
+    pn_data_enter(d);
+    while (pn_data_next(d) && count < MAX_SCHEDULED) {
+        int64_t at = pn_data_get_long(d) - FIRST_SCHEDULED_SEQ;
+        if (at < 0 || at >= b->scheduled_count || b->cancelled[at] || b->stuck[at]) {
+            for (size_t i = 0; i < count; i++) b->stuck[wanted[i]] = true;
+            return refusal(404, "Messages not found. TrackingId:1, Timestamp:2");
+        }
+        wanted[count++] = at;
+    }
+    for (size_t i = 0; i < count; i++) b->cancelled[wanted[i]] = true;
+    pn_message_t *reply = pn_message();
+    put_status(b, reply, "statusCode", "status-code", 200);
+    return reply;
+}
+
 static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
     if (!pn_delivery_readable(d) || pn_delivery_partial(d)) return;
     pn_message_t *m = read_message(d);
@@ -520,6 +638,12 @@ static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
     uint64_t outcome = PN_ACCEPTED;
     if (strcmp(target, "$cbs") == 0) {
         c->cbs_replies_due += accept_token(c, m) ? 1 : 0;
+    } else if (strstr(target, "/$management") && !is_operation(m, "com.microsoft:peek-message")) {
+        if (c->mgmt_reply) pn_message_free(c->mgmt_reply);
+        c->mgmt_reply = NULL;
+        if (is_operation(m, "com.microsoft:cancel-scheduled-message")) c->mgmt_reply = answer_cancel(c->b, m);
+        else if (!is_operation(m, "com.microsoft:schedule-message")) c->mgmt_reply = refusal(501, "unknown operation");
+        else if (!(c->b->flags & FLAG_IGNORE_SENDS)) c->mgmt_reply = answer_schedule(c->b, target, m);
     } else if (strstr(target, "/$management")) {
         if (c->mgmt_reply) pn_message_free(c->mgmt_reply);
         c->b->peeks++;
@@ -751,7 +875,10 @@ uint32_t sb_mock_stat(uint64_t handle, int32_t which) {
     uint32_t discarded = b->discarded;
     uint32_t dlq_sent = b->dlq_sent;
     uint32_t peeks = b->peeks;
+    uint32_t scheduled = 0;
+    for (uint32_t i = 0; i < b->scheduled_count; i++) scheduled += !b->cancelled[i];
     pthread_mutex_unlock(&b->mu);
+    if (which == STAT_SCHEDULED) return scheduled;
     return which == STAT_REMAINING ? remaining : which == STAT_LOCKED ? locked : which == STAT_DISCARDED ? discarded : which == STAT_DLQ_SENT ? dlq_sent : which == STAT_PEEKS ? peeks : copies;
 }
 

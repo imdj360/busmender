@@ -1,0 +1,57 @@
+namespace sb_app
+
+/// The selected message when it is waiting for its time.
+pub fn AppState.selected_scheduled(s: AppState) -> Option<sb_core.ServiceBusMessage> {
+    let .Some(m) = s.selected_message() else { return .None }
+    if m.scheduled_for_utc.is_empty() { return .None }
+    .Some(m)
+}
+
+fn AppState.ask_cancel_scheduled(mut s: AppState) {
+    if s.selected_scheduled() is .None { return }
+    if s.read_only {
+        s.status_text = "Blocked by Safe Read-Only Mode"
+        s.status_is_error = true
+        return
+    }
+    s.modal = .CancelScheduled
+}
+
+fn AppState.start_cancel(mut s: AppState, entity: str, seq: u64) {
+    s.modal = .None
+    if s.read_only {
+        s.status_text = "Blocked by Safe Read-Only Mode"
+        s.status_is_error = true
+        return
+    }
+    if s.write_must_wait() { return }
+    if s.config.mode != .Demo {
+        s.pending_write = .Some(sb_client.LiveWrite { kind: .Cancel, config: s.config.clone(), target: entity.clone(), seq })
+        s.status_text = "Cancelling #$seq..."
+        s.status_is_error = false
+        return
+    }
+    try {
+        s.mem_store.cancel_scheduled(entity, seq)?
+        s.status_text = "Cancelled #$seq on $entity"
+        s.status_is_error = false
+    } catch {
+        e => {
+            s.status_text = "Could not cancel #$seq: ${sb_core.error_text(e)}"
+            s.status_is_error = true
+        }
+    }
+    s.reload_demo_entities()
+    s.reload_demo_messages()
+}
+
+/// A queue lists its scheduled messages. A topic does not, so its number is shown until dismissed.
+fn AppState.show_scheduled(mut s: AppState, entity: str, seq: u64, due_ms: u64) {
+    s.status_text = "Scheduled #$seq on $entity for ${sb_core.utc_text(due_ms)}"
+    for e in s.entities {
+        if e.path != entity || e.kind != .Topic || s.modal != .None { continue }
+        s.scheduled_topic = entity.clone()
+        s.scheduled_seq = seq
+        s.modal = .ScheduledOnTopic
+    }
+}

@@ -1,0 +1,189 @@
+namespace sb_app
+
+const SUB: str = "events/Subscriptions/billing"
+
+priv fn rule(name: str, sql: str) -> sb_core.SubscriptionRule {
+    sb_core.SubscriptionRule { name: name.clone(), filter: .Sql { expression: sql.clone() } }
+}
+
+/// Shows two filters of a subscription, as Azure would return them.
+priv fn rules_state() -> AppState {
+    let s = live_state(1u16, SUB)
+    send_msg(mut s, .OpenRules { path: SUB })
+    let .Some(.ReadRules { request }) = s.take_live_job() else { assert false; return s }
+    let big = rule("big", "a > 1")
+    big.action = "SET b = 2"
+    s.apply_live_result(.ReadRules { request, rules: [rule("$$Default", "1=1"), big], error: "" })
+    s
+}
+
+test "a filter is added with what the dialog shows" {
+    let s = rules_state()
+    assert s.modal == .Rules && s.rules.rules.len() == 2
+    send_msg(mut s, .NewRule)
+    send_msg(mut s, .SetRuleField { field: .Name, text: " eu " })
+    send_msg(mut s, .SetRuleKind { uses_match: true })
+    send_msg(mut s, .SetRuleField { field: .Filter, text: "sys.subject=Created, region=eu" })
+    send_msg(mut s, .SubmitRule)
+    let c = s.take_change()
+    let .PutRule { rule, replace } = c.action else { assert false; return }
+    assert c.path == SUB && rule.name == "eu" && !replace
+    assert rule.filter.text() == "sys.Label=Created, region=eu"
+    assert !s.can_change_rules()
+    s.apply_live_result(.Manage { change: c, error: "" })
+    assert s.modal == .Rules && s.rules.form is .None && !s.status_is_error
+    assert s.take_live_job() is .Some(.ReadRules { .. })
+}
+
+test "a changed filter keeps its action and its name" {
+    let s = rules_state()
+    send_msg(mut s, .EditRule { name: "big" })
+    send_msg(mut s, .SetRuleField { field: .Name, text: "other" })
+    send_msg(mut s, .SetRuleField { field: .Filter, text: "a > 5" })
+    send_msg(mut s, .SubmitRule)
+    let want = rule("big", "a > 5")
+    want.action = "SET b = 2"
+    assert s.take_change().action == .PutRule { rule: want, replace: true }
+}
+
+test "a filter that did not change is not sent" {
+    let s = rules_state()
+    send_msg(mut s, .EditRule { name: "big" })
+    send_msg(mut s, .SubmitRule)
+    assert s.rules.form is .None && s.take_live_job() is .None
+}
+
+test "an invalid or refused filter stays in the dialog" {
+    let s = rules_state()
+    send_msg(mut s, .NewRule)
+    send_msg(mut s, .SetRuleField { field: .Filter, text: "a >> 1" })
+    send_msg(mut s, .SubmitRule)
+    assert s.rules.error.contains("name") && s.take_live_job() is .None
+    send_msg(mut s, .SetRuleField { field: .Name, text: "bad" })
+    send_msg(mut s, .SubmitRule)
+    let c = s.take_change()
+    s.apply_live_result(.Manage { change: c, error: "syntax error" })
+    let .Some(form) = s.rules.form.clone() else { assert false; return }
+    assert form.filter == "a >> 1" && s.rules.error.contains("syntax error") && s.can_save_rule()
+}
+
+test "a filter is deleted only after a second click" {
+    let s = rules_state()
+    send_msg(mut s, .ConfirmDeleteRule)
+    assert s.take_live_job() is .None
+    send_msg(mut s, .AskDeleteRule { name: "big" })
+    assert s.take_live_job() is .None
+    send_msg(mut s, .ConfirmDeleteRule)
+    let c = s.take_change()
+    assert c.action == .DeleteRule { name: "big" } && c.path == SUB
+    s.apply_live_result(.Manage { change: c, error: "" })
+    assert s.rules.deleting == ""
+}
+
+test "filters that cannot be written again are only shown" {
+    let s = rules_state()
+    let typed = rule("typed", "a")
+    typed.fixed = "it has parameters"
+    let comma = sb_core.SubscriptionRule { name: "comma", filter: .Match { conditions: [sb_core.MessageProp { key: "a", value: "b,c" }] } }
+    s.rules.rules = [typed, comma]
+    for name in ["typed", "comma"] {
+        send_msg(mut s, .EditRule { name: name.clone() })
+        assert !s.can_save_rule()
+        send_msg(mut s, .SubmitRule)
+        assert s.take_live_job() is .None
+    }
+}
+
+test "a dialog opened again during a change shows the result" {
+    let s = rules_state()
+    send_msg(mut s, .AskDeleteRule { name: "big" })
+    send_msg(mut s, .ConfirmDeleteRule)
+    let c = s.take_change()
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .OpenRules { path: SUB })
+    let _ = s.take_live_job()
+    s.apply_live_result(.Manage { change: c, error: "" })
+    assert s.take_live_job() is .Some(.ReadRules { .. })
+}
+
+test "filters that arrive late do not fill another dialog" {
+    let s = live_state(1u16, SUB)
+    send_msg(mut s, .OpenRules { path: SUB })
+    let .Some(.ReadRules { request }) = s.take_live_job() else { assert false; return }
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .OpenRules { path: "events/Subscriptions/other" })
+    s.apply_live_result(.ReadRules { request, rules: [rule("a", "b")], error: "" })
+    assert s.rules.rules.is_empty() && s.rules.loading
+}
+
+test "read-only mode shows filters but changes nothing" {
+    let s = rules_state()
+    s.read_only = true
+    send_msg(mut s, .NewRule)
+    assert s.rules.form is .None
+    send_msg(mut s, .EditRule { name: "big" })
+    send_msg(mut s, .SetRuleField { field: .Filter, text: "x" })
+    send_msg(mut s, .SubmitRule)
+    send_msg(mut s, .AskDeleteRule { name: "big" })
+    send_msg(mut s, .ConfirmDeleteRule)
+    send_msg(mut s, .AskDeleteEntity { path: SUB })
+    assert s.modal == .Rules && s.take_live_job() is .None
+}
+
+priv fn namespace_state() -> AppState {
+    let s = live_state(1u16, SUB)
+    s.entities = [
+        sb_core.EntityInfo { kind: .Queue, name: "orders", path: "orders", active_count: 9 },
+        sb_core.EntityInfo { kind: .Topic, name: "events", path: "events", scheduled_count: 1 },
+        sb_core.EntityInfo { kind: .Subscription, name: "billing", path: SUB, parent_topic: "events", active_count: 2, dlq_count: 3 },
+    ]
+    s
+}
+
+test "an entity is deleted only when its name is typed" {
+    let s = namespace_state()
+    send_msg(mut s, .AskDeleteEntity { path: "events" })
+    assert s.modal == .DeleteEntity
+    assert s.deleted_with("events") == "its 1 subscription, with 2 active, 1 scheduled and 3 dead-lettered messages"
+    for typed in ["", "event", "Events"] {
+        send_msg(mut s, .SetDeleteName { text: typed.clone() })
+        send_msg(mut s, .ConfirmDelete)
+        assert s.take_live_job() is .None
+    }
+    send_msg(mut s, .SetDeleteName { text: "events" })
+    send_msg(mut s, .ConfirmDelete)
+    let c = s.take_change()
+    assert c.path == "events" && c.action == .Delete
+    s.apply_live_result(.Manage { change: c, error: "" })
+    assert s.modal == .None && s.entities.len() == 1
+    // Its subscription was shown, so another entity takes its place.
+    assert s.selected_entity == "orders" && s.messages.is_empty()
+    assert s.take_live_job() is .Some(.Read { .. })
+}
+
+test "a failed deletion says why and reads the entities again" {
+    let s = namespace_state()
+    send_msg(mut s, .AskDeleteEntity { path: "orders" })
+    send_msg(mut s, .SetDeleteName { text: "orders" })
+    send_msg(mut s, .ConfirmDelete)
+    let c = s.take_change()
+    s.apply_live_result(.Manage { change: c, error: "timed out" })
+    assert s.modal == .DeleteEntity && s.deletion.error.contains("timed out") && s.entities.len() == 3
+    assert s.take_live_job() is .Some(.Read { .. })
+}
+
+test "demo mode changes filters and deletes entities" {
+    let s = AppState.initial(sb_core.ConnectionConfig {}, false, "test")
+    let sub = "order-events/Subscriptions/shipping-sub"
+    send_msg(mut s, .SelectEntity { path: sub.clone() })
+    send_msg(mut s, .OpenRules { path: sub })
+    assert s.rules.rules.len() == 2
+    send_msg(mut s, .AskDeleteRule { name: "urgent" })
+    send_msg(mut s, .ConfirmDeleteRule)
+    assert s.rules.rules.len() == 1 && s.rules.error == ""
+    send_msg(mut s, .AskDeleteEntity { path: "order-events" })
+    send_msg(mut s, .SetDeleteName { text: "order-events" })
+    send_msg(mut s, .ConfirmDelete)
+    assert s.modal == .None && s.selected_entity == "orders" && !s.messages.is_empty()
+    for e in s.entities { assert e.kind == .Queue }
+}

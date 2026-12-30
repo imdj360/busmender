@@ -1,0 +1,91 @@
+namespace sb_cli
+
+/// Why `line` failed, or an empty text.
+priv fn change_error(line: str) -> str needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite, std.sys.Clock } fails { UsageError } {
+    let call = parse_args(line.split(" "))?
+    try {
+        let _ = run_change(call)?
+        ""
+    } catch { e => sb_core.error_text(e) }
+}
+
+test "a message can be sent later" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        provide { sb_core.MemRead(demo_store()), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let out = change("send orders --body hi --id m1 --at 2h")?
+            assert out.text.starts_with("Scheduled message #1001 on orders for ") && out.text.ends_with("Z.")
+            assert out.note == "To cancel it before then: sbx cancel orders --seq 1001 --yes"
+            assert b.copied_message().contains("id=m1\n") && b.scheduled() == 1
+            let json = change("send orders --body hi --at 1d --json")?
+            assert json.text.contains("\"sequenceNumber\": 1002") && json.text.contains("\"scheduledForUtc\": \"")
+            assert json.note == ""
+        }
+    }
+}
+
+test "a bad time sends nothing" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        provide { sb_core.MemRead(demo_store()), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            for at in ["soon", "1960-01-01T00:00:00Z", ""] {
+                assert change_error("send orders --body hi --at=$at")?.contains("cannot schedule")
+            }
+            assert b.copies() == 0 && b.scheduled() == 0
+        }
+    }
+}
+
+test "scheduled messages are cancelled only after --yes" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        provide { sb_core.MemRead(demo_store()), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            for _ in 0..3 { let _ = change("send orders --body hi --at 2h")? }
+            assert !parse_args("cancel orders --seq 1001".split(" "))?.command.changes()
+            let out = change("cancel orders --seq 1001,1002 --yes")?
+            assert out.text == "Cancelled 2 of 2 scheduled messages on orders." && b.scheduled() == 1
+            let mixed = change("cancel orders --seq 1,1003 --yes")?
+            assert mixed.failed && mixed.text == "Cancelled 1 of 2 scheduled messages on orders." && b.scheduled() == 0
+            assert mixed.note.contains("already sent or cancelled: #1 ")
+            let json = change("cancel orders --seq 1003 --yes --json")?
+            assert json.failed && json.text.contains("\"cancelled\": 0") && json.text.contains("\"skipped\": [\n    1003\n  ]")
+        }
+    }
+}
+
+test "without --yes a cancellation is only described" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let out = run_command(parse_args("cancel order-events/Subscriptions/billing-sub --seq 5,6".split(" "))?, true)?
+        assert out.text.contains("#5, #6 on order-events") && out.text.contains("cannot be undone")
+        assert out.note.contains("--yes")
+        assert run_command(parse_args("cancel orders --seq 5 --json".split(" "))?, true)?.text.contains("\"wouldCancel\": 1")
+    }
+}
+
+test "peek and list show what is scheduled" {
+    let store = demo_store()
+    for b in mut store.buckets { if b.entity.path == "orders" { b.active[1].scheduled_for_utc = "2026-12-31T08:00:00Z" } }
+    provide { sb_core.MemRead(store) } {
+        let peeked = run_command(parse_args(["peek", "orders"])?, true)?.text
+        assert peeked.contains("SCHEDULED FOR") && peeked.contains("2026-12-31T08:00:00Z")
+        assert run_command(parse_args(["peek", "orders", "--json"])?, true)?.text.contains("\"scheduledForUtc\": \"2026-12-31T08:00:00Z\"")
+        assert !run_command(parse_args(["peek", "payments"])?, true)?.text.contains("SCHEDULED FOR")
+        assert run_command(parse_args(["list", "--json"])?, true)?.text.contains("\"scheduledCount\": 2")
+    }
+}
+
+test "an assistant can schedule, and is told the number" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        provide { sb_core.MemRead(demo_store()), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let sent = served_with_changes([tool_call(r#""name":"send_message","arguments":{"body":"hi","send_at":"2h"}"#)])?
+            assert text_of(sent)?.contains("\"sequenceNumber\": 1001") && b.scheduled() == 1
+            let refused = served_with_changes([tool_call(r#""name":"send_message","arguments":{"body":"hi","send_at":"soon"}"#)])?
+            assert refused.contains("\"isError\":true") && b.scheduled() == 1
+        }
+    }
+}

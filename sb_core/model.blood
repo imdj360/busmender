@@ -114,6 +114,8 @@ pub struct ServiceBusMessage {
     /// Failed deliveries so far, so a new message has none.
     delivery_count: u32 = 0
     enqueued_time_utc: str = ""
+    /// When Service Bus will deliver it; empty when it is not waiting for a time.
+    scheduled_for_utc: str = ""
     dead_letter_reason: str = ""
     dead_letter_error_description: str = ""
     body: str = ""
@@ -229,6 +231,20 @@ pub struct ReplayReport {
     stopped: str = ""
 }
 
+/// How cancelling scheduled messages went. Those it does not name were not tried.
+@derive(std.Default)
+pub struct CancelReport {
+    cancelled: Vec<u64> = []
+    /// Not scheduled, or already sent or cancelled.
+    refused: Vec<u64> = []
+    /// Why the first of `refused` was refused.
+    refusal: str = ""
+    /// The message that may or may not be cancelled, or 0.
+    uncertain: u64 = 0
+    /// Why it ended early; empty when every message was tried.
+    stopped: str = ""
+}
+
 /// How deleting dead letters went.
 @derive(std.Default)
 pub struct PurgeReport {
@@ -248,6 +264,8 @@ pub enum SbError {
     AuthFailed { detail: str }
     /// Service Bus understood the request and said no.
     Refused { detail: str }
+    InvalidTime { reason: str }
+    InvalidRule { reason: str }
     /// The messages asked for take up more memory than a single read may.
     TooLarge { mebibytes: u64 }
     Transport { detail: str }
@@ -263,6 +281,8 @@ pub fn error_text(e: sb_core.SbError) -> str {
         .MessageNotFound { seq } => "there is no message $seq"
         .ReadOnlyViolation { action } => "not allowed while read-only: $action"
         .AuthFailed { detail } => "access denied: $detail"
+        .InvalidTime { reason } => "cannot schedule the message: $reason"
+        .InvalidRule { reason } => "invalid filter: $reason"
         .Refused { detail } => "Service Bus refused: $detail"
         .TooLarge { mebibytes } => "these messages take up $mebibytes MiB, more than can be read at once"
         .Transport { detail } => "connection failed: $detail"

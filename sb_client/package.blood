@@ -13,6 +13,8 @@ Package {
             "sb_amqp_peek",
             "sb_amqp_take_kept",
             "sb_amqp_send",
+            "sb_amqp_schedule",
+            "sb_amqp_cancel_scheduled",
             "sb_amqp_resend",
             "sb_amqp_replay_dlq",
             "sb_amqp_replay_many",
@@ -28,6 +30,9 @@ Package {
         macos: Link {
             c_flags: ["-I/opt/homebrew/include"]
             ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+        linux: Link {
+            ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
         }
     }
 }

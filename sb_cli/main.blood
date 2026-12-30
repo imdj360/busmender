@@ -1,7 +1,8 @@
 namespace sb_cli
 
 const HELP: str = """
-    sbx reads Azure Service Bus from the command line, replays dead letters and sends messages.
+    sbx reads Azure Service Bus from the command line, replays dead letters, sends messages and
+    manages filters.
 
     Usage: sbx <command> [options]
 
@@ -11,7 +12,11 @@ const HELP: str = """
       reasons [entity]     Dead letters, counted by reason
       replay [entity]      Put dead letters back on their queue or topic
       purge [entity]       Permanently delete all dead letters
-      send [entity]        Send a message
+      send [entity]        Send a message, now or later
+      cancel [entity]      Cancel scheduled messages
+      filters [entity]     Filters of a subscription, which choose the messages it receives
+      add-filter, change-filter, delete-filter [entity]
+      delete <entity>      Permanently delete a queue, topic or subscription
       saved                Names of the connections saved by the app
       mcp                  Let an AI assistant use list, peek and reasons (MCP over standard input)
                            --allow-changes also lets it replay dead letters and send
@@ -32,15 +37,24 @@ const HELP: str = """
       --from <sequence>    peek: start at this sequence number
       --max <number>       peek, reasons: messages to read (default 50 and 500, at most 5000)
 
-    replay and purge only tell what they would do, until you add --yes:
+    replay, purge, cancel, delete and delete-filter only tell what they would do, until you add --yes:
       --seq <n,n,...>      replay: the dead letters with these sequence numbers
       --reason <text>      replay: those that failed for this reason, as 'reasons' prints it
       --all                replay: all of them, up to the first 500
-      --yes                replay, purge: do it
+      --seq <n,n,...>      cancel: the scheduled messages with these sequence numbers
+      --yes                do it
 
-    send does it at once:
+    send does not ask:
       --body <text>        The message; '--body -' reads it from standard input
+      --at <time>          Deliver it later: 30m, 2h, 1d or 2026-12-31T08:00:00Z
       --id, --correlation-id, --session, --content-type <text>
+
+    add-filter and change-filter do not ask either:
+      --name <name>        The filter; also for delete-filter
+      --sql <expression>   Messages for which this is true, such as "amount > 100"
+      --match <key=value>  Messages with exactly this value; repeat it to add conditions. The key is
+                           a property, or a message field such as sys.Label (the subject)
+      --action <sql>       Changes the matching messages; --action= removes it
 
     Write --option=value for a value that starts with --.
 
@@ -72,12 +86,14 @@ pub fn main() -> u8 {
                     }
                     let read = Invocation { command: with_entity(call.command, cfg.entity_path)?, json: call.json }
                     if call.command.changes() {
-                        if call.command is .Send { entity, draft } && draft.body == "-" {
+                        if call.command is .Send { entity, draft, at } && draft.body == "-" {
                             let sent = draft.clone()
                             sent.body = read_input(MAX_INPUT)?
-                            read.command = with_entity(.Send { entity: entity.clone(), draft: sent }, cfg.entity_path)?
+                            read.command = with_entity(.Send { entity: entity.clone(), draft: sent, at: at.clone() }, cfg.entity_path)?
                         }
                         provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } { run_change(read) catch { e => fail failed(e) } }
+                    } else if call.command.manages() {
+                        provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerAdmin(cfg.clone()) } { run_manage(read) catch { e => fail failed(e) } }
                     } else if call.command is .Mcp { allow_changes } {
                         if cfg.mode == .Demo {
                             provide { sb_core.MemRead(sb_core.MemStore.seeded()) } { serve_mcp(cfg.entity_path, true)? }

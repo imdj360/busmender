@@ -7,7 +7,7 @@ fn setting(name: str, value: str) -> sb_core.EntitySetting {
 fn AppState.take_change(mut s: AppState) -> sb_client.EntityChange {
     if s.take_live_job() is .Some(.Manage { change }) { return change.clone() }
     assert false
-    sb_client.EntityChange { config: s.config.clone(), create: false, kind: .Queue, path: "", settings: [] }
+    sb_client.EntityChange { config: s.config.clone(), path: "", action: .Delete }
 }
 
 /// Opens the settings of `orders` as Azure would describe them.
@@ -31,12 +31,13 @@ test "a new queue is created with what the dialog shows" {
     send_msg(mut s, .ToggleEntityOption { option: .Sessions })
     send_msg(mut s, .SubmitEntity)
     let c = s.take_change()
-    assert c.create && c.kind == .Queue && c.path == "invoices"
-    assert c.settings.contains(setting("LockDuration", "PT30S"))
-    assert c.settings.contains(setting("MaxDeliveryCount", "10"))
-    assert c.settings.contains(setting("RequiresSession", "true"))
+    let .Create { kind, settings } = c.action else { assert false; return }
+    assert kind == .Queue && c.path == "invoices"
+    assert settings.contains(setting("LockDuration", "PT30S"))
+    assert settings.contains(setting("MaxDeliveryCount", "10"))
+    assert settings.contains(setting("RequiresSession", "true"))
     // Left empty, so that the namespace's own limit applies.
-    for x in c.settings { assert x.name != "DefaultMessageTimeToLive" }
+    for x in settings { assert x.name != "DefaultMessageTimeToLive" }
     assert !s.can_write()
     s.apply_live_result(.Manage { change: c, error: "" })
     assert s.modal == .None && !s.status_is_error
@@ -74,8 +75,8 @@ test "an edit changes only what the user changed" {
     send_msg(mut s, .SetEntityField { field: .MaxDelivery, text: "3" })
     send_msg(mut s, .SubmitEntity)
     let c = s.take_change()
-    assert !c.create && c.path == "orders"
-    assert c.settings == [setting("MaxDeliveryCount", "3")]
+    assert c.path == "orders"
+    assert c.action == .Update { settings: [setting("MaxDeliveryCount", "3")] }
 }
 
 test "an edit without changes sends nothing" {

@@ -15,6 +15,11 @@ pub enum ModalKind {
     ReplayGroup
     Purge
     Entity
+    CancelScheduled
+    /// Shows the number of a message scheduled on a topic, which cannot be looked up later.
+    ScheduledOnTopic
+    Rules
+    DeleteEntity
 }
 
 /// What the send dialog does when submitted.
@@ -57,6 +62,10 @@ pub enum Msg {
     SetSendSessionId { text: str }
     SetSendContentType { text: str }
     SetSendBody { text: str }
+    SetSendAt { text: str }
+    AskCancelScheduled
+    ConfirmCancelScheduled
+    CancelOnTopic
     SubmitSend
     ReplaySelected
     ConfirmReplayNewId
@@ -79,6 +88,19 @@ pub enum Msg {
     SetEntityField { field: EntityField, text: str }
     ToggleEntityOption { option: EntityOption }
     SubmitEntity
+    OpenRules { path: str }
+    NewRule
+    EditRule { name: str }
+    LeaveRuleForm
+    SetRuleField { field: RuleField, text: str }
+    SetRuleKind { uses_match: bool }
+    SubmitRule
+    /// Asks whether to delete a filter; an empty name withdraws the question.
+    AskDeleteRule { name: str }
+    ConfirmDeleteRule
+    AskDeleteEntity { path: str }
+    SetDeleteName { text: str }
+    ConfirmDelete
     Quit
 }
 
@@ -100,6 +122,9 @@ pub struct AppState {
     /// The purge that is running, or shown in the dialog that asks whether to.
     purge: Purge = Purge {}
     entity_form: EntityForm = EntityForm {}
+    rules: RulesDialog = RulesDialog {}
+    /// The entity being deleted, or shown in the dialog that asks whether to.
+    deletion: Deletion = Deletion {}
     inspector_tab: InspectorTab = .Body
     pretty_json: bool = true
     read_only: bool = true
@@ -128,6 +153,12 @@ pub struct AppState {
     send_mode: SendMode = .New
     /// The original body is not text, so the copy keeps it instead of `send_body`.
     send_keep_body: bool = false
+    /// When to deliver a new message, as typed; empty for now.
+    send_at: str = ""
+    scheduled_topic: str = ""
+    scheduled_seq: u64 = 0
+    /// The time in seconds since 1970, as of the last turn of the window's loop.
+    clock_secs: i64 = 0
     replay_source_entity: str = ""
     replay_source_seq: u64 = 0
     replay_source_msg: sb_core.ServiceBusMessage = sb_core.ServiceBusMessage { sequence_number: 0 }
@@ -143,6 +174,7 @@ pub struct AppState {
     pending_purge: Option<sb_client.PurgeBatch> = .None
     pending_change: Option<sb_client.EntityChange> = .None
     pending_settings: Option<sb_client.SettingsRequest> = .None
+    pending_rules: Option<sb_client.SettingsRequest> = .None
     reads_running: u32 = 0
     write_running: bool = false
     last_read_id: u64 = 0
@@ -326,7 +358,8 @@ fn AppState.set_replay_source(mut s: AppState, m: sb_core.ServiceBusMessage) {
     s.replay_source_msg = m.clone()
 }
 
-fn AppState.send_in_demo(mut s: AppState) -> u64 fails { sb_core.SbError } {
+fn AppState.send_in_demo(mut s: AppState, due_ms: u64) -> u64 fails { sb_core.SbError } {
+    if due_ms > 0 { return s.mem_store.schedule(s.send_entity, s.edited_draft(), due_ms)? }
     if s.send_mode == .ResendCopy {
         return s.mem_store.resend(s.replay_source_entity, s.send_entity, s.replay_source_seq, s.edited_draft())?
     }
@@ -345,9 +378,10 @@ fn AppState.write_must_wait(mut s: AppState) -> bool {
     true
 }
 
-fn AppState.start_live_write(mut s: AppState, kind: sb_client.WriteKind, move change: Option<sb_core.MessageDraft>) {
+fn AppState.start_live_write(mut s: AppState, kind: sb_client.WriteKind, move change: Option<sb_core.MessageDraft>, due_ms: u64) {
     s.pending_write = .Some(sb_client.LiveWrite {
         kind
+        due_ms
         config: s.config.clone()
         source: s.replay_source_entity.clone()
         seq: s.replay_source_seq
@@ -359,7 +393,7 @@ fn AppState.start_live_write(mut s: AppState, kind: sb_client.WriteKind, move ch
 fn AppState.start_replay(mut s: AppState) {
     s.modal = .None
     if s.config.mode != .Demo {
-        s.start_live_write(.Replay, s.replay_change())
+        s.start_live_write(.Replay, s.replay_change(), 0)
         s.status_text = "Replaying #${s.replay_source_seq} via AMQP 1.0..."
         s.status_is_error = false
         return
@@ -502,6 +536,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.send_body = r#"{"orderId":"ORD-9901","total":199.00,"currency":"EUR"}"#
             s.send_mode = .New
             s.send_keep_body = false
+            s.send_at = ""
             s.replay_source_seq = 0
             s.modal = .Send
         }
@@ -528,6 +563,10 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SetSendSessionId { text } => { s.send_session_id = text }
         .SetSendContentType { text } => { s.send_content_type = text }
         .SetSendBody { text } => { s.send_body = text }
+        .SetSendAt { text } => { s.send_at = text }
+        .AskCancelScheduled => { s.ask_cancel_scheduled() }
+        .ConfirmCancelScheduled => { s.start_cancel(s.selected_entity.clone(), s.selected_seq) }
+        .CancelOnTopic => { s.start_cancel(s.scheduled_topic.clone(), s.scheduled_seq) }
         .SubmitSend => {
             if s.read_only {
                 s.status_text = "Blocked by Safe Read-Only Mode"
@@ -551,23 +590,37 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.start_replay()
                 return
             }
+            let due_ms: u64 = 0
+            if s.send_mode == .New && !s.send_at.trim().is_empty() {
+                due_ms = sb_core.parse_send_time(s.send_at, s.clock_secs) catch {
+                    e => {
+                        s.status_text = sb_core.error_text(e)
+                        s.status_is_error = true
+                        return
+                    }
+                }
+            }
             if s.config.mode == .Demo {
-                let seq = s.send_in_demo() catch {
+                let seq = s.send_in_demo(due_ms) catch {
                     e => {
                         s.status_text = "Send failed: $e"
                         s.status_is_error = true
                         return
                     }
                 }
-                s.status_text = "Sent message #$seq to ${s.send_entity}"
-                s.status_is_error = false
                 s.modal = .None
+                if due_ms > 0 {
+                    s.show_scheduled(s.send_entity.clone(), seq, due_ms)
+                } else {
+                    s.status_text = "Sent message #$seq to ${s.send_entity}"
+                }
+                s.status_is_error = false
                 s.reload_demo_entities()
                 s.reload_demo_messages()
             } else {
                 s.modal = .None
-                s.start_live_write(if s.send_mode == .ResendCopy { .Resend } else { .Send }, .Some(s.edited_draft()))
-                s.status_text = "Sending via AMQP 1.0..."
+                s.start_live_write(if s.send_mode == .ResendCopy { .Resend } else { .Send }, .Some(s.edited_draft()), due_ms)
+                s.status_text = if due_ms > 0 { "Scheduling via AMQP 1.0..." } else { "Sending via AMQP 1.0..." }
             }
         }
         .ReplaySelected => {
@@ -636,6 +689,21 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SetEntityField { field, text } => { s.entity_form.set_field(field, text) }
         .ToggleEntityOption { option } => { s.entity_form.toggle(option) }
         .SubmitEntity => { s.submit_entity() }
+        .OpenRules { path } => { s.open_rules(path) }
+        .NewRule => { s.new_rule() }
+        .EditRule { name } => { s.edit_rule(name) }
+        .LeaveRuleForm => {
+            s.rules.form = .None
+            s.rules.error = ""
+        }
+        .SetRuleField { field, text } => { s.set_rule_field(field, text) }
+        .SetRuleKind { uses_match } => { s.set_rule_kind(uses_match) }
+        .SubmitRule => { s.submit_rule() }
+        .AskDeleteRule { name } => { if s.can_change_rules() { s.rules.deleting = name } }
+        .ConfirmDeleteRule => { s.confirm_delete_rule() }
+        .AskDeleteEntity { path } => { s.ask_delete(path) }
+        .SetDeleteName { text } => { s.deletion.typed = text }
+        .ConfirmDelete => { s.confirm_delete() }
         .Quit => {
             cmds.quit()
         }

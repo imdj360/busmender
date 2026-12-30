@@ -1,0 +1,29 @@
+namespace sb_core
+
+/// 2026-12-30T22:00:00Z
+const NOW: i64 = 1_798_668_000
+
+fn time_error(text: str) -> str {
+    try {
+        let _ = parse_send_time(text, NOW)?
+        ""
+    } catch { e => error_text(e) }
+}
+
+test "a send time is a delay or a full date" {
+    assert parse_send_time("30m", NOW)? == 1_798_669_800_000
+    assert parse_send_time("2h", NOW)? == 1_798_675_200_000
+    assert parse_send_time(" 1d ", NOW)? == 1_798_754_400_000
+    assert parse_send_time("2026-12-31T08:00:00Z", NOW)? == 1_798_704_000_000
+    assert parse_send_time("2026-12-31T08:00:00+01:00", NOW)? == 1_798_700_400_000
+    assert utc_text(1_798_700_400_000) == "2026-12-31T07:00:00Z"
+}
+
+test "a send time that could surprise is refused" {
+    assert time_error("2026-12-31T08:00:00").contains("time zone")
+    assert time_error("2026-12-30T21:59:00Z").contains("in the past")
+    assert time_error("0m").contains("in the past")
+    assert time_error("4000d").contains("ten years")
+    assert time_error("99999999999999999999d").contains("30m, 2h or 1d")
+    for text in ["", "h", "-2h", "2w", "é", "tomorrow", "2h30m"] { assert time_error(text).contains("30m, 2h or 1d") }
+}
