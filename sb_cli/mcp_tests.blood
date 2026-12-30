@@ -98,3 +98,67 @@ test "a bad call is answered, and the server goes on" {
     assert answers[4].contains("\"error\"")
     assert text_of(answers[5])?.contains("payments")
 }
+
+/// Like `served`, with a server that may change things. The entity `orders` is the default.
+priv fn served_with_changes(lines: Vec<str>) -> str needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite } fails { mcp.Error, mcp.stdio.Error, std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        for l in lines { std.sys.Stdio.Capture.feed_text("$l\n") }
+        serve_mcp_with_changes("orders", true)?
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+test "an assistant can only change things when that was allowed" {
+    let calls: Vec<str> = [
+        tool_call(r#""name":"replay_dead_letters","arguments":{"entity":"orders","reason":"BadJson","confirm":true}"#),
+        tool_call(r#""name":"send_message","arguments":{"entity":"orders","body":"x"}"#),
+    ]
+    for answer in served(calls, demo_store(), "")? { assert answer.contains("\"error\"") }
+}
+
+test "an assistant replays only after confirmation" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 6 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(6, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let asked = served_with_changes([tool_call(r#""name":"replay_dead_letters","arguments":{"reason":"BadJson"}"#)])?
+            assert asked.contains("Would replay 2 dead letters") && asked.contains("Set confirm")
+            assert !asked.contains("--yes")
+            assert b.copies() == 0
+            let done = served_with_changes([tool_call(r#""name":"replay_dead_letters","arguments":{"reason":"BadJson","confirm":true}"#)])?
+            assert text_of(done)?.contains("\"replayed\": 2")
+            assert b.copies() == 2 && b.dlq_remaining() == 4
+            let gone = served_with_changes([tool_call(r#""name":"replay_dead_letters","arguments":{"sequence_numbers":[99],"confirm":true}"#)])?
+            assert gone.contains("\"isError\":true")
+            let twice = served_with_changes([tool_call(r#""name":"replay_dead_letters","arguments":{"sequence_numbers":[99,1,99,1]}"#)])?
+            let preview = text_of(twice)?
+            assert preview.contains("Would replay 1 dead letter ") && preview.contains("dead letters: #99\n")
+            let empty = served_with_changes([tool_call(r#""name":"replay_dead_letters","arguments":{"sequence_numbers":[],"confirm":true}"#)])?
+            assert empty.contains("sequence_numbers is empty")
+        }
+    }
+}
+
+test "an assistant can send, but not purge" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 2 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(2, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let list = served_with_changes(["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$META}}"])?
+            assert list.split("\"inputSchema\"").len() == 6
+            assert list.split("\"readOnlyHint\":true").len() == 4 && list.split("\"destructiveHint\":true").len() == 3
+            assert !list.contains("purge")
+            let sent = served_with_changes([tool_call(r#""name":"send_message","arguments":{"body":"hi","message_id":"m9"}"#)])?
+            assert text_of(sent)?.contains("\"sent\": 1")
+            b.wait_idle()
+            assert b.copied_message().contains("id=m9\n") && b.copied_message().contains("body=hi\n")
+            let answers = served_with_changes([
+                tool_call(r#""name":"purge","arguments":{}"#),
+                tool_call(r#""name":"replay_dead_letters","arguments":{"confirm":true}"#),
+                tool_call(r#""name":"peek_messages","arguments":{}"#),
+            ])?
+            assert answers.contains("give either sequence_numbers or reason") && answers.contains("ord-2026-9841")
+            assert b.dlq_remaining() == 2 && b.copies() == 1
+        }
+    }
+}

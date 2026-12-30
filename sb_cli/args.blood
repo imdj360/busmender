@@ -35,8 +35,9 @@ pub enum Command {
     Purge { entity: str, confirmed: bool }
     /// A `body` of `-` stands for standard input.
     Send { entity: str, draft: sb_core.MessageDraft }
-    /// Serves the read commands to an AI assistant until standard input closes.
-    Mcp
+    /// Serves the read commands to an AI assistant until standard input closes, and also replay and
+    /// send when `allow_changes` is set.
+    Mcp { allow_changes: bool }
 }
 
 @derive(Eq)
@@ -54,6 +55,7 @@ pub struct UsageError {
 }
 
 const MAX_MESSAGES: u64 = 5000
+const FLAGS: [str; 8] = ["--help", "--json", "--demo", "--emulator", "--dlq", "--all", "--yes", "--allow-changes"]
 
 /// Whether running `c` can change the namespace.
 pub fn Command.changes(c: Command) -> bool {
@@ -76,10 +78,10 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let filter = ""
     let picks: Vec<Pick> = []
     let confirmed = false
+    let allow_changes = false
     let draft = sb_core.MessageDraft {}
 
     if args.is_empty() { return Invocation { command: .Help } }
-    for a in args { if a == "--help" || a == "-h" || a == "help" { return Invocation { command: .Help } } }
 
     let i: u64 = 0
     while i < args.len() {
@@ -89,7 +91,16 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             words.push(a)
             continue
         }
+        // The value of `--option=value`.
+        let inline: Option<str> = .None
+        let equals = if a.starts_with("--") { a.find("=") ?? 0 } else { 0 }
+        if equals > 0 {
+            inline = .Some("${a[equals + 1..]}")
+            a = "${a[0..equals]}"
+            for flag in FLAGS { if a == flag { fail UsageError { detail: "$a takes no value" } } }
+        }
         match a {
+            "--help" | "-h" => return Invocation { command: .Help }
             "--json" => { json = true }
             "--demo" => {
                 source = .Demo
@@ -100,37 +111,39 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
                 sources += 1
             }
             "--saved" => {
-                source = .Saved { name: value_of(args, a, mut i)? }
+                source = .Saved { name: value_of(args, a, inline, mut i)? }
                 sources += 1
             }
             "--dlq" => { sub_queue = .DeadLetter }
             "--from" => {
-                let value = value_of(args, a, mut i)?
+                let value = value_of(args, a, inline, mut i)?
                 from_seq = std.num.parse_u64(value) catch {
                     _ => fail UsageError { detail: "--from needs a sequence number" }
                 }
             }
             "--max" => {
-                let value = value_of(args, a, mut i)?
+                let value = value_of(args, a, inline, mut i)?
                 let n = std.num.parse_u64(value) catch { Malformed | std.Overflow => 0 }
                 if n == 0 || n > MAX_MESSAGES { fail UsageError { detail: "--max needs a number from 1 to $MAX_MESSAGES" } }
                 max = .Some(n)
             }
-            "--filter" => { filter = value_of(args, a, mut i)? }
-            "--seq" => { picks.push(.Sequences { list: sequences_of(value_of(args, a, mut i)?)? }) }
-            "--reason" => { picks.push(.Reason { text: value_of(args, a, mut i)? }) }
+            "--filter" => { filter = value_of(args, a, inline, mut i)? }
+            "--seq" => { picks.push(.Sequences { list: sequences_of(value_of(args, a, inline, mut i)?)? }) }
+            "--reason" => { picks.push(.Reason { text: value_of(args, a, inline, mut i)? }) }
             "--all" => { picks.push(.All) }
             "--yes" => { confirmed = true }
-            "--body" => { draft.body = value_of(args, a, mut i)? }
-            "--id" => { draft.message_id = value_of(args, a, mut i)? }
-            "--correlation-id" => { draft.correlation_id = value_of(args, a, mut i)? }
-            "--session" => { draft.session_id = value_of(args, a, mut i)? }
-            "--content-type" => { draft.content_type = value_of(args, a, mut i)? }
+            "--allow-changes" => { allow_changes = true }
+            "--body" => { draft.body = value_of(args, a, inline, mut i)? }
+            "--id" => { draft.message_id = value_of(args, a, inline, mut i)? }
+            "--correlation-id" => { draft.correlation_id = value_of(args, a, inline, mut i)? }
+            "--session" => { draft.session_id = value_of(args, a, inline, mut i)? }
+            "--content-type" => { draft.content_type = value_of(args, a, inline, mut i)? }
             _ => fail UsageError { detail: "unknown option '$a'" }
         }
         given.push(a)
     }
 
+    if words.len() > 0 && words[0] == "help" { return Invocation { command: .Help } }
     if words.is_empty() { fail UsageError { detail: "missing command" } }
     if sources > 1 { fail UsageError { detail: "choose one of --demo, --emulator and --saved" } }
     let name = words[0].clone()
@@ -143,8 +156,8 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             Command.Saved
         }
         "mcp" => {
-            options = ["--demo", "--emulator", "--saved"]
-            Command.Mcp
+            options = ["--demo", "--emulator", "--saved", "--allow-changes"]
+            Command.Mcp { allow_changes }
         }
         "list" => {
             options.push("--filter")
@@ -183,7 +196,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     for o in given {
         if !options.contains(o) { fail UsageError { detail: "$o does not apply to '$name'" } }
     }
-    if source == .Demo && command.changes() { fail UsageError { detail: "the demo data cannot be changed from here" } }
+    if source == .Demo && (command.changes() || allow_changes) { fail UsageError { detail: "the demo data cannot be changed from here" } }
     Invocation { command, source, json }
 }
 
@@ -194,13 +207,22 @@ priv fn sequences_of(text: str) -> Vec<u64> fails { UsageError } {
         let n = std.num.parse_u64(part.trim()) catch {
             _ => fail UsageError { detail: "--seq needs sequence numbers, such as 12 or 12,15" }
         }
-        if !list.contains(n) { list.push(n) }
+        list.push(n)
     }
-    list
+    without_repeats(list)
 }
 
-priv fn value_of(args: Vec<str>, option: str, mut i: u64) -> str fails { UsageError } {
-    if i >= args.len() || args[i].starts_with("--") { fail UsageError { detail: "$option needs a value" } }
+fn without_repeats(list: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in list { if !out.contains(n) { out.push(n) } }
+    out
+}
+
+/// The value of `option`: `inline`, or else the next argument.
+priv fn value_of(args: Vec<str>, option: str, inline: Option<str>, mut i: u64) -> str fails { UsageError } {
+    if inline is .Some(v) { return v.clone() }
+    if i >= args.len() { fail UsageError { detail: "$option needs a value" } }
+    if args[i].starts_with("--") { fail UsageError { detail: "$option needs a value; write $option=${args[i]} if you mean that text" } }
     i += 1
     args[i - 1].clone()
 }

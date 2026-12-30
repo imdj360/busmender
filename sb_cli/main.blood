@@ -14,6 +14,7 @@ const HELP: str = """
       send [entity]        Send a message
       saved                Names of the connections saved by the app
       mcp                  Let an AI assistant use list, peek and reasons (MCP over standard input)
+                           --allow-changes also lets it replay dead letters and send
 
     Where to read from (default: the connection string in SBX_CONNECTION_STRING):
       --saved <name>       A connection saved in the macOS Keychain
@@ -40,6 +41,8 @@ const HELP: str = """
     send does it at once:
       --body <text>        The message; '--body -' reads it from standard input
       --id, --correlation-id, --session, --content-type <text>
+
+    Write --option=value for a value that starts with --.
 
     The entity can be left out when the connection string has an EntityPath.
     """
@@ -71,13 +74,15 @@ pub fn main() -> u8 {
                     if call.command.changes() {
                         if call.command is .Send { entity, draft } && draft.body == "-" {
                             let sent = draft.clone()
-                            sent.body = read_input()?
+                            sent.body = read_input(MAX_INPUT)?
                             read.command = with_entity(.Send { entity: entity.clone(), draft: sent }, cfg.entity_path)?
                         }
                         provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } { run_change(read) catch { e => fail failed(e) } }
-                    } else if call.command == .Mcp {
+                    } else if call.command is .Mcp { allow_changes } {
                         if cfg.mode == .Demo {
                             provide { sb_core.MemRead(sb_core.MemStore.seeded()) } { serve_mcp(cfg.entity_path, true)? }
+                        } else if allow_changes {
+                            provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } { serve_mcp_with_changes(cfg.entity_path, cfg.mode == .AzureCloud)? }
                         } else {
                             provide { sb_client.BrokerRead(cfg.clone()) } { serve_mcp(cfg.entity_path, cfg.mode == .AzureCloud)? }
                         }
@@ -124,10 +129,15 @@ pub fn main() -> u8 {
     }
 }
 
-/// All of standard input, which must be text.
-priv fn read_input() -> str needs { std.sys.Stdio } fails { std.sys.IoError, UsageError } {
+/// More than the largest message Service Bus accepts, which is 100 MB on the Premium tier.
+const MAX_INPUT: u64 = 105_000_000
+
+/// All of standard input, which must be text of at most `limit` bytes.
+fn read_input(limit: u64) -> str needs { std.sys.Stdio } fails { std.sys.IoError, UsageError } {
     let bytes = std.bytes.Bytes.new()
-    while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+    while std.sys.Stdio.read_in(mut bytes)? > 0 {
+        if bytes.len() > limit { fail UsageError { detail: "standard input is larger than any message can be" } }
+    }
     std.text.from_utf8_slice(bytes.view_of()) ?? fail UsageError { detail: "standard input is not UTF-8 text" }
 }
 

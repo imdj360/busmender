@@ -41,17 +41,39 @@ test "a replay sends the chosen dead letters back" {
     }
 }
 
+/// Cannot list the namespace, as with a key for one entity. `settings_known` is false when it may
+/// not see the settings either. Writes `False` where Azure writes `false`.
+layer PartialRead(store: sb_core.MemStore, settings_known: bool): sb_core.ServiceBusRead {
+    fn list_entities() -> Vec<sb_core.EntityInfo> fails { sb_core.SbError } { fail sb_core.SbError.AuthFailed { detail: "no" } }
+    fn entity_counts(path: str) -> sb_core.EntityCounts fails { sb_core.SbError } { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
+    fn entity_settings(path: str) -> Vec<sb_core.EntitySetting> fails { sb_core.SbError } {
+        if !settings_known { fail sb_core.SbError.AuthFailed { detail: "no" } }
+        let settings = store.entity_settings(path)?
+        for set in mut settings { if set.value == "false" { set.value = "False" } }
+        settings
+    }
+    fn peek(entity_path: str, sub_queue: sb_core.SubQueue, from_seq: u64, max_count: u32) -> Vec<sb_core.ServiceBusMessage> fails { sb_core.SbError } {
+        store.peek(entity_path, sub_queue, from_seq, max_count)?
+    }
+}
+
 test "copies get a new ID unless the target is known to accept repeated ones" {
     provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
-        for detection in [sb_core.DuplicateDetection.On, .Unknown] {
+        for known in [true, false] {
             let b = sb_testbroker.Broker.start(.{ dlq_messages: 1, detect_duplicates: true })
             defer b.stop()
-            provide { sb_core.MemRead(store_with(1, detection)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            provide { PartialRead(store_with(1, .On), known), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
                 let _ = change("replay orders --all --yes")?
                 assert b.discarded() == 0 && b.copies() == 1
                 assert b.copied_message().contains("id=replay-")
             }
         }
+    }
+}
+
+test "one request tells whether the target accepts repeated IDs" {
+    provide { PartialRead(store_with(1, .Off), true) } {
+        assert !plan_replay("orders", .All)?.new_ids
     }
 }
 
@@ -61,11 +83,15 @@ test "a replay that misses messages says so and fails" {
         defer b.stop()
         provide { sb_core.MemRead(store_with(3, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
             let out = change("replay orders --seq 2,77 --yes")?
-            assert out.text == "Replayed 1 of 1 dead letter to orders." && out.failed
-            assert out.note == "Skipped #77: not among the first 500 dead letters"
+            assert out.text == "Replayed 1 of 2 dead letters to orders." && out.failed
+            assert out.note == "Not among the first 500 dead letters: #77"
             let none = change("replay orders --reason Nope --yes")?
             assert none.failed && none.note.contains("Nothing was changed")
-            assert b.copies() == 1
+            let none_json = change("replay orders --reason Nope --yes --json")?
+            assert none_json.failed && none_json.text.contains("\"error\": \"No matching dead letters")
+            let gone_json = change("replay orders --seq 3,77 --yes --json")?
+            assert gone_json.failed && gone_json.text.contains("\"error\": \"Not among the first 500 dead letters: #77\"")
+            assert b.copies() == 2
         }
     }
 }
@@ -134,5 +160,67 @@ test "without --yes a change is only described" {
         let purge = run_command(parse_args(["purge", "orders"])?, true)?
         assert purge.text.starts_with("Would permanently delete 6 dead letters from orders.")
         assert run_command(parse_args(["purge", "orders", "--json"])?, true)?.text.contains("\"wouldDelete\": 6")
+    }
+}
+
+test "missing and refused messages each keep their own reason" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 2, reject_sends: true })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(2, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let out = change("replay orders --seq 1,2,99 --yes")?
+            assert out.note.contains("Not among the first 500 dead letters: #99")
+            assert out.note.contains("Skipped #1, #2: ") && out.note.contains("The queue is full.")
+            let json = change("replay orders --seq 1,2,99 --yes --json")?
+            assert json.text.contains("The queue is full.") && json.text.contains("\"missing\": [\n    99\n  ]")
+        }
+    }
+}
+
+test "a preview has the same shape when nothing matches" {
+    provide { sb_core.MemRead(store_with(3, .Off)) } {
+        let none = run_command(parse_args(["replay", "orders", "--reason", "Nope", "--json"])?, true)?
+        assert none.text.contains("\"wouldReplay\": 0") && !none.failed && none.note == ""
+        let some = run_command(parse_args(["replay", "orders", "--seq", "1,99", "--json"])?, true)?
+        assert some.text.contains("\"wouldReplay\": 1") && some.text.contains("99") && some.text.contains("\"more\": false")
+    }
+    provide { sb_core.MemRead(store_with(0, .Off)) } {
+        let purge = run_command(parse_args(["purge", "orders", "--json"])?, true)?
+        assert purge.text.contains("\"wouldDelete\": 0") && purge.note == ""
+    }
+    provide { sb_core.MemRead(store_with(501, .Off)) } {
+        assert run_command(parse_args(["purge", "orders", "--json"])?, true)?.text.contains("\"more\": true")
+        assert run_command(parse_args(["replay", "orders", "--all", "--json"])?, true)?.text.contains("\"more\": true")
+    }
+}
+
+test "a purge ends even when dead letters keep coming" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 620 })
+        defer b.stop()
+        provide { std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let out = purge_all("orders", false, 1)
+            assert out.failed && out.text == "Deleted 500 dead letters from orders."
+            assert out.note.contains("Run it again")
+            assert b.dlq_remaining() == 120
+        }
+    }
+}
+
+test "input that is too long for a message is refused" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("12345")
+        let refused = try {
+            let _ = read_input(4)?
+            false
+        } catch {
+            UsageError { .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert refused
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("naïve")
+        assert read_input(6)? == "naïve"
     }
 }

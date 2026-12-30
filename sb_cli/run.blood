@@ -18,7 +18,7 @@ const PAGE: u32 = 1000
 pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let json = call.json
     match call.command {
-        .Help | .Saved | .Mcp | .Send { .. } => Output { text: "" }
+        .Help | .Saved | .Mcp { .. } | .Send { .. } => Output { text: "" }
         .Replay { entity, pick, .. } => preview_replay(plan_replay(entity, pick)?, json)
         .Purge { entity, .. } => preview_purge(entity, json)?
         .List { filter } => {

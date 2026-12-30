@@ -37,7 +37,10 @@ test "asking for help wins" {
     assert parsed("help")?.command == .Help
     assert parsed("peek orders --help")?.command == .Help
     assert parsed("saved")?.command == .Saved
-    assert parsed("mcp --saved prod")? == Invocation { command: .Mcp, source: .Saved { name: "prod" } }
+    assert parsed("mcp --saved prod")? == Invocation { command: .Mcp { allow_changes: false }, source: .Saved { name: "prod" } }
+    assert parsed("mcp --allow-changes")?.command == .Mcp { allow_changes: true }
+    assert usage_error("mcp --allow-changes --demo") == "the demo data cannot be changed from here"
+    assert usage_error("list --allow-changes") == "--allow-changes does not apply to 'list'"
 }
 
 test "a mistake is refused instead of ignored" {
@@ -97,4 +100,21 @@ test "the demo data cannot be changed" {
     assert parsed("replay orders --all --demo")?.source == .Demo
     assert usage_error("replay orders --all --yes --demo") == "the demo data cannot be changed from here"
     assert usage_error("send orders --body x --demo") == "the demo data cannot be changed from here"
+}
+
+test "help is a command, not a value" {
+    assert parsed("peek orders --filter help")?.command == .Peek { entity: "orders", sub_queue: .Active, from_seq: 0, max: 50, filter: "help" }
+    assert parsed("replay orders --reason help")?.command == .Replay { entity: "orders", pick: .Reason { text: "help" }, confirmed: false }
+    assert parsed("send orders --body -h")?.command.changes()
+    assert parsed("peek help")?.command == .Peek { entity: "help", sub_queue: .Active, from_seq: 0, max: 50, filter: "" }
+    assert parsed("-h")?.command == .Help
+    assert parsed("help send")?.command == .Help
+}
+
+test "a value that looks like an option is written after an equals sign" {
+    assert parsed("peek orders --filter=--x=1 --max=7")?.command == .Peek { entity: "orders", sub_queue: .Active, from_seq: 0, max: 7, filter: "--x=1" }
+    assert parsed("send orders --body=")?.command == .Send { entity: "orders", draft: sb_core.MessageDraft {} }
+    // Otherwise a forgotten value would send the name of the next option.
+    assert usage_error("send orders --body --id m1") == "--body needs a value; write --body=--id if you mean that text"
+    assert usage_error("purge orders --yes=no") == "--yes takes no value"
 }

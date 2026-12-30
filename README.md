@@ -83,7 +83,9 @@ claude mcp add blood-sbx -- "$PWD/target/sbx" mcp --saved prod
 
 You choose the namespace when you add the server, and the assistant cannot switch to another one. It never sees the connection string. Run `./target/sbx list --saved prod` once before that and choose "Always Allow", or the server waits for your permission when the assistant starts it.
 
-**The assistant, and the company that runs it, will see the messages it reads.** Leave this off for namespaces with personal or confidential data. Messages can also contain text written to mislead an assistant. The server cannot change anything, but other tools you gave the assistant might.
+Add `--allow-changes` after `mcp` to also let the assistant replay dead letters and send messages. A replay first tells what it would do, and the assistant is asked to show you that before it confirms. That is a request to the assistant, not a lock, so keep your client's own approval for these tools switched on. There is no tool to purge.
+
+**The assistant, and the company that runs it, will see the messages it reads.** Leave this off for namespaces with personal or confidential data. Messages can also contain text written to mislead an assistant. The server cannot change anything unless you allow it, but other tools you gave the assistant might.
 
 ## What it does
 
