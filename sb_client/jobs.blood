@@ -1,5 +1,8 @@
 namespace sb_client
 
+/// Messages loaded from a live entity; there is no paging yet.
+pub const PEEK_LIMIT: u32 = 50
+
 @derive(Copy, Eq, Hash)
 pub enum WriteKind {
     Send
@@ -96,7 +99,7 @@ fn run_read(request: ReadRequest) -> ReadResult needs { sb_core.ServiceBusRead }
         out.entities = .Some(listed)
     }
     if out.entity.is_empty() { return out }
-    out.messages = sb_core.ServiceBusRead.peek(out.entity, request.sub_queue, 0, 50) catch {
+    out.messages = sb_core.ServiceBusRead.peek(out.entity, request.sub_queue, 0, PEEK_LIMIT) catch {
         e => {
             out.error = "Could not peek ${out.entity}: $e"
             return out

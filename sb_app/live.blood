@@ -146,6 +146,7 @@ pub fn AppState.leave_view(mut s: AppState) {
 pub fn AppState.leave_namespace(mut s: AppState) {
     s.leave_view()
     s.namespace_id += 1
+    s.collapsed_reasons = []
     s.pending_read = .None
     s.read_keeps_status = false
     s.pending_recount = []

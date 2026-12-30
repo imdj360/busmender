@@ -41,6 +41,7 @@ Azure connections start read-only. Add `--read-only` to start the emulator that 
 
 - **Browse** queues, topics and subscriptions, with message counts from Azure.
 - **Peek** at active and dead-lettered messages without locking them, and filter them by ID, body, reason or property.
+- **Group** dead letters by reason, most common first. Click a reason to hide or show its messages. The counts cover the messages that are loaded, not the whole queue.
 - **Send** a message, including to queues that require a session ID.
 - **Edit and resend** a copy of an active message. The original stays where it is.
 - **Replay** a dead letter, edited or unchanged. The original is removed only after the broker has accepted the copy.

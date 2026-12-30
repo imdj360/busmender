@@ -219,3 +219,19 @@ test "slashes around an entity path are dropped" {
     assert trim_entity_path(" /events/Subscriptions/billing ") == "events/Subscriptions/billing"
     assert trim_entity_path("/") == ""
 }
+
+fn dead_letter(seq: u64, reason: str) -> ServiceBusMessage {
+    ServiceBusMessage { sequence_number: seq, dead_letter_reason: reason.clone() }
+}
+
+test "dead letters are grouped by reason, largest group first" {
+    let groups = group_by_reason([dead_letter(1, "Rare"), dead_letter(2, "Common"), dead_letter(3, ""), dead_letter(4, "Common")])
+    assert groups.len() == 3
+    assert groups[0].reason == "Common"
+    assert groups[0].messages[0].sequence_number == 2
+    assert groups[0].messages[1].sequence_number == 4
+    assert groups[1].reason == "Rare"
+    assert groups[2].reason == ""
+    assert groups[2].label() == "No reason given"
+    assert group_by_reason([]).is_empty()
+}

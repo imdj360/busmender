@@ -28,6 +28,7 @@ pub enum Msg {
     SelectEntity { path: str }
     SelectSubQueue { sq: sb_core.SubQueue }
     SelectMessage { seq: u64 }
+    ToggleReason { reason: str }
     SetEntityFilter { text: str }
     SetMessageFilter { text: str }
     SetInspectorTab { tab: InspectorTab }
@@ -66,6 +67,7 @@ pub struct AppState {
     selected_seq: u64 = 0
     entity_filter: str = ""
     message_filter: str = ""
+    collapsed_reasons: Vec<str> = []
     inspector_tab: InspectorTab = .Body
     pretty_json: bool = true
     read_only: bool = true
@@ -150,7 +152,31 @@ pub fn AppState.ensure_selection_valid(mut s: AppState) {
             return
         }
     }
-    s.selected_seq = if filtered.len() > 0 { filtered[0].sequence_number } else { 0 }
+    s.selected_seq = s.first_on_screen(filtered)
+}
+
+/// Sequence number of the topmost message in the list, or 0 when none is visible.
+priv fn AppState.first_on_screen(s: AppState, filtered: Vec<sb_core.ServiceBusMessage>) -> u64 {
+    if !s.sub_queue.is_dlq() {
+        return if filtered.is_empty() { 0 } else { filtered[0].sequence_number }
+    }
+    for g in sb_core.group_by_reason(filtered) {
+        if !s.is_collapsed(g.reason) { return g.messages[0].sequence_number }
+    }
+    0
+}
+
+pub fn AppState.is_collapsed(s: AppState, reason: str) -> bool {
+    for r in s.collapsed_reasons { if r == reason { return true } }
+    false
+}
+
+pub fn AppState.shown_label(s: AppState, shown: u64) -> str {
+    let limit = sb_client.PEEK_LIMIT.to_u64()
+    if s.config.mode != .Demo && s.messages.len() >= limit {
+        return "$shown shown, only the first $limit are loaded"
+    }
+    "$shown shown"
 }
 
 pub fn AppState.selected_entity_info(s: AppState) -> Option<sb_core.EntityInfo> {
@@ -301,6 +327,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SelectEntity { path } => {
             s.selected_entity = path.clone()
             s.selected_seq = 0
+            s.collapsed_reasons = []
             if s.config.mode == .Demo {
                 s.reload_demo_messages()
                 s.status_text = "Peeked ${s.messages.len()} messages from $path (${s.sub_queue.label()})"
@@ -326,6 +353,15 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .SelectMessage { seq } => {
             s.selected_seq = seq
+        }
+        .ToggleReason { reason } => {
+            if s.is_collapsed(reason) {
+                let kept: Vec<str> = []
+                for r in s.collapsed_reasons { if r != reason { kept.push(r.clone()) } }
+                s.collapsed_reasons = kept
+            } else {
+                s.collapsed_reasons.push(reason)
+            }
         }
         .SetEntityFilter { text } => {
             s.entity_filter = text

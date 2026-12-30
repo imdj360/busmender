@@ -81,3 +81,35 @@ priv fn contains_ci(haystack: str, lower_needle: str) -> bool {
     }
     std.text.ascii_lower_str(haystack).contains(lower_needle)
 }
+
+/// Dead letters that failed for the same reason.
+pub struct ReasonGroup {
+    reason: str
+    messages: Vec<ServiceBusMessage> = []
+}
+
+pub fn ReasonGroup.label(g: ReasonGroup) -> str {
+    if g.reason.is_empty() { "No reason given" } else { g.reason.clone() }
+}
+
+/// Groups `msgs` by dead-letter reason, largest group first. Messages keep their order.
+pub fn group_by_reason(msgs: Vec<ServiceBusMessage>) -> Vec<ReasonGroup> {
+    let groups: Vec<ReasonGroup> = []
+    for m in msgs {
+        let known = for g in mut groups {
+            if g.reason != m.dead_letter_reason { continue }
+            g.messages.push(m.clone())
+            break true
+        } else { false }
+        if !known { groups.push(ReasonGroup { reason: m.dead_letter_reason.clone(), messages: [m.clone()] }) }
+    }
+    // Equal groups need a fixed order, or they would swap places between refreshes.
+    groups.sort_by { a, b =>
+        if a.messages.len() != b.messages.len() {
+            b.messages.len().cmp(a.messages.len())
+        } else {
+            a.messages[0].sequence_number.cmp(b.messages[0].sequence_number)
+        }
+    }
+    groups
+}

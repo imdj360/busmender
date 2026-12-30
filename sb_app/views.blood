@@ -254,7 +254,7 @@ priv fn draw_message_list(s: AppState, mut v: ui.View<Msg>) {
     v.col("msg_pane", ui.Box { w: ui.Sizing.fixed(400.0), h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
         v.col("msg_hdr_grp", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
             v.text("ent_title", s.selected_entity, hdr_st)
-            v.text("ent_meta", "AMQP 1.0  •  Max ${max_mb} MB  •  ${filtered.len()} shown", meta_st)
+            v.text("ent_meta", "AMQP 1.0  •  Max ${max_mb} MB  •  ${s.shown_label(filtered.len())}", meta_st)
         }
 
         v.row("subq_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -276,13 +276,42 @@ priv fn draw_message_list(s: AppState, mut v: ui.View<Msg>) {
                 v.col("empty_msgs", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0), align: .Center }) { mut v =>
                     v.text("empty_txt", "No messages in ${s.sub_queue.label()}.", empty_st)
                 }
-            } else {
-                for i in 0..filtered.len() {
-                    let m = filtered[i]
-                    draw_message_card(s, m, mut v, i)
+            } else if s.sub_queue.is_dlq() {
+                let groups = sb_core.group_by_reason(filtered)
+                let ix: u64 = 0
+                for g in groups {
+                    draw_reason_header(s, g, mut v, ix)
+                    ix += 1
+                    if s.is_collapsed(g.reason) { continue }
+                    for m in g.messages {
+                        draw_message_card(s, m, mut v, ix)
+                        ix += 1
+                    }
                 }
+            } else {
+                for i in 0..filtered.len() { draw_message_card(s, filtered[i], mut v, i) }
             }
         }
+    }
+}
+
+priv fn draw_reason_header(s: AppState, g: sb_core.ReasonGroup, mut v: ui.View<Msg>, ix: u64) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(col_red_soft())
+        border: .Some(col_red_border())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let label_st = text_style(mut v, col_red(), font_semibold(12.0))
+    let count_st = text_style(mut v, col_red(), font_tabular(12.0))
+    let reason = g.reason.clone()
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+        v.text("rh_arrow", if s.is_collapsed(g.reason) { "▸" } else { "▾" }, label_st)
+        v.text("rh_label", sb_core.message_preview(g.label(), 42), label_st)
+        v.spacer("rh_sp", .Fill, .Hug)
+        v.text("rh_count", "${g.messages.len()}", count_st)
+        v.on_click(.ToggleReason { reason })
     }
 }
 
@@ -309,15 +338,6 @@ priv fn draw_message_card(s: AppState, m: sb_core.ServiceBusMessage, mut v: ui.V
     let id_st = text_style(mut v, col_text(), font_semibold(12.5))
     let seq_st = text_style(mut v, col_text_muted(), font_tabular(11.0))
     let preview_st = text_style(mut v, col_text_secondary(), font_mono(11.0))
-    let dlq_pill = v.style(ui.Style {
-        bg: .Some(col_red_soft())
-        border: .Some(col_red_border())
-        border_w: 1.0
-        radius: 4.0
-        pad: ui.Insets.xy(6.0, 2.0)
-        color: .Some(col_red())
-        font: font_medium(10.5)
-    })
     let dc_st = if m.delivery_count >= 5 {
         text_style(mut v, col_amber(), font_tabular(10.5))
     } else {
@@ -335,17 +355,8 @@ priv fn draw_message_card(s: AppState, m: sb_core.ServiceBusMessage, mut v: ui.V
             v.text("mc_dc", "${m.delivery_count}x", dc_st)
         }
         v.text("mc_prev", preview, preview_st)
-        if !m.dead_letter_reason.is_empty() {
-            v.row("mc_bot", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                v.row("mc_dlq_box", ui.Box { w: .Hug, h: .Hug, style: dlq_pill }) { mut v =>
-                    v.text("mc_dlq", m.dead_letter_reason, text_style(mut v, col_red(), font_medium(10.5)))
-                }
-                if !m.subject.is_empty() {
-                    v.text("mc_subj", m.subject, seq_st)
-                }
-            }
-        } else if !m.subject.is_empty() {
-            v.text("mc_subj2", "${m.subject}  •  ${m.enqueued_time_utc}", seq_st)
+        if !m.subject.is_empty() {
+            v.text("mc_subj", "${m.subject}  •  ${m.enqueued_time_utc}", seq_st)
         }
         v.on_click(.SelectMessage { seq })
     }

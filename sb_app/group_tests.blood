@@ -1,0 +1,58 @@
+namespace sb_app
+
+fn grouped_state() -> AppState {
+    let s = live_state(1u16, "orders")
+    s.messages = [
+        sb_core.ServiceBusMessage { sequence_number: 1, dead_letter_reason: "Rare" },
+        sb_core.ServiceBusMessage { sequence_number: 2, dead_letter_reason: "Common" },
+        sb_core.ServiceBusMessage { sequence_number: 3, dead_letter_reason: "Common" },
+    ]
+    s.selected_seq = 0
+    s
+}
+
+test "the first message on screen is selected, not the first one loaded" {
+    let s = grouped_state()
+    s.ensure_selection_valid()
+    assert s.selected_seq == 2
+}
+
+test "active messages keep the order of the queue" {
+    let s = grouped_state()
+    s.sub_queue = .Active
+    s.ensure_selection_valid()
+    assert s.selected_seq == 1
+}
+
+test "a reason can be collapsed and expanded" {
+    let s = grouped_state()
+    send_msg(mut s, .ToggleReason { reason: "Common" })
+    assert s.is_collapsed("Common")
+    assert !s.is_collapsed("Rare")
+    s.ensure_selection_valid()
+    assert s.selected_seq == 1
+    send_msg(mut s, .ToggleReason { reason: "Common" })
+    assert !s.is_collapsed("Common")
+}
+
+test "collapsing a reason keeps the message that is open" {
+    let s = grouped_state()
+    send_msg(mut s, .SelectMessage { seq: 3 })
+    send_msg(mut s, .ToggleReason { reason: "Common" })
+    s.ensure_selection_valid()
+    assert s.selected_seq == 3
+}
+
+test "another entity starts with every reason expanded" {
+    let s = grouped_state()
+    send_msg(mut s, .ToggleReason { reason: "Common" })
+    send_msg(mut s, .SelectEntity { path: "dedup" })
+    assert !s.is_collapsed("Common")
+}
+
+test "the list says when it may not hold every message" {
+    let s = grouped_state()
+    assert s.shown_label(3) == "3 shown"
+    for i in 4..51u64 { s.messages.push(sb_core.ServiceBusMessage { sequence_number: i }) }
+    assert s.shown_label(50) == "50 shown, only the first 50 are loaded"
+}
