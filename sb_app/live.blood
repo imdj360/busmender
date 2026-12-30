@@ -102,7 +102,15 @@ priv fn AppState.apply_read(mut s: AppState, r: sb_client.ReadResult) {
     }
     if r.request.id < s.first_wanted_read { return }
     s.first_wanted_read = r.request.id + 1
-    if s.selected_entity.is_empty() { s.selected_entity = r.entity.clone() }
+    if s.selected_entity.is_empty() {
+        s.selected_entity = r.entity.clone()
+        if r.error.is_empty() && s.open_filled_tab() {
+            s.request_read(.Peek)
+            s.status_text = "Peeking ${s.selected_entity} (${s.sub_queue.label()})..."
+            s.status_is_error = false
+            return
+        }
+    }
     if !r.error.is_empty() {
         s.status_text = r.error.clone()
         s.status_is_error = true
@@ -216,6 +224,7 @@ pub fn AppState.leave_namespace(mut s: AppState) {
     s.leave_view()
     s.namespace_id += 1
     s.collapsed_reasons = []
+    s.closed_topics = []
     s.pending_read = .None
     s.read_keeps_status = false
     s.pending_recount = []

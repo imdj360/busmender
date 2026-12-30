@@ -1,0 +1,131 @@
+namespace sb_app
+
+fn demo_window() -> AppState { AppState.initial(sb_core.ConnectionConfig.demo(), true, "test") }
+
+fn demo_scene(s: AppState) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(1024, 1280.0, 800.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    scene
+}
+
+fn shown_topics(s: AppState) -> u64 {
+    let n: u64 = 0
+    for e in s.entities { if e.kind == .Topic && s.shows_topic(e) { n += 1 } }
+    n
+}
+
+test "clicking a topic hides and shows its subscriptions" {
+    let s = demo_window()
+    assert s.shows_subscriptions("order-events")
+    send_msg(mut s, .ToggleTopic { name: "order-events" })
+    assert !s.shows_subscriptions("order-events")
+    assert s.shows_subscriptions("other")
+    send_msg(mut s, .ToggleTopic { name: "order-events" })
+    assert s.shows_subscriptions("order-events")
+}
+
+test "the entity filter finds subscriptions of a closed topic" {
+    let s = demo_window()
+    send_msg(mut s, .ToggleTopic { name: "order-events" })
+    send_msg(mut s, .SetEntityFilter { text: "billing" })
+    assert s.shows_subscriptions("order-events")
+}
+
+test "another namespace starts with its topics open" {
+    let s = demo_window()
+    send_msg(mut s, .ToggleTopic { name: "order-events" })
+    s.leave_namespace()
+    assert s.shows_subscriptions("order-events")
+}
+
+test "the logo leaves room for the window buttons of macOS" {
+    let scene = demo_scene(demo_window())
+    let bar = ui.Id.root().child("root").child("app_root").child("toolbar")
+    let .Some(r) = scene.rect_of(bar) else { assert false; return }
+    assert r.h == TITLE_BAR_H
+    let .Some(brand) = scene.rect_of(bar.child("brand")) else { assert false; return }
+    assert brand.x >= 86.0
+}
+
+test "the entity filter shows the topic of a subscription that matches" {
+    let s = demo_window()
+    send_msg(mut s, .SetEntityFilter { text: "billing" })
+    assert shown_topics(s) == 1
+    send_msg(mut s, .SetEntityFilter { text: "nothing-like-this" })
+    assert shown_topics(s) == 0
+}
+
+fn live_window(active: u64, dead: u64) -> AppState {
+    let s = live_state(1u16, "orders")
+    s.entities = [sb_core.EntityInfo { kind: .Queue, name: "smoke", path: "smoke", active_count: active, dlq_count: dead }]
+    s
+}
+
+test "opening a queue without dead letters shows its active messages" {
+    let s = live_window(502, 0)
+    s.sub_queue = .DeadLetter
+    send_msg(mut s, .SelectEntity { path: "smoke" })
+    assert s.sub_queue == .Active
+    assert s.take_read().sub_queue == .Active
+}
+
+test "opening a queue with only dead letters shows them" {
+    let s = live_window(0, 3)
+    s.sub_queue = .Active
+    send_msg(mut s, .SelectEntity { path: "smoke" })
+    assert s.sub_queue == .DeadLetter
+}
+
+test "opening a queue keeps the tab when it has messages" {
+    let s = live_window(502, 3)
+    s.sub_queue = .DeadLetter
+    send_msg(mut s, .SelectEntity { path: "smoke" })
+    assert s.sub_queue == .DeadLetter
+}
+
+test "an empty tab that the user opens stays open" {
+    let s = live_window(502, 0)
+    send_msg(mut s, .SelectEntity { path: "smoke" })
+    send_msg(mut s, .SelectSubQueue { sq: .DeadLetter })
+    assert s.sub_queue == .DeadLetter
+}
+
+fn AppState.finish_listing_of_smoke(mut s: AppState) {
+    s.pending_read = .Refresh
+    let request = s.take_read()
+    s.apply_live_result(.Read { result: sb_client.ReadResult {
+        request
+        entity: "smoke"
+        entities: .Some([sb_core.EntityInfo { kind: .Queue, name: "smoke", path: "smoke", active_count: 502 }])
+    } })
+}
+
+test "the first queue after connecting opens where its messages are" {
+    let s = live_state(1u16, "")
+    s.sub_queue = .DeadLetter
+    s.finish_listing_of_smoke()
+    assert s.sub_queue == .Active
+    assert s.take_read().sub_queue == .Active
+}
+
+test "refreshing keeps an empty tab open" {
+    let s = live_state(1u16, "smoke")
+    s.sub_queue = .DeadLetter
+    s.finish_listing_of_smoke()
+    assert s.sub_queue == .DeadLetter
+}
+
+test "the message list tells loading from empty" {
+    let s = live_window(502, 0)
+    send_msg(mut s, .SelectEntity { path: "smoke" })
+    assert s.empty_note() == "Loading messages…"
+    let read = s.take_read()
+    assert s.empty_note() == "Loading messages…"
+    s.apply_live_result(.Read { result: sb_client.ReadResult { request: read, entity: "smoke" } })
+    assert s.empty_note() == "No messages are waiting here."
+    s.sub_queue = .DeadLetter
+    assert s.empty_note() == "No dead letters. Nothing has failed here."
+    s.status_is_error = true
+    assert s.empty_note() == "Nothing to show. See the note at the bottom of the window."
+}

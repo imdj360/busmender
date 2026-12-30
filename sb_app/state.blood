@@ -37,6 +37,7 @@ pub enum Msg {
     SelectSubQueue { sq: sb_core.SubQueue }
     SelectMessage { seq: u64 }
     ToggleReason { reason: str }
+    ToggleTopic { name: str }
     SetEntityFilter { text: str }
     SetMessageFilter { text: str }
     SetInspectorTab { tab: InspectorTab }
@@ -115,6 +116,7 @@ pub struct AppState {
     entity_filter: str = ""
     message_filter: str = ""
     collapsed_reasons: Vec<str> = []
+    closed_topics: Vec<str> = []
     /// The queue may hold messages after the last one in `messages`.
     has_more: bool = false
     /// The group being replayed, or shown in the dialog that asks whether to.
@@ -246,6 +248,43 @@ priv fn AppState.first_on_screen(s: AppState, filtered: Vec<sb_core.ServiceBusMe
         if !s.is_collapsed(g.reason) { return g.messages[0].sequence_number }
     }
     0
+}
+
+/// What to say in place of the messages when there are none to show.
+pub fn AppState.empty_note(s: AppState) -> str {
+    if !s.messages.is_empty() { return "No message matches the filter." }
+    if s.is_loading() { return "Loading messages…" }
+    if s.status_is_error { return "Nothing to show. See the note at the bottom of the window." }
+    if s.sub_queue.is_dlq() { return "No dead letters. Nothing has failed here." }
+    "No messages are waiting here."
+}
+
+/// Shows the other messages of the selected entity when the open tab has none.
+pub fn AppState.open_filled_tab(mut s: AppState) -> bool {
+    let .Some(e) = s.selected_entity_info() else { return false }
+    let (here, there, other) = if s.sub_queue.is_dlq() {
+        (e.dlq_count, e.active_count, sb_core.SubQueue.Active)
+    } else {
+        (e.active_count, e.dlq_count, sb_core.SubQueue.DeadLetter)
+    }
+    if here > 0 || there == 0 { return false }
+    s.sub_queue = other
+    true
+}
+
+/// A closed topic hides its subscriptions, except from a search.
+pub fn AppState.shows_subscriptions(s: AppState, topic: str) -> bool {
+    if !s.entity_filter.trim().is_empty() { return true }
+    for t in s.closed_topics { if t == topic { return false } }
+    true
+}
+
+pub fn AppState.shows_topic(s: AppState, topic: sb_core.EntityInfo) -> bool {
+    if sb_core.entity_matches(topic, s.entity_filter) { return true }
+    for e in s.entities {
+        if e.kind == .Subscription && e.parent_topic == topic.name && sb_core.entity_matches(e, s.entity_filter) { return true }
+    }
+    false
 }
 
 pub fn AppState.is_collapsed(s: AppState, reason: str) -> bool {
@@ -416,6 +455,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SelectEntity { path } => {
             s.selected_entity = path.clone()
             s.selected_seq = 0
+            let _ = s.open_filled_tab()
             s.collapsed_reasons = []
             if s.config.mode == .Demo {
                 s.reload_demo_messages()
@@ -451,6 +491,12 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             } else {
                 s.collapsed_reasons.push(reason)
             }
+        }
+        .ToggleTopic { name } => {
+            let kept: Vec<str> = []
+            for t in s.closed_topics { if t != name { kept.push(t.clone()) } }
+            if kept.len() == s.closed_topics.len() { kept.push(name) }
+            s.closed_topics = kept
         }
         .SetEntityFilter { text } => {
             s.entity_filter = text

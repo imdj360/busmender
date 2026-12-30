@@ -43,10 +43,15 @@ priv fn draw_divider_v(mut v: ui.View<Msg>, key: str) {
     v.spacer_styled(key, ui.Sizing.fixed(1.0), .Fill, st)
 }
 
+/// The height of the unified title bar of macOS, so its buttons sit in the middle of the toolbar.
+const TITLE_BAR_H: f32 = 52.0
+/// Room for the close, minimise and zoom buttons, which macOS draws over the toolbar.
+const WINDOW_BUTTONS_W: f32 = 92.0
+
 priv fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) {
     let bar_st = v.style(ui.Style {
         bg: .Some(col_bar())
-        pad: ui.Insets.xy(16.0, 10.0)
+        pad: ui.Insets { left: WINDOW_BUTTONS_W, right: 16.0, top: 8.0, bottom: 8.0 }
     })
     let logo_st = v.style(ui.Style {
         bg: .Some(col_blue())
@@ -70,7 +75,7 @@ priv fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) {
         pill_style(mut v, col_amber_soft(), col_amber_border(), col_amber(), 11.5)
     }
 
-    v.row("toolbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(52.0), gap: 12.0, align: .Center, style: bar_st }) { mut v =>
+    v.row("toolbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(TITLE_BAR_H), gap: 12.0, align: .Center, style: bar_st }) { mut v =>
         v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
             v.row("logo_pill", ui.Box { w: .Hug, h: .Hug, style: logo_st }) { mut v =>
                 v.text("logo", "BM", text_style(mut v, ui.Color.from_rgb(0xFFFFFF, 1.0), font_bold(12.0)))
@@ -101,7 +106,6 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
         bg: .Some(col_pane())
         pad: ui.Insets.all(12.0)
     })
-    let sec_st = text_style(mut v, col_text_muted(), font_semibold(10.5))
     let search_st = input_style(mut v)
 
     v.col("sidebar", ui.Box { w: ui.Sizing.fixed(250.0), h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
@@ -116,9 +120,17 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
             v.button_styled("entity_new", "+ New", small_button_style(mut v, s.can_write()), .NewEntity)
         }
 
+        v.row("legend", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            draw_count(mut v, "lg_active", "12", false)
+            v.text("lg_active_txt", "waiting", text_style(mut v, col_text_muted(), font_regular(11.0)))
+            v.spacer("lg_gap", ui.Sizing.fixed(6.0), .Hug)
+            draw_count(mut v, "lg_dead", "3", true)
+            v.text("lg_dead_txt", "failed (dead letters)", text_style(mut v, col_text_muted(), font_regular(11.0)))
+        }
+
         v.scroll("entity_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
-            v.col("queues_sec", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                v.text("queues_hdr", "QUEUES", sec_st)
+            v.col("queues_sec", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                draw_section_header(mut v, "queues_hdr", "QUEUES", "Each message goes to one receiver.")
                 for i in 0..s.entities.len() {
                     let e = s.entities[i]
                     if e.kind == .Queue && sb_core.entity_matches(e, s.entity_filter) {
@@ -127,18 +139,24 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
 
-            v.col("topics_sec", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                v.text("topics_hdr", "TOPICS & SUBSCRIPTIONS", sec_st)
+            v.col("topics_sec", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                draw_section_header(mut v, "topics_hdr", "TOPICS & SUBSCRIPTIONS", "Every subscription gets its own copy. Click a subscription to see its messages.")
                 for i in 0..s.entities.len() {
                     let e = s.entities[i]
-                    if e.kind == .Topic && sb_core.entity_matches(e, s.entity_filter) {
+                    if e.kind == .Topic && s.shows_topic(e) {
                         let t_name = e.name.clone()
                         let topic_st = text_style(mut v, col_text_secondary(), font_medium(12.0))
-                        v.row_ix(1000 + i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 5.0), gap: 6.0, align: .Center }) { mut v =>
-                            v.text("t_lbl", "▸  $t_name", topic_st)
-                            v.spacer("t_sp", .Fill, .Hug)
+                        let open = s.shows_subscriptions(t_name)
+                        let toggle_st = v.style(ui.Style { hover_bg: .Some(col_card()), radius: 6.0, pad: ui.Insets.xy(8.0, 9.0) })
+                        v.row_ix(1000 + i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.row("t_toggle", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: toggle_st }) { mut v =>
+                                v.text("t_arrow", if open { "▾" } else { "▸" }, topic_st)
+                                v.text("t_lbl", t_name, topic_st)
+                                v.on_click(.ToggleTopic { name: t_name.clone() })
+                            }
                             v.button_styled("t_settings", "Settings", small_button_style(mut v, true), .EditEntity { path: e.path.clone() })
                         }
+                        if !open { continue }
                         for j in 0..s.entities.len() {
                             let sub = s.entities[j]
                             if sub.kind == .Subscription && sub.parent_topic == t_name && sb_core.entity_matches(sub, s.entity_filter) {
@@ -152,6 +170,27 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn draw_section_header(mut v: ui.View<Msg>, key: str, title: str, note: str) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 6.0 } }) { mut v =>
+        v.text("sh_title", title, text_style(mut v, col_text_secondary(), font_semibold(10.5)))
+        v.text("sh_note", note, text_style(mut v, col_text_muted(), font_regular(11.0)))
+    }
+}
+
+/// The badge with a number of messages, red for dead letters.
+priv fn draw_count(mut v: ui.View<Msg>, key: str, count: str, dead: bool) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(if dead { col_red_soft() } else { col_card() })
+        border: .Some(if dead { col_red_border() } else { col_border_strong() })
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets.xy(5.0, 2.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: box_st }) { mut v =>
+        v.text("count", count, text_style(mut v, if dead { col_red() } else { col_text_secondary() }, font_tabular(10.5)))
+    }
+}
+
 priv fn draw_entity_row(
     s: AppState,
     e: sb_core.EntityInfo,
@@ -160,20 +199,20 @@ priv fn draw_entity_row(
     indented: bool,
 ) {
     let selected = s.selected_entity == e.path
-    let left_pad = if indented { 20.0 } else { 8.0 }
+    let left_pad = if indented { 28.0 } else { 8.0 }
     let row_st = if selected {
         v.style(ui.Style {
             bg: .Some(col_card_selected())
             border: .Some(col_blue_border())
             border_w: 1.0
             radius: 6.0
-            pad: ui.Insets { left: left_pad, right: 8.0, top: 7.0, bottom: 7.0 }
+            pad: ui.Insets { left: left_pad, right: 8.0, top: 9.0, bottom: 9.0 }
         })
     } else {
         v.style(ui.Style {
             hover_bg: .Some(col_card())
             radius: 6.0
-            pad: ui.Insets { left: left_pad, right: 8.0, top: 7.0, bottom: 7.0 }
+            pad: ui.Insets { left: left_pad, right: 8.0, top: 9.0, bottom: 9.0 }
         })
     }
     let name_st = text_style(
@@ -181,22 +220,6 @@ priv fn draw_entity_row(
         if selected { col_text() } else { col_text_secondary() },
         if selected { font_semibold(12.5) } else { font_regular(12.5) },
     )
-    let act_st = v.style(ui.Style {
-        bg: .Some(col_card())
-        radius: 4.0
-        pad: ui.Insets.xy(5.0, 2.0)
-        color: .Some(col_text_secondary())
-        font: font_tabular(10.5)
-    })
-    let dlq_st = v.style(ui.Style {
-        bg: .Some(col_red_soft())
-        border: .Some(col_red_border())
-        border_w: 1.0
-        radius: 4.0
-        pad: ui.Insets.xy(5.0, 2.0)
-        color: .Some(col_red())
-        font: font_tabular(10.5)
-    })
     let sess_st = text_style(mut v, col_amber(), font_medium(9.5))
     let path = e.path.clone()
 
@@ -207,14 +230,10 @@ priv fn draw_entity_row(
         }
         v.spacer("e_sp", .Fill, .Hug)
         if e.active_count > 0 {
-            v.row("e_act_box", ui.Box { w: .Hug, h: .Hug, style: act_st }) { mut v =>
-                v.text("e_act", "${e.active_count}", text_style(mut v, col_text_secondary(), font_tabular(10.5)))
-            }
+            draw_count(mut v, "e_act", "${e.active_count}", false)
         }
         if e.dlq_count > 0 {
-            v.row("e_dlq_box", ui.Box { w: .Hug, h: .Hug, style: dlq_st }) { mut v =>
-                v.text("e_dlq", "${e.dlq_count}", text_style(mut v, col_red(), font_tabular(10.5)))
-            }
+            draw_count(mut v, "e_dlq", "${e.dlq_count}", true)
         }
         v.on_click(.SelectEntity { path })
     }
@@ -299,7 +318,7 @@ priv fn draw_message_list(s: AppState, mut v: ui.View<Msg>) {
             if filtered.len() == 0 {
                 let empty_st = text_style(mut v, col_text_muted(), font_regular(12.5))
                 v.col("empty_msgs", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0), align: .Center }) { mut v =>
-                    v.text("empty_txt", "No messages in ${s.sub_queue.label()}.", empty_st)
+                    v.text("empty_txt", s.empty_note(), empty_st)
                 }
             } else if s.sub_queue.is_dlq() {
                 let groups = sb_core.group_by_reason(filtered)

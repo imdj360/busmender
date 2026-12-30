@@ -116,7 +116,14 @@ priv fn run_window(
             mut state,
             { st, mut shell =>
                 let _ = st.read_only
-                shell.window(.Main, "BusMender — Azure Service Bus Explorer", 1280.0, 800.0)
+                // Without the unified toolbar, only the top of our toolbar would move or zoom the window.
+                shell.window_with(.Main, "BusMender — Azure Service Bus Explorer", ui.app.WindowSpec {
+                    kind: .Standard {
+                        initial_size: ui.Size { w: 1280.0, h: 800.0 }
+                        min: .Some(ui.Size { w: 960.0, h: 600.0 })
+                        toolbar: .Unified {}
+                    }
+                })
                 shell.on_close(.Quit)
             },
             { _wid, st, mut v => draw_app(st, mut v) },
