@@ -24,11 +24,20 @@ pub layer AzureCli: AccessTokens needs { std.sys.Process, std.sys.Clock } {
     let cache: std.sync.Shared<std.sync.Mutex<CachedToken>> = std.sync.Shared.new_mutex<CachedToken>(CachedToken {})
 
     fn token() -> str fails { sb_core.SbError } {
-        let cached = std.sync.Shared.with_mutex<CachedToken, CachedToken>(cache, |mut c: CachedToken| { c.clone() })
-        if cached.expires_unix_sec > unix_now_secs() + TOKEN_MARGIN_SECS { return cached.value }
-        let fresh = ask_azure_cli()?
-        std.sync.Shared.with_mutex<CachedToken, ()>(cache, |mut c: CachedToken| { c = fresh.clone() })
-        fresh.value
+        // The lock is held while `az` runs, so that reads that start together ask for one token.
+        let answer = std.sync.Shared.with_mutex<CachedToken, Result<str, sb_core.SbError>>(cache, |mut c: CachedToken| {
+            if c.expires_unix_sec <= unix_now_secs() + TOKEN_MARGIN_SECS {
+                match try ask_azure_cli() {
+                    .Ok(fresh) => { c = fresh }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            .Ok(c.value.clone())
+        })
+        match answer {
+            .Ok(token) => token
+            .Err(e) => fail e
+        }
     }
 }
 

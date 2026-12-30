@@ -17,6 +17,24 @@ layer FakeAz(move answer: std.sys.Output, missing: Vec<str>): std.sys.Process, A
     fn programs() -> Vec<str> { std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(runs, |mut r: Vec<str>| { r.clone() }) }
 }
 
+/// Takes 50 ms, so that calls made together overlap.
+layer SlowAz(): std.sys.Process, AzRuns {
+    let runs: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(runs, |mut r: Vec<str>| { r.push(cmd.program.clone()) })
+        let start = std.perf.now_ns()
+        while std.perf.now_ns() < start + 50_000_000 {}
+        az_token(3600)
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = (pid, sig) }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { let _ = code }
+    fn programs() -> Vec<str> { std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(runs, |mut r: Vec<str>| { r.clone() }) }
+}
+
 service AzRuns {
     fn programs() -> Vec<str>
 }
@@ -46,6 +64,18 @@ test "a token that is about to expire is replaced" {
         let _ = AccessTokens.token()?
         let _ = AccessTokens.token()?
         assert AzRuns.programs().len() == 2
+    }
+}
+
+test "reads that start together ask for one token" {
+    provide { std.tasks.PoolTasks, SlowAz, std.sys.Clock.Fixed, AzureCli } {
+        scope {
+            let first = fork { AccessTokens.token()? }
+            let second = fork { AccessTokens.token()? }
+            let answers = [first.join(), second.join()]
+            for a in answers { assert a is .Ok("eyJ.secret.end") }
+        }
+        assert AzRuns.programs().len() == 1
     }
 }
 

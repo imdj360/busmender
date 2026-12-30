@@ -30,19 +30,21 @@ static int32_t report(OSStatus status, uint8_t *out, size_t cap, uint32_t *len) 
 }
 
 // Describes the passwords of `service`, or only the one named `account`. The caller releases it.
+// Returns NULL when either name cannot be used, as without it the query would match more passwords.
 static CFMutableDictionaryRef query(const char *service, const char *account) {
-    CFMutableDictionaryRef q = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(q, kSecClass, kSecClassGenericPassword);
     CFStringRef s = text(service);
-    if (s) {
-        CFDictionarySetValue(q, kSecAttrService, s);
-        CFRelease(s);
-    }
     CFStringRef a = account ? text(account) : NULL;
-    if (a) {
-        CFDictionarySetValue(q, kSecAttrAccount, a);
-        CFRelease(a);
+    CFMutableDictionaryRef q = NULL;
+    if (s && (a || !account)) {
+        q = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     }
+    if (q) {
+        CFDictionarySetValue(q, kSecClass, kSecClassGenericPassword);
+        CFDictionarySetValue(q, kSecAttrService, s);
+        if (a) CFDictionarySetValue(q, kSecAttrAccount, a);
+    }
+    if (s) CFRelease(s);
+    if (a) CFRelease(a);
     return q;
 }
 
@@ -50,6 +52,7 @@ static CFMutableDictionaryRef query(const char *service, const char *account) {
 int32_t sb_vault_list(const char *service, uint8_t *out, size_t cap, uint32_t *len) {
     *len = 0;
     CFMutableDictionaryRef q = query(service, NULL);
+    if (!q) return report(errSecParam, out, cap, len);
     CFDictionarySetValue(q, kSecMatchLimit, kSecMatchLimitAll);
     CFDictionarySetValue(q, kSecReturnAttributes, kCFBooleanTrue);
     CFTypeRef found = NULL;
@@ -57,6 +60,10 @@ int32_t sb_vault_list(const char *service, uint8_t *out, size_t cap, uint32_t *l
     CFRelease(q);
     if (status == errSecItemNotFound) return 0;
     if (status != errSecSuccess) return report(status, out, cap, len);
+    if (!found || CFGetTypeID(found) != CFArrayGetTypeID()) {
+        if (found) CFRelease(found);
+        return report(errSecInternalError, out, cap, len);
+    }
 
     size_t used = 0;
     for (CFIndex i = 0; i < CFArrayGetCount(found); i++) {
@@ -79,6 +86,11 @@ int32_t sb_vault_add(const char *service, const char *account, const uint8_t *se
     *len = 0;
     CFMutableDictionaryRef q = query(service, account);
     CFDataRef data = CFDataCreate(NULL, secret, (CFIndex)secret_len);
+    if (!q || !data) {
+        if (q) CFRelease(q);
+        if (data) CFRelease(data);
+        return report(errSecParam, err, cap, len);
+    }
     CFDictionarySetValue(q, kSecValueData, data);
     OSStatus status = SecItemAdd(q, NULL);
     CFRelease(data);
@@ -90,6 +102,7 @@ int32_t sb_vault_add(const char *service, const char *account, const uint8_t *se
 int32_t sb_vault_load(const char *service, const char *account, uint8_t *out, size_t cap, uint32_t *len) {
     *len = 0;
     CFMutableDictionaryRef q = query(service, account);
+    if (!q) return report(errSecParam, out, cap, len);
     CFDictionarySetValue(q, kSecReturnData, kCFBooleanTrue);
     CFTypeRef data = NULL;
     OSStatus status = SecItemCopyMatching(q, &data);
@@ -103,6 +116,7 @@ int32_t sb_vault_load(const char *service, const char *account, uint8_t *out, si
 int32_t sb_vault_remove(const char *service, const char *account, uint8_t *err, size_t cap, uint32_t *len) {
     *len = 0;
     CFMutableDictionaryRef q = query(service, account);
+    if (!q) return report(errSecParam, err, cap, len);
     OSStatus status = SecItemDelete(q);
     CFRelease(q);
     return status == errSecSuccess ? 0 : report(status, err, cap, len);

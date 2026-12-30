@@ -26,3 +26,14 @@ test "a job reports what the vault answered" {
         assert run_vault_job(.Remove { name: "other" }).error == "missing"
     }
 }
+
+test "a name that macOS cannot read never becomes a request about every password" {
+    provide { KeychainNative, std.mem.Arena } {
+        let service = std.ffi.CStr.from_str("Blood SBX test, never used")?
+        let name = std.ffi.CStr.from_bytes([0xFFu8, 0xFEu8])?
+        let buf: Vec<u8> = Vec.filled(1024, 0u8)
+        let len: u32 = 0
+        assert KeychainNative.remove(service, name, mut buf.items.slice_mut(0, buf.len()), mut len) == -50
+        assert KeychainNative.load(service, name, mut buf.items.slice_mut(0, buf.len()), mut len) == -50
+    }
+}
