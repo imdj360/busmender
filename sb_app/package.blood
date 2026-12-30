@@ -2,7 +2,14 @@ Package {
     name: "sb_app"
     version: "0.1.0"
     entry: "sb_app.main"
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["sb_window_title_double_click"]
+        macos: Link {
+            c_sources: ["csrc/sb_window.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "CoreFoundation"]
+        }
+    }
     deps: [
         Dep { name: "sb_core" }
         Dep { name: "sb_client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }

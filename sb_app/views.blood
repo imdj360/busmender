@@ -76,6 +76,7 @@ priv fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) {
     }
 
     v.row("toolbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(TITLE_BAR_H), gap: 12.0, align: .Center, style: bar_st }) { mut v =>
+        v.on_click(.ClickTitleBar)
         v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
             v.row("logo_pill", ui.Box { w: .Hug, h: .Hug, style: logo_st }) { mut v =>
                 v.text("logo", "BM", text_style(mut v, ui.Color.from_rgb(0xFFFFFF, 1.0), font_bold(12.0)))
@@ -150,9 +151,9 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
                         let toggle_st = v.style(ui.Style { hover_bg: .Some(col_card()), radius: 6.0, pad: ui.Insets.xy(8.0, 9.0) })
                         v.row_ix(1000 + i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                             v.row("t_toggle", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: toggle_st }) { mut v =>
+                                v.on_click(.ToggleTopic { name: t_name.clone() })
                                 v.text("t_arrow", if open { "▾" } else { "▸" }, topic_st)
                                 v.text("t_lbl", t_name, topic_st)
-                                v.on_click(.ToggleTopic { name: t_name.clone() })
                             }
                             v.button_styled("t_settings", "Settings", small_button_style(mut v, true), .EditEntity { path: e.path.clone() })
                         }
@@ -224,6 +225,8 @@ priv fn draw_entity_row(
     let path = e.path.clone()
 
     v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: row_st }) { mut v =>
+        // First, as a click belongs to whatever was drawn last.
+        v.on_click(.SelectEntity { path })
         v.text("e_name", e.name, name_st)
         if e.requires_session {
             v.text("e_sess", "S", sess_st)
@@ -235,7 +238,6 @@ priv fn draw_entity_row(
         if e.dlq_count > 0 {
             draw_count(mut v, "e_dlq", "${e.dlq_count}", true)
         }
-        v.on_click(.SelectEntity { path })
     }
 }
 
@@ -359,11 +361,11 @@ priv fn draw_reason_header(s: AppState, g: sb_core.ReasonGroup, mut v: ui.View<M
     let replay_st = small_button_style(mut v, s.can_write())
     v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
         v.row("rh_toggle", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.on_click(.ToggleReason { reason })
             v.text("rh_arrow", if s.is_collapsed(g.reason) { "▸" } else { "▾" }, label_st)
             v.text("rh_label", sb_core.message_preview(g.label(), 26), label_st)
             v.spacer("rh_sp", .Fill, .Hug)
             v.text("rh_count", "${g.messages.len()}", count_st)
-            v.on_click(.ToggleReason { reason })
         }
         v.button_styled("rh_export", "Export", export_st, .ExportReason { reason: exported })
         v.button_styled("rh_replay", "Replay all", replay_st, .ReplayGroup { reason: replayed })
@@ -403,6 +405,7 @@ priv fn draw_message_card(s: AppState, m: sb_core.ServiceBusMessage, mut v: ui.V
     let preview = if note.is_empty() { sb_core.message_preview(m.body, 46) } else { note }
 
     v.col_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: card_st }) { mut v =>
+        v.on_click(.SelectMessage { seq })
         v.row("mc_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             v.text("mc_seq", "#$seq", seq_st)
             v.text("mc_id", if m.message_id.is_empty() { "(no message id)" } else { m.message_id }, id_st)
@@ -420,7 +423,6 @@ priv fn draw_message_card(s: AppState, m: sb_core.ServiceBusMessage, mut v: ui.V
         if !m.scheduled_for_utc.is_empty() {
             v.text("mc_due", "Delivers ${m.scheduled_for_utc}", text_style(mut v, col_amber(), font_tabular(11.0)))
         }
-        v.on_click(.SelectMessage { seq })
     }
 }
 

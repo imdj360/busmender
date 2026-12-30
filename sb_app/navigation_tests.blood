@@ -129,3 +129,105 @@ test "the message list tells loading from empty" {
     s.status_is_error = true
     assert s.empty_note() == "Nothing to show. See the note at the bottom of the window."
 }
+
+fn handle_click(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    apply_msg(mut s, move msg, mut cmds)
+    cmds
+}
+
+/// Clicks near the top left corner of `id`, away from any text in the middle.
+fn click_corner(mut scene: ui.Scene<Msg>, mut s: AppState, id: ui.Id) {
+    let .Some(r) = scene.rect_of(id) else { assert false; return }
+    let x = r.x + 4.0
+    let y = r.y + 4.0
+    scene.input_with(mut s, .Move { x, y }, draw_app, handle_click)
+    scene.input_with(mut s, .Down { x, y }, draw_app, handle_click)
+    scene.input_with(mut s, .Up { x, y }, draw_app, handle_click)
+}
+
+fn sidebar_list() -> ui.Id {
+    ui.Id.root().child("root").child("app_root").child("main_body").child("sidebar").child("entity_scroll")
+}
+
+test "the whole row of a queue is clickable" {
+    let s = demo_window()
+    let scene = demo_scene(s)
+    assert s.selected_entity == "orders"
+    let ix = 0u64
+    while ix < s.entities.len() && s.entities[ix].path != "payments" { ix += 1 }
+    click_corner(mut scene, mut s, sidebar_list().child("queues_sec").index(ix))
+    assert s.selected_entity == "payments"
+}
+
+test "the whole row of a topic is clickable" {
+    let s = demo_window()
+    let scene = demo_scene(s)
+    let ix = 0u64
+    while ix < s.entities.len() && s.entities[ix].kind != .Topic { ix += 1 }
+    click_corner(mut scene, mut s, sidebar_list().child("topics_sec").index(1000 + ix).child("t_toggle"))
+    assert !s.shows_subscriptions("order-events")
+}
+
+fn message_list() -> ui.Id {
+    ui.Id.root().child("root").child("app_root").child("main_body").child("msg_pane").child("msg_scroll")
+}
+
+test "the whole card of a message is clickable" {
+    let s = demo_window()
+    send_msg(mut s, .SelectSubQueue { sq: .Active })
+    s.ensure_selection_valid()
+    let wanted = s.messages[1].sequence_number
+    assert s.selected_seq != wanted
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, message_list().index(1))
+    assert s.selected_seq == wanted
+}
+
+test "the whole heading of a reason is clickable" {
+    let s = demo_window()
+    let scene = demo_scene(s)
+    let reason = sb_core.group_by_reason(s.messages)[0].reason.clone()
+    click_corner(mut scene, mut s, message_list().index(0).child("rh_toggle"))
+    assert s.is_collapsed(reason)
+}
+
+fn toolbar_id() -> ui.Id { ui.Id.root().child("root").child("app_root").child("toolbar") }
+
+test "two quick clicks on the title bar zoom the window" {
+    let s = demo_window()
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, toolbar_id())
+    assert !s.wants_zoom(1_000_000_000)
+    click_corner(mut scene, mut s, toolbar_id())
+    assert s.wants_zoom(1_300_000_000)
+    assert !s.wants_zoom(1_300_000_001)
+    // A third click starts over.
+    click_corner(mut scene, mut s, toolbar_id())
+    assert !s.wants_zoom(1_500_000_000)
+}
+
+test "two slow clicks on the title bar do not zoom the window" {
+    let s = demo_window()
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, toolbar_id())
+    assert !s.wants_zoom(1_000_000_000)
+    click_corner(mut scene, mut s, toolbar_id())
+    assert !s.wants_zoom(2_000_000_000)
+}
+
+test "two clicks within one turn of the loop zoom the window" {
+    let s = demo_window()
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, toolbar_id())
+    click_corner(mut scene, mut s, toolbar_id())
+    assert s.wants_zoom(1_000_000_000)
+}
+
+test "a button on the title bar does not count as a click on the bar" {
+    let s = demo_window()
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, toolbar_id().child("btn_connect"))
+    assert s.modal == .Connect
+    click_corner(mut scene, mut s, toolbar_id().child("ro_toggle"))
+    assert !s.wants_zoom(1_000_000_000)
+}

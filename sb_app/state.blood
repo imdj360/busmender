@@ -43,6 +43,7 @@ pub enum Msg {
     SetInspectorTab { tab: InspectorTab }
     TogglePrettyJson
     ToggleReadOnly
+    ClickTitleBar
     Refresh
     OpenConnectModal
     CloseModal
@@ -117,6 +118,9 @@ pub struct AppState {
     message_filter: str = ""
     collapsed_reasons: Vec<str> = []
     closed_topics: Vec<str> = []
+    /// Clicks on the title bar since `wants_zoom` last looked.
+    title_clicks: u32 = 0
+    last_title_click_ns: i64 = 0
     /// The queue may hold messages after the last one in `messages`.
     has_more: bool = false
     /// The group being replayed, or shown in the dialog that asks whether to.
@@ -270,6 +274,17 @@ pub fn AppState.open_filled_tab(mut s: AppState) -> bool {
     if here > 0 || there == 0 { return false }
     s.sub_queue = other
     true
+}
+
+const DOUBLE_CLICK_NS: i64 = 500_000_000
+
+/// Whether the title bar was double-clicked. macOS leaves this to apps that draw their own.
+pub fn AppState.wants_zoom(mut s: AppState, now_ns: i64) -> bool {
+    if s.title_clicks == 0 { return false }
+    let again = s.title_clicks > 1 || (s.last_title_click_ns > 0 && now_ns - s.last_title_click_ns <= DOUBLE_CLICK_NS)
+    s.title_clicks = 0
+    s.last_title_click_ns = if again { 0 } else { now_ns }
+    again
 }
 
 /// A closed topic hides its subscriptions, except from a search.
@@ -510,6 +525,9 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .TogglePrettyJson => {
             s.pretty_json = !s.pretty_json
+        }
+        .ClickTitleBar => {
+            s.title_clicks += 1
         }
         .ToggleReadOnly => {
             s.read_only = !s.read_only
