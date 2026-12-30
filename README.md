@@ -160,8 +160,8 @@ Add a call that sends a message to that function, and it no longer compiles. Cre
 
 ## Before you use it on real data
 
-- It has been tested against Microsoft's emulator, a small test broker and a live Azure namespace on the Standard tier. Signing in with `az login` has not been tried on Azure yet.
-- Entra sign-in has only been tested with made-up tokens against the test broker, as the emulator does not support it.
+- It has been tested against Microsoft's emulator, a small test broker and a live Azure namespace on the Standard tier. Signing in with `az login` was tried there too, with one account that has the role "Azure Service Bus Data Owner".
+- The automated tests use made-up Entra tokens against the test broker, as the emulator does not support Entra sign-in.
 - Blood's own TLS package is unaudited, and the app uses it to list entities over HTTPS. That includes sending your key's signature or your Entra token, and an Entra token works for every Service Bus your account can use. AMQP connections use OpenSSL through Proton, and both check the server's certificate.
 - To find dead letters, replay locks the ones ahead of them, up to 500, and then releases those it did not replay. In a long queue, they can take until their locks expire to become available to other receivers.
 
