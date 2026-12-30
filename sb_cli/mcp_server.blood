@@ -86,7 +86,7 @@ priv fn answer_call(call: mcp.Tool.Call, fallback_entity: str, counts_known: boo
         let command = with_entity(command_of(call)?, fallback_entity)?
         let body_limit: u64 = if command is .Peek { max: 1, .. } { 0 } else { MCP_BODY_LIMIT }
         let out = run_command(Invocation { command, json: true, body_limit }, counts_known) catch {
-            e => return mcp.Tool.Result.error(error_text(e))
+            e => return mcp.Tool.Result.error(sb_core.error_text(e))
         }
         let result = mcp.Tool.Result.text(out.text)
         if out.next_seq > 0 {

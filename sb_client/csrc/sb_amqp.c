@@ -609,6 +609,11 @@ static void sb_reply_address(char *out, size_t cap, const char *kind) {
     snprintf(out, cap, "%s-reply-%ld-%llu", kind, (long)getpid(), (unsigned long long)atomic_fetch_add(&next, 1));
 }
 
+// A token that Blood SBX signed says so; any other one came from Microsoft Entra.
+static const char *sb_token_type(const char *token) {
+    return strncmp(token, "SharedAccessSignature ", 22) == 0 ? "servicebus.windows.net:sastoken" : "jwt";
+}
+
 // Performs CBS put-token on an already-open session (if sas_token is non-empty).
 // `label` keeps link names unique when one session authorises several entities.
 static int sb_cbs_auth(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *label, const char *host, const char *entity_path, const char *sas_token) {
@@ -649,7 +654,8 @@ static int sb_cbs_auth(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *label, c
                 pn_data_put_string(props, pn_bytes(9, "operation"));
                 pn_data_put_string(props, pn_bytes(9, "put-token"));
                 pn_data_put_string(props, pn_bytes(4, "type"));
-                pn_data_put_string(props, pn_bytes(31, "servicebus.windows.net:sastoken"));
+                const char *type = sb_token_type(sas_token);
+                pn_data_put_string(props, pn_bytes(strlen(type), type));
                 pn_data_put_string(props, pn_bytes(4, "name"));
                 pn_data_put_string(props, pn_bytes(strlen(audience), audience));
                 pn_data_exit(props);

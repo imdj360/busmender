@@ -17,6 +17,10 @@ const HELP: str = """
       --emulator           Microsoft's local emulator, described by emulator/Config.json
       --demo               Sample data, no network
 
+    SBX_CONNECTION_STRING can also be the address of a namespace, such as
+    myns.servicebus.windows.net or myns.servicebus.windows.net/orders. sbx then uses
+    the account that you signed in with through 'az login'.
+
     Options:
       --json               Print JSON, with whole messages
       --filter <text>      list, peek: only what contains the text
@@ -28,7 +32,7 @@ const HELP: str = """
     """
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, tls.Unaudited, sb_client.AmqpNative, sb_vault.KeychainNative } {
+    provide { http.Client.Host, tls.Unaudited, sb_client.AmqpNative, sb_client.AzureCli, sb_vault.KeychainNative } {
         try {
             let call = parse_args(std.os.args())?
             let out = match call.command {
@@ -104,7 +108,7 @@ struct CommandFailed {
     detail: str
 }
 
-priv fn failed(e: sb_core.SbError) -> CommandFailed { CommandFailed { detail: error_text(e) } }
+priv fn failed(e: sb_core.SbError) -> CommandFailed { CommandFailed { detail: sb_core.error_text(e) } }
 
 priv fn saved_names(json: bool) -> Output needs { sb_vault.Vault } fails { sb_vault.VaultError } {
     let names = sb_vault.Vault.list()?

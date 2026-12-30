@@ -154,7 +154,7 @@ test "replay reports when delivery of the copy is unconfirmed" {
 }
 
 test "replay sends to a different target, authorised separately" {
-    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed } {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed, FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{ require_tokens: true })
         defer b.stop()
         let cfg = broker_config(b)

@@ -328,8 +328,9 @@ static void percent_decode(char *s) {
 }
 
 // Authorises the audience only when the token was signed for that audience or a parent of it.
+// An Entra token names no audience: any "eyJ….end" that arrived whole and is declared a jwt will do.
 static bool accept_token(conn_state *c, pn_message_t *m) {
-    char name[256] = "", token[1024] = "", resource[512] = "";
+    char name[256] = "", type[64] = "", token[1024] = "", resource[512] = "";
     pn_data_t *p = pn_message_properties(m);
     pn_data_rewind(p);
     if (pn_data_next(p) && pn_data_type(p) == PN_MAP) {
@@ -340,22 +341,31 @@ static bool accept_token(conn_state *c, pn_message_t *m) {
             if (k.size == 4 && strncmp(k.start, "name", 4) == 0) {
                 pn_bytes_t v = pn_data_get_string(p);
                 snprintf(name, sizeof name, "%.*s", (int)v.size, v.start);
+            } else if (k.size == 4 && strncmp(k.start, "type", 4) == 0) {
+                pn_bytes_t v = pn_data_get_string(p);
+                snprintf(type, sizeof type, "%.*s", (int)v.size, v.start);
             }
         }
         pn_data_exit(p);
     }
     pn_data_t *body = pn_message_body(m);
     pn_data_rewind(body);
+    bool whole_jwt = false;
     if (pn_data_next(body)) {
         pn_bytes_t v = pn_data_get_string(body);
         snprintf(token, sizeof token, "%.*s", (int)v.size, v.start);
+        whole_jwt = v.size > 7 && memcmp(v.start, "eyJ", 3) == 0 && memcmp(v.start + v.size - 4, ".end", 4) == 0;
     }
-    const char *sr = strstr(token, "sr=");
-    if (!sr) return false;
-    snprintf(resource, sizeof resource, "%.*s", (int)strcspn(sr + 3, "&"), sr + 3);
-    percent_decode(resource);
-    size_t n = strlen(resource);
-    if (strncmp(name, resource, n) != 0 || (name[n] != '\0' && name[n] != '/')) return false;
+    if (strcmp(type, "jwt") == 0) {
+        if (!whole_jwt) return false;
+    } else {
+        const char *sr = strstr(token, "sr=");
+        if (!sr || strcmp(type, "servicebus.windows.net:sastoken") != 0) return false;
+        snprintf(resource, sizeof resource, "%.*s", (int)strcspn(sr + 3, "&"), sr + 3);
+        percent_decode(resource);
+        size_t n = strlen(resource);
+        if (strncmp(name, resource, n) != 0 || (name[n] != '\0' && name[n] != '/')) return false;
+    }
 
     const char *path = strstr(name, "://");
     path = path ? strchr(path + 3, '/') : NULL;

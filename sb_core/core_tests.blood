@@ -235,3 +235,32 @@ test "dead letters are grouped by reason, largest group first" {
     assert groups[2].label() == "No reason given"
     assert group_by_reason([]).is_empty()
 }
+
+test "a namespace address without a key signs in with Azure" {
+    for raw in ["acme-prod.servicebus.windows.net", " sb://Acme-Prod.servicebus.windows.net/ ", "https://acme-prod.servicebus.windows.net"] {
+        let cfg = parse_connection_string(raw)?
+        assert cfg.mode == .AzureCloud
+        assert cfg.uses_entra
+        assert cfg.use_tls
+        assert cfg.port == 5671u16
+        assert cfg.endpoint_host == "acme-prod.servicebus.windows.net"
+        assert cfg.entity_path == ""
+    }
+    assert parse_connection_string("acme.servicebus.windows.net/events/Subscriptions/billing")?.entity_path == "events/Subscriptions/billing"
+}
+
+test "an Azure token is only meant for Azure Service Bus" {
+    for raw in [
+        "acme", "evil.example", "acme.servicebus.windows.net.evil.example", "evil.example/acme.servicebus.windows.net",
+        "evil.example#.servicebus.windows.net", "evil.example?.servicebus.windows.net", "user@acme.servicebus.windows.net",
+        "acme.servicebus.windows.net:8080", ".servicebus.windows.net", "a.b.servicebus.windows.net", "servicebus.windows.net",
+        "http://acme.servicebus.windows.net",
+    ] {
+        assert (try parse_connection_string(raw)).is_err()
+    }
+}
+
+test "a connection string with a key does not sign in with Azure" {
+    assert !parse_connection_string("Endpoint=sb://a.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=k")?.uses_entra
+    assert (try parse_connection_string("Endpoint=sb://a.servicebus.windows.net/")).is_err()
+}

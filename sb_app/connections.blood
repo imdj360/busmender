@@ -76,7 +76,7 @@ fn AppState.submit_connection(mut s: AppState) {
     let name = s.conn_name.trim()
     let cfg = sb_core.parse_connection_string(raw) catch {
         e => {
-            s.conn_error = "$e"
+            s.conn_error = sb_core.error_text(e)
             return
         }
     }
@@ -124,7 +124,7 @@ priv fn AppState.finish_open(mut s: AppState, name: str, secret: str, error: str
 priv fn AppState.connect_with(mut s: AppState, raw: str) {
     let cfg = sb_core.parse_connection_string(raw) catch {
         e => {
-            s.conn_error = "$e"
+            s.conn_error = sb_core.error_text(e)
             return
         }
     }

@@ -1,0 +1,125 @@
+namespace sb_client
+
+/// Answers like `az`, and counts how often it runs.
+layer FakeAz(move answer: std.sys.Output, missing: Vec<str>): std.sys.Process, AzRuns {
+    let runs: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(runs, |mut r: Vec<str>| { r.push(cmd.program.clone()) })
+        if missing.contains(cmd.program) { fail std.sys.IoError { kind: .NotFound, path: cmd.program.clone() } }
+        answer.clone()
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = (pid, sig) }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { let _ = code }
+    fn programs() -> Vec<str> { std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(runs, |mut r: Vec<str>| { r.clone() }) }
+}
+
+service AzRuns {
+    fn programs() -> Vec<str>
+}
+
+fn az_answer(code: u8, stdout: str, stderr: str) -> std.sys.Output {
+    std.sys.Output { status: .Code { code }, stdout: stdout.clone(), stderr: stderr.clone() }
+}
+
+fn az_token(expires: u64) -> std.sys.Output {
+    az_answer(0, r#"{"accessToken":"eyJ.secret.end","expiresOn":"2026-12-30 17:00:00.000000","expires_on":EXPIRES,"tokenType":"Bearer"}"#.replace("EXPIRES", "$expires"), "")
+}
+
+fn entra_config() -> sb_core.ConnectionConfig {
+    sb_core.ConnectionConfig { mode: .AzureCloud, endpoint_host: "test-ns.servicebus.windows.net", uses_entra: true }
+}
+
+test "a token is asked for once while it is valid" {
+    provide { FakeAz(az_token(3600), []), std.sys.Clock.Fixed, AzureCli } {
+        assert AccessTokens.token()? == "eyJ.secret.end"
+        assert AccessTokens.token()? == "eyJ.secret.end"
+        assert AzRuns.programs() == ["az"]
+    }
+}
+
+test "a token that is about to expire is replaced" {
+    provide { FakeAz(az_token(60), []), std.sys.Clock.Fixed, AzureCli } {
+        let _ = AccessTokens.token()?
+        let _ = AccessTokens.token()?
+        assert AzRuns.programs().len() == 2
+    }
+}
+
+test "az is found when the app has no Homebrew path" {
+    provide { FakeAz(az_token(3600), ["az"]), std.sys.Clock.Fixed, AzureCli } {
+        assert AccessTokens.token()? == "eyJ.secret.end"
+        assert AzRuns.programs() == ["az", "/opt/homebrew/bin/az"]
+    }
+}
+
+test "a missing az is explained" {
+    provide { FakeAz(az_token(3600), ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az"]), std.sys.Clock.Fixed, AzureCli } {
+        let r = try AccessTokens.token()
+        assert "$r".contains("Azure CLI")
+    }
+}
+
+test "a failed sign-in says what az said" {
+    provide { FakeAz(az_answer(1, "", "ERROR: Please run 'az login' to setup account.\nmore\n"), []), std.sys.Clock.Fixed, AzureCli } {
+        let r = try AccessTokens.token()
+        assert "$r".contains("Please run 'az login' to setup account.")
+        assert !"$r".contains("more") && !"$r".contains("ERROR")
+    }
+}
+
+test "an answer that cannot be read does not reveal the token" {
+    provide { FakeAz(az_answer(0, r#"{"accessToken":"eyJ.secret.end","expires_on":"soon""#, ""), []), std.sys.Clock.Fixed, AzureCli } {
+        let r = try AccessTokens.token()
+        assert r.is_err()
+        assert !"$r".contains("secret")
+    }
+}
+
+test "an Azure token opens a connection" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed, FixedToken("eyJ${"a".repeat(6000)}.end") } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 2, require_tokens: true })
+        defer b.stop()
+        let cfg = broker_config(b)
+        cfg.uses_entra = true
+        assert live_peek(cfg, "orders", .DeadLetter, 0, 10)?.len() == 2
+        live_replay_dlq(cfg, "order-events/Subscriptions/billing-sub", "order-events", 1, .None)?
+        b.wait_idle()
+        assert b.copied_message().contains("target=order-events\n")
+    }
+}
+
+test "the namespace is listed with an Azure token" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, FixedToken("eyJ.end") } {
+        http.ClientStubCtrl.on_get("/$$Resources/Queues", 200, queue_feed(0, 1))
+        http.ClientStubCtrl.on_get("/$$Resources/Topics", 200, "<feed></feed>")
+        assert live_list_entities(entra_config())?.len() == 1
+        for r in http.ClientStubCtrl.requests() { assert r.headers.get("Authorization") is .Some("Bearer eyJ.end") }
+    }
+}
+
+test "an account without the role is told which one it needs" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, FixedToken("eyJ.end") } {
+        http.ClientStubCtrl.on_get("/$$Resources/Queues", 401, "")
+        let error = try {
+            let _ = live_list_entities(entra_config())?
+            ""
+        } catch { e => "$e" }
+        assert error.contains("Azure Service Bus Data Owner")
+    }
+}
+
+test "a connection string with a key never asks for an Azure token" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, FixedToken("eyJ.end") } {
+        http.ClientStubCtrl.on_get("/$$Resources/Queues", 200, queue_feed(0, 1))
+        http.ClientStubCtrl.on_get("/$$Resources/Topics", 200, "<feed></feed>")
+        let _ = live_list_entities(cloud_config(""))?
+        for r in http.ClientStubCtrl.requests() {
+            let .Some(auth) = r.headers.get("Authorization") else { assert false; return }
+            assert auth.starts_with("SharedAccessSignature ")
+        }
+    }
+}

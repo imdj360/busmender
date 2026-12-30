@@ -50,7 +50,7 @@ test "a purge counts only confirmed deletions" {
 }
 
 test "a purge authorises the entity" {
-    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed } {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed, FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 2, require_tokens: true })
         defer b.stop()
         let r = purge(b, 100)?

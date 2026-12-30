@@ -9,7 +9,9 @@ fn unix_now_secs() -> u64 needs { std.sys.Clock } {
     if ns <= 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
 }
 
-fn sas_for(cfg: sb_core.ConnectionConfig, entity_path: str) -> str needs { std.sys.Clock } {
+/// The token for one entity, or for the whole namespace when `entity_path` is empty.
+fn token_for(cfg: sb_core.ConnectionConfig, entity_path: str) -> str needs { std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    if cfg.uses_entra { return AccessTokens.token()? }
     if cfg.shared_access_key_name.is_empty() || cfg.shared_access_key.is_empty() {
         return ""
     }
@@ -17,10 +19,25 @@ fn sas_for(cfg: sb_core.ConnectionConfig, entity_path: str) -> str needs { std.s
     entity_sas(cfg, entity_path, exp)
 }
 
+priv fn authorization_for(cfg: sb_core.ConnectionConfig, entity_path: str) -> str needs { std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let token = token_for(cfg, entity_path)?
+    if cfg.uses_entra { "Bearer $token" } else { token }
+}
+
+/// Azure answers 401 without a reason when the account lacks the role.
+priv fn explain_refusal(cfg: sb_core.ConnectionConfig, e: sb_core.SbError) -> sb_core.SbError {
+    match e {
+        .AuthFailed { detail } if cfg.uses_entra => .AuthFailed {
+            detail: "listing needs the role Azure Service Bus Data Owner. Without it, connect to <namespace address>/<entity>. ($detail)"
+        }
+        _ => e.clone()
+    }
+}
+
 /// Lists entities from Azure Cloud (Atom HTTPS) or local Service Bus Emulator (`Config.json`).
 pub fn live_list_entities(
     cfg: sb_core.ConnectionConfig,
-) -> Vec<sb_core.EntityInfo> needs { http.Client, std.sys.Fs, std.sys.Clock } fails { sb_core.SbError } {
+) -> Vec<sb_core.EntityInfo> needs { http.Client, std.sys.Fs, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     match cfg.mode {
         .Demo => []
         .Emulator => {
@@ -35,8 +52,8 @@ pub fn live_list_entities(
             parse_emulator_config(text)?
         }
         .AzureCloud => {
-            let exp = unix_now_secs() + SAS_TTL_SECS
-            list_cloud_entities(cfg, exp)?
+            let authorization = authorization_for(cfg, "")?
+            list_cloud_entities(cfg, authorization) catch { e => fail explain_refusal(cfg, e) }
         }
     }
 }
@@ -44,9 +61,9 @@ pub fn live_list_entities(
 pub fn live_entity_counts(
     cfg: sb_core.ConnectionConfig,
     path: str,
-) -> sb_core.EntityCounts needs { http.Client, std.sys.Clock } fails { sb_core.SbError } {
+) -> sb_core.EntityCounts needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     if cfg.mode != .AzureCloud { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
-    cloud_entity_counts(cfg, path, unix_now_secs() + SAS_TTL_SECS)?
+    cloud_entity_counts(cfg, path, authorization_for(cfg, path)?)?
 }
 
 /// Non-destructively peeks messages over AMQP 1.0 using `qpid-proton`.
@@ -56,9 +73,9 @@ pub fn live_peek(
     sub_queue: sb_core.SubQueue,
     from_seq: u64,
     max_count: u32,
-) -> Vec<sb_core.ServiceBusMessage> needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
+) -> Vec<sb_core.ServiceBusMessage> needs { AmqpNative, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     let entity = sb_core.trim_entity_path(entity_path)
-    amqp_peek(cfg, entity, sub_queue, from_seq, max_count, sas_for(cfg, entity), 10_000u32)?
+    amqp_peek(cfg, entity, sub_queue, from_seq, max_count, token_for(cfg, entity)?, 10_000u32)?
 }
 
 /// Sends a message over AMQP 1.0 using `qpid-proton`.
@@ -66,9 +83,9 @@ pub fn live_send(
     cfg: sb_core.ConnectionConfig,
     entity_path: str,
     draft: sb_core.MessageDraft,
-) needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
+) needs { AmqpNative, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     let entity = sb_core.trim_entity_path(entity_path)
-    amqp_send(cfg, entity, draft, sas_for(cfg, entity), 10_000u32)?
+    amqp_send(cfg, entity, draft, token_for(cfg, entity)?, 10_000u32)?
 }
 
 /// Sends a changed copy of active message `seq` to `target_path` and leaves the original in place.
@@ -78,11 +95,11 @@ pub fn live_resend(
     target_path: str,
     seq: u64,
     change: sb_core.MessageDraft,
-) needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
+) needs { AmqpNative, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     let entity = sb_core.trim_entity_path(entity_path)
     let target = sb_core.trim_entity_path(target_path)
-    let target_sas = if target == entity { "" } else { sas_for(cfg, target) }
-    amqp_resend(cfg, entity, target, seq, change, sas_for(cfg, entity), target_sas, 10_000u32)?
+    let target_token = if target == entity { "" } else { token_for(cfg, target)? }
+    amqp_resend(cfg, entity, target, seq, change, token_for(cfg, entity)?, target_token, 10_000u32)?
 }
 
 /// Replays a dead-letter message of `entity_path` to `target_path` over AMQP 1.0.
@@ -92,11 +109,11 @@ pub fn live_replay_dlq(
     target_path: str,
     target_seq: u64,
     modified: Option<sb_core.MessageDraft>,
-) needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
+) needs { AmqpNative, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     let entity = sb_core.trim_entity_path(entity_path)
     let target = sb_core.trim_entity_path(target_path)
-    let target_sas = if target == entity { "" } else { sas_for(cfg, target) }
-    amqp_replay_dlq(cfg, entity, target, target_seq, modified, sas_for(cfg, entity), target_sas, 10_000u32)?
+    let target_token = if target == entity { "" } else { token_for(cfg, target)? }
+    amqp_replay_dlq(cfg, entity, target, target_seq, modified, token_for(cfg, entity)?, target_token, 10_000u32)?
 }
 
 /// Replays several dead letters of `entity_path` to `target_path` over one connection.
@@ -105,11 +122,11 @@ pub fn live_replay_many(
     entity_path: str,
     target_path: str,
     items: Vec<sb_core.ReplayItem>,
-) -> sb_core.ReplayReport needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
+) -> sb_core.ReplayReport needs { AmqpNative, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     let entity = sb_core.trim_entity_path(entity_path)
     let target = sb_core.trim_entity_path(target_path)
-    let target_sas = if target == entity { "" } else { sas_for(cfg, target) }
-    amqp_replay_many(cfg, entity, target, items, sas_for(cfg, entity), target_sas, 10_000u32)?
+    let target_token = if target == entity { "" } else { token_for(cfg, target)? }
+    amqp_replay_many(cfg, entity, target, items, token_for(cfg, entity)?, target_token, 10_000u32)?
 }
 
 /// Permanently deletes up to `max_count` dead letters of `entity_path`.
@@ -117,13 +134,13 @@ pub fn live_purge_dlq(
     cfg: sb_core.ConnectionConfig,
     entity_path: str,
     max_count: u32,
-) -> sb_core.PurgeReport needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
+) -> sb_core.PurgeReport needs { AmqpNative, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     let entity = sb_core.trim_entity_path(entity_path)
-    amqp_purge_dlq(cfg, entity, max_count, sas_for(cfg, entity), 10_000u32)?
+    amqp_purge_dlq(cfg, entity, max_count, token_for(cfg, entity)?, 10_000u32)?
 }
 
 /// Reads the namespace that `cfg` connects to.
-pub layer BrokerRead(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusRead needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock } {
+pub layer BrokerRead(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusRead needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, AccessTokens } {
     fn list_entities() -> Vec<sb_core.EntityInfo> fails { sb_core.SbError } {
         live_list_entities(cfg)?
     }
@@ -136,7 +153,7 @@ pub layer BrokerRead(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusRead need
 }
 
 /// Writes to the namespace that `cfg` connects to.
-pub layer BrokerWrite(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusWrite needs { AmqpNative, std.sys.Clock } {
+pub layer BrokerWrite(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusWrite needs { AmqpNative, std.sys.Clock, AccessTokens } {
     fn send(target_path: str, draft: sb_core.MessageDraft) fails { sb_core.SbError } {
         live_send(cfg, target_path, draft)?
     }

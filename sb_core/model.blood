@@ -173,6 +173,8 @@ pub struct ConnectionConfig {
     use_tls: bool = true
     shared_access_key_name: str = ""
     shared_access_key: str = ""
+    /// Signs in with the user's Azure account instead of a key.
+    uses_entra: bool = false
     entity_path: str = ""
     emulator_config_path: str = "emulator/Config.json"
 }
@@ -247,4 +249,17 @@ pub enum SbError {
     Transport { detail: str }
     Protocol { detail: str }
     XmlParse { detail: str }
+}
+
+/// What to show the user.
+pub fn error_text(e: sb_core.SbError) -> str {
+    match e {
+        .InvalidConnectionString { reason } => "invalid connection string: $reason"
+        .EntityNotFound { path } => "there is no entity '$path'"
+        .MessageNotFound { seq } => "there is no message $seq"
+        .ReadOnlyViolation { action } => "not allowed while read-only: $action"
+        .AuthFailed { detail } => "access denied: $detail"
+        .Transport { detail } => "connection failed: $detail"
+        .Protocol { detail } | .XmlParse { detail } => "unexpected answer: $detail"
+    }
 }

@@ -594,11 +594,11 @@ priv fn draw_connect_modal(s: AppState, mut v: ui.View<Msg>) {
     v.col("conn_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
         v.col("conn_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             v.text("cm_title", "Connect to Azure Service Bus", title_st)
-            v.text("cm_sub", "Paste a connection string, launch the local Docker emulator, or stay in Demo Mode.", sub_st)
+            v.text("cm_sub", "Paste a connection string, or enter a namespace address to use your az login.", sub_st)
             if !s.saved_names.is_empty() { draw_saved_connections(s, mut v) }
             v.field(
                 "cm_input",
-                "Endpoint=sb://namespace.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=...",
+                "Endpoint=sb://…;SharedAccessKey=…  or  myns.servicebus.windows.net",
                 s.conn_input,
                 ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(36.0), style: input_style(mut v) },
                 { move text => Msg.SetConnInput { text } },

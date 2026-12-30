@@ -89,7 +89,7 @@ test "lists cloud entities via HTTP Atom feed using Client.Stub" {
         http.ClientStubCtrl.on_get("/$$Resources/Queues", 200, q_xml)
         http.ClientStubCtrl.on_get("/$$Resources/Topics", 200, t_xml)
         http.ClientStubCtrl.on_get("/events/Subscriptions", 200, s_xml)
-        let entities = list_cloud_entities(cfg, 1800000000)?
+        let entities = list_cloud_entities(cfg, "key")?
         assert entities.len() == 3
         assert entities[0].name == "orders"
         assert entities[0].dlq_count == 2
@@ -122,7 +122,7 @@ test "lists every page of a large namespace" {
         http.ClientStubCtrl.on(.Get, .Target { target: "/$$Resources/Queues?api-version=2021-05&$$skip=0&$$top=100" }, 200, queue_feed(0, 100))
         http.ClientStubCtrl.on(.Get, .Target { target: "/$$Resources/Queues?api-version=2021-05&$$skip=100&$$top=100" }, 200, queue_feed(100, 3))
         http.ClientStubCtrl.on_get("/$$Resources/Topics", 200, "<feed></feed>")
-        let entities = list_cloud_entities(cloud_config(""), 1800000000)?
+        let entities = list_cloud_entities(cloud_config(""), "key")?
         assert entities.len() == 103
         assert entities[102].path == "q102"
     }
@@ -131,11 +131,11 @@ test "lists every page of a large namespace" {
 test "a key for one entity lists that entity" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/$$Resources/Queues", 401, "")
-        let queue = list_cloud_entities(cloud_config("orders"), 1800000000)?
+        let queue = list_cloud_entities(cloud_config("orders"), "key")?
         assert queue.len() == 1
         assert queue[0].path == "orders"
         assert queue[0].duplicate_detection == .Unknown
-        let subscription = list_cloud_entities(cloud_config("events/Subscriptions/billing"), 1800000000)?
+        let subscription = list_cloud_entities(cloud_config("events/Subscriptions/billing"), "key")?
         assert subscription[0].kind == .Subscription
         assert subscription[0].parent_topic == "events"
         assert subscription[0].name == "billing"
@@ -146,7 +146,7 @@ test "a refused namespace key is reported" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/$$Resources/Queues", 401, "")
         let error = try {
-            let _ = list_cloud_entities(cloud_config(""), 1800000000)?
+            let _ = list_cloud_entities(cloud_config(""), "key")?
             ""
         } catch { e => "$e" }
         assert error.contains("401")
@@ -156,7 +156,7 @@ test "a refused namespace key is reported" {
 test "reads the message counts of one entity" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/orders", 200, "<entry><title>orders</title><content><QueueDescription><CountDetails><ActiveMessageCount>8</ActiveMessageCount><DeadLetterMessageCount>4</DeadLetterMessageCount></CountDetails></QueueDescription></content></entry>")
-        let counts = cloud_entity_counts(cloud_config(""), "orders", 1800000000)?
+        let counts = cloud_entity_counts(cloud_config(""), "orders", "key")?
         assert counts.active == 8
         assert counts.dead_letter == 4
     }
@@ -177,7 +177,7 @@ test "a request about one entity is signed for that entity" {
 test "the subscriptions part of a path may be in any case" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/$$Resources/Queues", 401, "")
-        let entity = list_cloud_entities(cloud_config("events/subscriptions/billing"), 1800000000)?[0].clone()
+        let entity = list_cloud_entities(cloud_config("events/subscriptions/billing"), "key")?[0].clone()
         assert entity.kind == .Subscription
         assert entity.name == "billing"
         assert sb_core.send_target("events/subscriptions/billing") == "events"

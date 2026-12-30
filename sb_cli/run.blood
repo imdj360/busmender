@@ -211,15 +211,3 @@ pub fn printable(s: str) -> str {
     }
     out
 }
-
-pub fn error_text(e: sb_core.SbError) -> str {
-    match e {
-        .InvalidConnectionString { reason } => "invalid connection string: $reason"
-        .EntityNotFound { path } => "there is no entity '$path'"
-        .MessageNotFound { seq } => "there is no message $seq"
-        .ReadOnlyViolation { action } => "not allowed while read-only: $action"
-        .AuthFailed { detail } => "access denied: $detail"
-        .Transport { detail } => "connection failed: $detail"
-        .Protocol { detail } | .XmlParse { detail } => "unexpected answer: $detail"
-    }
-}

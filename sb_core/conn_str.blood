@@ -4,12 +4,15 @@ namespace sb_core
 ///
 /// Supports standard cloud strings:
 /// `Endpoint=sb://myns.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=...`
-/// and local emulator strings with `UseDevelopmentEmulator=true`.
+/// and local emulator strings with `UseDevelopmentEmulator=true`. Just the address of a namespace,
+/// `myns.servicebus.windows.net` or `myns.servicebus.windows.net/orders`, signs in with Azure.
 pub fn parse_connection_string(raw: str) -> ConnectionConfig fails { SbError } {
     let trimmed = raw.trim()
     if trimmed.is_empty() {
         fail SbError.InvalidConnectionString { reason: "connection string is empty" }
     }
+
+    if !trimmed.contains("=") { return parse_namespace_address(trimmed)? }
 
     let endpoint: str = ""
     let key_name: str = ""
@@ -68,6 +71,41 @@ pub fn parse_connection_string(raw: str) -> ConnectionConfig fails { SbError } {
         shared_access_key: key_val
         entity_path
     }
+}
+
+const AZURE_DOMAIN: str = ".servicebus.windows.net"
+
+/// Accepts Azure's own domain only: whoever receives an Entra token can use it on every namespace
+/// that the user has access to.
+priv fn parse_namespace_address(raw: str) -> ConnectionConfig fails { SbError } {
+    let rest = raw.clone()
+    let lower = std.text.ascii_lower_str(raw)
+    for scheme in ["sb://", "https://"] {
+        if lower.starts_with(scheme) {
+            let s: view str = raw[scheme.len()..]
+            rest = s.to_owned()
+        }
+    }
+    let end = rest.find("/") catch { NotFound => rest.len() }
+    let host = std.text.ascii_lower_str(rest[0..end].clone())
+    let path = rest[end..].clone()
+    if !is_azure_namespace(host) {
+        fail SbError.InvalidConnectionString {
+            reason: "expected a connection string, or a namespace such as myns.servicebus.windows.net to sign in with Azure"
+        }
+    }
+    ConnectionConfig { mode: .AzureCloud, endpoint_host: host, uses_entra: true, entity_path: trim_entity_path(path) }
+}
+
+priv fn is_azure_namespace(host: str) -> bool {
+    if !host.ends_with(AZURE_DOMAIN) || host.len() == AZURE_DOMAIN.len() { return false }
+    let bytes = std.bytes.of_str(host)
+    for i in 0..(host.len() - AZURE_DOMAIN.len()) {
+        let c = bytes[i]
+        let allowed = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45
+        if !allowed { return false }
+    }
+    true
 }
 
 /// Extracts `(host, optional_port)` from `sb://host[:port]/` (also accepts `amqps://` / `amqp://`).

@@ -75,7 +75,7 @@ pub enum LiveResult {
 }
 
 /// Runs a job on the calling thread, which blocks until the network answers or times out.
-pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock } {
+pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, AccessTokens } {
     match job {
         .Read { request } => {
             provide { BrokerRead(request.config.clone()) } {
@@ -85,7 +85,7 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
         .Purge { batch } => {
             provide { BrokerWrite(batch.config.clone()) } {
                 let report = sb_core.ServiceBusWrite.purge_dlq(batch.entity, batch.max) catch {
-                    e => sb_core.PurgeReport { stopped: "$e" }
+                    e => sb_core.PurgeReport { stopped: sb_core.error_text(e) }
                 }
                 .Purge { batch: batch.clone(), report }
             }
@@ -96,7 +96,7 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
                     let report = run_write(write)?
                     .Write { write: write.clone(), error: "", report }
                 } catch {
-                    e => .Write { write: write.clone(), error: "$e", report: sb_core.ReplayReport {} }
+                    e => .Write { write: write.clone(), error: sb_core.error_text(e), report: sb_core.ReplayReport {} }
                 }
             }
         }
@@ -115,7 +115,7 @@ fn run_read(request: ReadRequest) -> ReadResult needs { sb_core.ServiceBusRead }
     if request.list_entities {
         let listed = sb_core.ServiceBusRead.list_entities() catch {
             e => {
-                out.error = "Failed to list entities: $e"
+                out.error = "Failed to list entities: ${sb_core.error_text(e)}"
                 return out
             }
         }
@@ -125,7 +125,7 @@ fn run_read(request: ReadRequest) -> ReadResult needs { sb_core.ServiceBusRead }
     if out.entity.is_empty() { return out }
     out.messages = sb_core.ServiceBusRead.peek(out.entity, request.sub_queue, request.from_seq, request.wanted) catch {
         e => {
-            out.error = "Could not peek ${out.entity}: $e"
+            out.error = "Could not peek ${out.entity}: ${sb_core.error_text(e)}"
             return out
         }
     }
@@ -156,7 +156,7 @@ priv fn run_write(w: LiveWrite) -> sb_core.ReplayReport needs { sb_core.ServiceB
 pub fn serve_live_jobs(
     jobs: std.sync.Channel<LiveJob>,
     results: std.sync.Channel<LiveResult>,
-) needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock } {
+) needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, AccessTokens } {
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed => break }
         let _ = results.try_send(run_live_job(job))

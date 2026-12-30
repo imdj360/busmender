@@ -6,7 +6,7 @@ const SLOW_BROKER_NS: u64 = 400_000_000
 test "the window keeps responding while a slow broker answers" {
     provide {
         std.tasks.PoolTasks, sb_client.AmqpNative, sb_testbroker.MockBrokerNative,
-        http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed,
+        http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused"),
     } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, sender_credit_delay_ms: SLOW_BROKER_MS })
         defer b.stop()

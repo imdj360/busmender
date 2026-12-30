@@ -86,7 +86,7 @@ test "peek reads more than two megabytes" {
 }
 
 test "a status under the other spelling and width is understood" {
-    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed } {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed, FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 2, require_tokens: true, alternate_status: true })
         defer b.stop()
         let cfg = broker_config(b)
@@ -97,7 +97,7 @@ test "a status under the other spelling and width is understood" {
 }
 
 test "a leading slash in a path does not break authorisation" {
-    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed } {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed, FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{ require_tokens: true })
         defer b.stop()
         let cfg = broker_config(b)

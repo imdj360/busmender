@@ -67,7 +67,7 @@ test "resend reports a rejected copy" {
 }
 
 test "resend from a subscription goes to its topic, authorised separately" {
-    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed } {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed, FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{ active_messages: 1, require_tokens: true })
         defer b.stop()
         let cfg = broker_config(b)

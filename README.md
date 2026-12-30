@@ -33,7 +33,17 @@ export SBX_CONNECTION_STRING="Endpoint=sb://<namespace>.servicebus.windows.net/;
 ./target/blood-sbx
 ```
 
-You can also paste a connection string into the Connect dialog. Give it a name there to save it in the macOS Keychain and open it later with one click. Or pass it with `--connection-string`. Other users of the same computer can see command-line arguments, so prefer the variable.
+To sign in with your Azure account instead of a key, use the address of the namespace. Blood SBX asks the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) for a token, so sign in with that first:
+
+```sh
+az login
+export SBX_CONNECTION_STRING="<namespace>.servicebus.windows.net"
+./target/blood-sbx
+```
+
+Your account needs the role "Azure Service Bus Data Owner" to list a namespace; being Owner of the subscription is not enough. With a smaller role, such as "Azure Service Bus Data Receiver", open one entity: `<namespace>.servicebus.windows.net/orders`. Tokens stay in memory, and saving the connection stores only the address.
+
+You can also paste a connection string or an address into the Connect dialog. Give it a name there to save it in the macOS Keychain and open it later with one click. Or pass it with `--connection-string`. Other users of the same computer can see command-line arguments, so prefer the variable.
 
 Azure connections start read-only. Add `--read-only` to start the emulator that way too.
 
@@ -81,7 +91,7 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 ## What isn't built yet
 
 - Replaying a message that is not among the first 500 dead letters
-- Microsoft Entra sign-in
+- Microsoft Entra sign-in without the Azure CLI, and for Azure Government or Azure China
 - Windows and Linux builds, and a ready-made download
 
 ## What Blood made easier
@@ -115,7 +125,8 @@ Add a call that sends a message to that function, and it no longer compiles. Pac
 ## Before you use it on real data
 
 - It has been tested against Microsoft's emulator and a small test broker, but not yet against a live Azure namespace.
-- Blood's own TLS package is unaudited, and the app uses it to list entities over HTTPS. AMQP connections use OpenSSL through Proton, and both check the server's certificate.
+- Entra sign-in has only been tested with made-up tokens against the test broker, as the emulator does not support it.
+- Blood's own TLS package is unaudited, and the app uses it to list entities over HTTPS. That includes sending your key's signature or your Entra token, and an Entra token works for every Service Bus your account can use. AMQP connections use OpenSSL through Proton, and both check the server's certificate.
 - To find dead letters, replay locks the ones ahead of them, up to 500, and then releases those it did not replay. In a long queue, they can take until their locks expire to become available to other receivers.
 
 - A saved connection string includes its key. macOS lets the build that saved it read it, and may ask for your permission after you rebuild the app.

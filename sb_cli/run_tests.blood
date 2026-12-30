@@ -107,7 +107,7 @@ test "a message cannot control the terminal" {
 test "peek reads a real AMQP connection" {
     provide {
         std.tasks.PoolTasks, sb_client.AmqpNative, sb_testbroker.MockBrokerNative,
-        http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed,
+        http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused"),
     } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
         defer b.stop()

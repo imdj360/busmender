@@ -1,0 +1,82 @@
+namespace sb_client
+
+/// The resource name that Azure Service Bus tokens are issued for, whatever the namespace.
+const TOKEN_RESOURCE: str = "https://servicebus.azure.net"
+/// A cached token is replaced when it is valid for less than this.
+const TOKEN_MARGIN_SECS: u64 = 120
+/// An app opened from the Finder does not have Homebrew's folders on its PATH.
+const AZ_PROGRAMS: [str; 3] = ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az"]
+const AZ_TIMEOUT_NS: u64 = 30_000_000_000
+const MAX_AZ_MESSAGE: u64 = 300
+
+/// Tokens of the Azure account that the user is signed in with.
+pub shareable service AccessTokens {
+    fn token() -> str fails { sb_core.SbError }
+}
+
+struct CachedToken {
+    value: str = ""
+    expires_unix_sec: u64 = 0
+}
+
+/// Asks the Azure CLI, and keeps the token in memory until shortly before it expires.
+pub layer AzureCli: AccessTokens needs { std.sys.Process, std.sys.Clock } {
+    let cache: std.sync.Shared<std.sync.Mutex<CachedToken>> = std.sync.Shared.new_mutex<CachedToken>(CachedToken {})
+
+    fn token() -> str fails { sb_core.SbError } {
+        let cached = std.sync.Shared.with_mutex<CachedToken, CachedToken>(cache, |mut c: CachedToken| { c.clone() })
+        if cached.expires_unix_sec > unix_now_secs() + TOKEN_MARGIN_SECS { return cached.value }
+        let fresh = ask_azure_cli()?
+        std.sync.Shared.with_mutex<CachedToken, ()>(cache, |mut c: CachedToken| { c = fresh.clone() })
+        fresh.value
+    }
+}
+
+/// Always the same token, for tests.
+pub layer FixedToken(value: str): AccessTokens {
+    fn token() -> str fails { sb_core.SbError } { value.clone() }
+}
+
+priv fn ask_azure_cli() -> CachedToken needs { std.sys.Process } fails { sb_core.SbError } {
+    for program in AZ_PROGRAMS {
+        let out = std.sys.Process.run_status(std.sys.Command {
+            program: program.clone()
+            args: ["account", "get-access-token", "--resource", TOKEN_RESOURCE, "--only-show-errors", "--output", "json"]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: AZ_TIMEOUT_NS
+        }) catch {
+            std.sys.IoError { kind, .. } if kind == .NotFound => continue
+            std.sys.IoError { kind, .. } => fail sb_core.SbError.AuthFailed { detail: "could not run the Azure CLI: $kind" }
+        }
+        if out.status != (.Code { code: 0 }) {
+            fail sb_core.SbError.AuthFailed { detail: "the Azure CLI gave no token: ${first_line(out.stderr)}" }
+        }
+        return read_token(out.stdout)?
+    }
+    fail sb_core.SbError.AuthFailed { detail: "signing in with Azure needs the Azure CLI. Install it, run 'az login', then try again." }
+}
+
+/// Never repeats the answer in an error, as it holds the token.
+priv fn read_token(json: str) -> CachedToken fails { sb_core.SbError } {
+    let bytes = std.bytes.of_str(json)
+    let found = try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        // Azure CLI versions before 2.54 leave out `expires_on`; their tokens are not cached.
+        CachedToken { value: root.str_or("accessToken", "")?, expires_unix_sec: root.u64_or("expires_on", 0)? }
+    } catch { std.json.Bad { .. } => CachedToken {} }
+    if found.value.is_empty() {
+        fail sb_core.SbError.AuthFailed { detail: "the Azure CLI's answer could not be read" }
+    }
+    found
+}
+
+priv fn first_line(text: str) -> str {
+    let line = text.trim().split("\n")[0].trim()
+    if line.starts_with("ERROR: ") { line = line["ERROR: ".len()..].clone() }
+    let end = if line.len() > MAX_AZ_MESSAGE { MAX_AZ_MESSAGE } else { line.len() }
+    while end < line.len() && !line.is_char_boundary(end) { end -= 1 }
+    let shown: view str = line[0..end]
+    if shown.len() == 0 { "it did not say why" } else { shown.to_owned() }
+}

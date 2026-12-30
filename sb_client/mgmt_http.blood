@@ -6,21 +6,20 @@ const PAGE_SIZE: u64 = 100
 const MAX_PAGES: u64 = 200
 
 /// Lists all queues, topics, and subscriptions for an Azure Service Bus Cloud namespace
-/// using the Atom XML Management API over HTTPS and `sb_core.build_sas_token`. A key that only
-/// covers `cfg.entity_path` may not list anything, so it yields that entity alone.
+/// using the Atom XML Management API over HTTPS. A key or account that may only use
+/// `cfg.entity_path` cannot list anything, so it yields that entity alone.
 pub fn list_cloud_entities(
     cfg: sb_core.ConnectionConfig,
-    expiry_unix_sec: u64,
+    authorization: str,
 ) -> Vec<sb_core.EntityInfo> needs { http.Client } fails { sb_core.SbError } {
-    let sas = entity_sas(cfg, "", expiry_unix_sec)
-    let queues = fetch_pages(cfg, "$$Resources/Queues", .Queue, "", sas) catch {
+    let queues = fetch_pages(cfg, "$$Resources/Queues", .Queue, "", authorization) catch {
         sb_core.SbError.AuthFailed { .. } if !cfg.entity_path.is_empty() => return [unlisted_entity(cfg.entity_path)]
         e => fail e
     }
     let out = queues
-    for t in fetch_pages(cfg, "$$Resources/Topics", .Topic, "", sas)? {
+    for t in fetch_pages(cfg, "$$Resources/Topics", .Topic, "", authorization)? {
         out.push(t.clone())
-        for sub in fetch_pages(cfg, "${t.name}/Subscriptions", .Subscription, t.name, sas)? {
+        for sub in fetch_pages(cfg, "${t.name}/Subscriptions", .Subscription, t.name, authorization)? {
             out.push(sub.clone())
         }
     }
@@ -31,9 +30,9 @@ pub fn list_cloud_entities(
 pub fn cloud_entity_counts(
     cfg: sb_core.ConnectionConfig,
     path: str,
-    expiry_unix_sec: u64,
+    authorization: str,
 ) -> sb_core.EntityCounts needs { http.Client } fails { sb_core.SbError } {
-    let xml = fetch_atom("https://${cfg.endpoint_host}/$path?api-version=2021-05", entity_sas(cfg, path, expiry_unix_sec))?
+    let xml = fetch_atom("https://${cfg.endpoint_host}/$path?api-version=2021-05", authorization)?
     let found = sb_core.parse_atom_entities(xml, .Queue, "")?
     if found.is_empty() { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
     sb_core.EntityCounts { active: found[0].active_count, dead_letter: found[0].dlq_count, scheduled: found[0].scheduled_count }
@@ -60,23 +59,23 @@ priv fn fetch_pages(
     resource: str,
     kind: sb_core.EntityKind,
     parent_topic: str,
-    sas_token: str,
+    authorization: str,
 ) -> Vec<sb_core.EntityInfo> needs { http.Client } fails { sb_core.SbError } {
     let out: Vec<sb_core.EntityInfo> = []
     for page in 0..MAX_PAGES {
         let url = "https://${cfg.endpoint_host}/$resource?api-version=2021-05&$$skip=${page * PAGE_SIZE}&$$top=$PAGE_SIZE"
-        let entities = sb_core.parse_atom_entities(fetch_atom(url, sas_token)?, kind, parent_topic)?
+        let entities = sb_core.parse_atom_entities(fetch_atom(url, authorization)?, kind, parent_topic)?
         for e in entities { out.push(e.clone()) }
         if entities.len() < PAGE_SIZE { break }
     }
     out
 }
 
-priv fn fetch_atom(url: str, sas_token: str) -> str needs { http.Client } fails { sb_core.SbError } {
+priv fn fetch_atom(url: str, authorization: str) -> str needs { http.Client } fails { sb_core.SbError } {
     let req = http.ClientRequest.get(url)
         .with_timeout(http.ClientTimeout { total_ms: 15_000 })
         .with_max_response_bytes(4 * 1024 * 1024)
-        .with_header("Authorization", sas_token) catch {
+        .with_header("Authorization", authorization) catch {
             e => fail sb_core.SbError.Protocol { detail: "invalid Authorization header: $e" }
         }
     let resp = http.Client.execute(req) catch {
