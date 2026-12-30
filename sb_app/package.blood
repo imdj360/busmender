@@ -2,6 +2,7 @@ Package {
     name: "sb_app"
     version: "0.1.0"
     entry: "sb_app.main"
+    ffi: Ffi {}
     deps: [
         Dep { name: "sb_core" }
         Dep { name: "sb_client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }

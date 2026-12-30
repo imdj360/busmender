@@ -25,6 +25,7 @@
 #include <proton/terminus.h>
 #include <proton/transport.h>
 #include <proton/version.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -221,6 +222,7 @@ static int connect_tcp_timeout(const char *host, uint16_t port, uint32_t timeout
 
     int fd = -1;
     int last_errno = ECONNREFUSED;
+    int64_t deadline = now_ms() + (int64_t)(timeout_ms > 0 ? timeout_ms : 5000);
     for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
         int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (s < 0) {
@@ -244,7 +246,8 @@ static int connect_tcp_timeout(const char *host, uint16_t port, uint32_t timeout
             pfd.fd = s;
             pfd.events = POLLOUT;
             pfd.revents = 0;
-            int pr = poll(&pfd, 1, (int)(timeout_ms > 0 ? timeout_ms : 5000));
+            int64_t left = deadline - now_ms();
+            int pr = poll(&pfd, 1, left > 0 ? (int)left : 0);
             if (pr > 0) {
                 int so_err = 0;
                 socklen_t sl = sizeof(so_err);
@@ -282,6 +285,39 @@ typedef struct {
     char err[512];
 } sb_amqp_ctx;
 
+static const char *sb_ca_bundle(void) {
+    static const char *const paths[] = {
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/opt/homebrew/etc/ca-certificates/cert.pem",
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        if (access(paths[i], R_OK) == 0) return paths[i];
+    }
+    return NULL;
+}
+
+static int sb_ctx_start_tls(sb_amqp_ctx *ctx, const char *host, char *err, size_t err_cap) {
+    const char *ca = sb_ca_bundle();
+    if (!ca) {
+        snprintf(err, err_cap, "no CA certificates found on this computer, so the server cannot be verified");
+        return -1;
+    }
+    ctx->ssl_domain = pn_ssl_domain(PN_SSL_MODE_CLIENT);
+    if (!ctx->ssl_domain ||
+        pn_ssl_domain_set_trusted_ca_db(ctx->ssl_domain, ca) != 0 ||
+        pn_ssl_domain_set_peer_authentication(ctx->ssl_domain, PN_SSL_VERIFY_PEER_NAME, ca) != 0) {
+        snprintf(err, err_cap, "could not set up TLS verification with %s", ca);
+        return -1;
+    }
+    pn_ssl_t *ssl = pn_ssl(ctx->driver.transport);
+    if (!ssl || pn_ssl_init(ssl, ctx->ssl_domain, NULL) != 0 || pn_ssl_set_peer_hostname(ssl, host) != 0) {
+        snprintf(err, err_cap, "TLS initialization failed");
+        return -1;
+    }
+    return 0;
+}
+
 static int sb_ctx_open(
     sb_amqp_ctx *ctx,
     const char *host,
@@ -316,40 +352,13 @@ static int sb_ctx_open(
     pn_sasl_t *sasl = pn_sasl(transport);
     pn_sasl_allowed_mechs(sasl, "ANONYMOUS");
 
-    if (use_tls) {
-        ctx->ssl_domain = pn_ssl_domain(PN_SSL_MODE_CLIENT);
-        if (!ctx->ssl_domain) {
-            snprintf(err, err_cap, "pn_ssl_domain allocation failed");
-            pn_connection_driver_destroy(&ctx->driver);
-            close(ctx->fd);
-            ctx->fd = -1;
-            return -1;
-        }
-        // Try standard system CA bundle on macOS / Linux.
-        const char *ca_paths[] = {
-            "/etc/ssl/cert.pem",
-            "/etc/ssl/certs/ca-certificates.crt",
-            "/opt/homebrew/etc/openssl@3/cert.pem",
-            NULL
-        };
-        for (int i = 0; ca_paths[i] != NULL; i++) {
-            if (access(ca_paths[i], R_OK) == 0) {
-                pn_ssl_domain_set_trusted_ca_db(ctx->ssl_domain, ca_paths[i]);
-                pn_ssl_domain_set_peer_authentication(ctx->ssl_domain, PN_SSL_VERIFY_PEER_NAME, ca_paths[i]);
-                break;
-            }
-        }
-        pn_ssl_t *ssl = pn_ssl(transport);
-        if (pn_ssl_init(ssl, ctx->ssl_domain, NULL) != 0) {
-            snprintf(err, err_cap, "TLS initialization failed");
-            pn_ssl_domain_free(ctx->ssl_domain);
-            ctx->ssl_domain = NULL;
-            pn_connection_driver_destroy(&ctx->driver);
-            close(ctx->fd);
-            ctx->fd = -1;
-            return -1;
-        }
-        pn_ssl_set_peer_hostname(ssl, host);
+    if (use_tls && sb_ctx_start_tls(ctx, host, err, err_cap) != 0) {
+        pn_connection_driver_destroy(&ctx->driver);
+        if (ctx->ssl_domain) pn_ssl_domain_free(ctx->ssl_domain);
+        ctx->ssl_domain = NULL;
+        close(ctx->fd);
+        ctx->fd = -1;
+        return -1;
     }
 
     pn_connection_open(conn);
@@ -549,13 +558,64 @@ static pn_bytes_t sb_recv_delivery_bytes(pn_delivery_t *dlv, size_t *out_len) {
     return res;
 }
 
+// ── Management and CBS responses ──────────────────────────────────────────────
+
+static bool sb_bytes_eq(pn_bytes_t b, const char *s) {
+    return b.size == strlen(s) && memcmp(b.start, s, b.size) == 0;
+}
+
+static bool sb_next_map_entry(pn_data_t *d, pn_bytes_t *key) {
+    while (pn_data_next(d)) {
+        pn_type_t t = pn_data_type(d);
+        bool named = t == PN_SYMBOL || t == PN_STRING;
+        if (named) *key = (t == PN_SYMBOL) ? pn_data_get_symbol(d) : pn_data_get_string(d);
+        if (!pn_data_next(d)) return false;
+        if (named) return true;
+    }
+    return false;
+}
+
+static int64_t sb_get_integer(pn_data_t *d) {
+    switch (pn_data_type(d)) {
+        case PN_INT: return pn_data_get_int(d);
+        case PN_UINT: return pn_data_get_uint(d);
+        case PN_LONG: return pn_data_get_long(d);
+        case PN_ULONG: return (int64_t)pn_data_get_ulong(d);
+        case PN_SHORT: return pn_data_get_short(d);
+        case PN_USHORT: return pn_data_get_ushort(d);
+        default: return 0;
+    }
+}
+
+// `$cbs` and `$management` spell the key differently.
+static int64_t sb_response_status(pn_message_t *resp) {
+    int64_t status = 0;
+    pn_data_t *p = pn_message_properties(resp);
+    pn_data_rewind(p);
+    if (pn_data_next(p) && pn_data_type(p) == PN_MAP) {
+        pn_bytes_t key;
+        pn_data_enter(p);
+        while (sb_next_map_entry(p, &key)) {
+            if (sb_bytes_eq(key, "statusCode") || sb_bytes_eq(key, "status-code")) status = sb_get_integer(p);
+        }
+        pn_data_exit(p);
+    }
+    return status;
+}
+
+// Operations run on several threads, so the process ID alone does not tell replies apart.
+static void sb_reply_address(char *out, size_t cap, const char *kind) {
+    static atomic_uint_fast64_t next = 1;
+    snprintf(out, cap, "%s-reply-%ld-%llu", kind, (long)getpid(), (unsigned long long)atomic_fetch_add(&next, 1));
+}
+
 // Performs CBS put-token on an already-open session (if sas_token is non-empty).
 // `label` keeps link names unique when one session authorises several entities.
 static int sb_cbs_auth(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *label, const char *host, const char *entity_path, const char *sas_token) {
     if (!sas_token || sas_token[0] == '\0') return 0;
 
     char reply_addr[128];
-    snprintf(reply_addr, sizeof(reply_addr), "cbs-reply-%s-%ld", label, (long)getpid());
+    sb_reply_address(reply_addr, sizeof(reply_addr), "cbs");
     char tx_name[64], rx_name[64];
     snprintf(tx_name, sizeof(tx_name), "cbs-sender-%s", label);
     snprintf(rx_name, sizeof(rx_name), "cbs-receiver-%s", label);
@@ -614,25 +674,7 @@ static int sb_cbs_auth(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *label, c
                         int rc = pn_message_decode(resp, raw.start, blen);
                         free((void *)raw.start);
                         if (rc == 0) {
-                            int64_t status_code = 0;
-                            pn_data_t *props = pn_message_properties(resp);
-                            pn_data_rewind(props);
-                            if (pn_data_next(props) && pn_data_type(props) == PN_MAP) {
-                                pn_data_enter(props);
-                                while (pn_data_next(props)) {
-                                    if (pn_data_type(props) == PN_STRING) {
-                                        pn_bytes_t k = pn_data_get_string(props);
-                                        if (pn_data_next(props)) {
-                                            if (k.size == 11 && strncmp(k.start, "status-code", 11) == 0) {
-                                                status_code = pn_data_get_int(props);
-                                            }
-                                        }
-                                    } else {
-                                        pn_data_next(props);
-                                    }
-                                }
-                                pn_data_exit(props);
-                            }
+                            int64_t status_code = sb_response_status(resp);
                             pn_message_free(resp);
                             if (status_code >= 200 && status_code < 300) {
                                 authed = true;
@@ -658,10 +700,6 @@ static int sb_cbs_auth(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *label, c
 }
 
 // ── Serialize a decoded pn_message_t to a JSON object ─────────────────────────
-
-static bool sb_bytes_eq(pn_bytes_t b, const char *s) {
-    return b.size == strlen(s) && memcmp(b.start, s, b.size) == 0;
-}
 
 static void sb_format_utc(char *out, size_t cap, int64_t ms) {
     time_t secs = (time_t)(ms / 1000);
@@ -871,17 +909,6 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
 
 // ── Dead-letter replay ────────────────────────────────────────────────────────
 
-static bool sb_next_map_entry(pn_data_t *d, pn_bytes_t *key) {
-    while (pn_data_next(d)) {
-        pn_type_t t = pn_data_type(d);
-        bool named = t == PN_SYMBOL || t == PN_STRING;
-        if (named) *key = (t == PN_SYMBOL) ? pn_data_get_symbol(d) : pn_data_get_string(d);
-        if (!pn_data_next(d)) return false;
-        if (named) return true;
-    }
-    return false;
-}
-
 static uint64_t sb_message_sequence(pn_message_t *msg) {
     uint64_t seq = 0;
     pn_data_t *ann = pn_message_annotations(msg);
@@ -975,7 +1002,9 @@ static int sb_prepare_replay(pn_message_t *msg, const sb_override *ovr) {
     return pn_data_put_binary(pn_message_body(msg), pn_bytes(ovr->body_len, ovr->body ? ovr->body : ""));
 }
 
-enum { SB_REPLAY_CREDIT = 50 };
+// Every scanned message stays locked until the replay ends, so the scan must not cover a whole
+// large queue.
+enum { SB_REPLAY_CREDIT = 50, SB_REPLAY_MAX_SCAN = 500 };
 
 typedef struct {
     pn_link_t *rx;
@@ -1003,8 +1032,8 @@ static void sb_replay_scan(sb_amqp_ctx *ctx, sb_replay *r, pn_delivery_t *dlv) {
     size_t len = 0;
     pn_bytes_t raw = sb_recv_delivery_bytes(dlv, &len);
     pn_link_advance(r->rx);
-    pn_link_flow(r->rx, 1);
     r->scanned++;
+    if (r->scanned + SB_REPLAY_CREDIT <= SB_REPLAY_MAX_SCAN) pn_link_flow(r->rx, 1);
     r->last_arrival_ms = now_ms();
     if (!raw.start) return;
 
@@ -1013,6 +1042,11 @@ static void sb_replay_scan(sb_amqp_ctx *ctx, sb_replay *r, pn_delivery_t *dlv) {
     free((void *)raw.start);
     if (!match) {
         pn_message_free(msg);
+        if (r->scanned >= SB_REPLAY_MAX_SCAN) {
+            snprintf(ctx->err, sizeof(ctx->err), "message #%llu is not among the first %d available dead-letter messages",
+                     (unsigned long long)r->target_seq, SB_REPLAY_MAX_SCAN);
+            ctx->failed = true;
+        }
         return;
     }
     r->original = dlv;
@@ -1050,13 +1084,57 @@ static void sb_replay_on_event(sb_amqp_ctx *ctx, sb_replay *r, pn_event_t *ev) {
     }
 }
 
-static void sb_replay_release_locks(sb_replay *r) {
+enum { SB_DRAIN_WAIT_MS = 2000, SB_RELEASE_WAIT_MS = 5000 };
+
+static bool sb_replay_must_release(const sb_replay *r, pn_delivery_t *d) {
+    return !pn_delivery_partial(d) && (d != r->original || !r->copy_accepted);
+}
+
+// Settles the releases that the broker has confirmed and returns how many it has not.
+static uint32_t sb_replay_settle_released(sb_replay *r) {
+    uint32_t waiting = 0;
     pn_delivery_t *next = NULL;
     for (pn_delivery_t *d = pn_unsettled_head(r->rx); d != NULL; d = next) {
         next = pn_unsettled_next(d);
-        if (d != r->original || !r->copy_accepted) pn_delivery_update(d, PN_RELEASED);
-        pn_delivery_settle(d);
+        if (!sb_replay_must_release(r, d)) continue;
+        if (pn_delivery_settled(d) || pn_delivery_remote_state(d) != 0) pn_delivery_settle(d);
+        else waiting++;
     }
+    return waiting;
+}
+
+// Handles one round of input. Returns false once the connection or the time limit is gone.
+static bool sb_replay_wind_down(sb_amqp_ctx *ctx, sb_replay *r) {
+    if (sb_ctx_pump(ctx) != 0) return false;
+    pn_event_t *ev;
+    while ((ev = pn_connection_driver_next_event(&ctx->driver)) != NULL) {
+        if (sb_check_remote_error(ctx, ev)) return false;
+        if (pn_event_type(ev) != PN_DELIVERY || pn_event_link(ev) != r->rx) continue;
+        pn_delivery_t *d = pn_event_delivery(ev);
+        if (d == pn_link_current(r->rx) && !pn_delivery_partial(d)) pn_link_advance(r->rx);
+    }
+    return true;
+}
+
+// Unlocks every scanned message. The order matters: while the broker may still send, it hands
+// released messages straight back, and it drops releases it has not handled when the connection
+// ends. Either would leave messages locked until their locks expire.
+static void sb_replay_release_locks(sb_amqp_ctx *ctx, sb_replay *r) {
+    char cause[sizeof(ctx->err)];
+    memcpy(cause, ctx->err, sizeof(cause));
+    ctx->failed = false;
+
+    pn_link_drain(r->rx, 0);
+    ctx->deadline_ms = now_ms() + SB_DRAIN_WAIT_MS;
+    while (pn_link_credit(r->rx) > 0 && sb_replay_wind_down(ctx, r)) {}
+
+    for (pn_delivery_t *d = pn_unsettled_head(r->rx); d != NULL; d = pn_unsettled_next(d)) {
+        if (sb_replay_must_release(r, d)) pn_delivery_update(d, PN_RELEASED);
+    }
+    ctx->failed = false;
+    ctx->deadline_ms = now_ms() + SB_RELEASE_WAIT_MS;
+    while (sb_replay_settle_released(r) > 0 && sb_replay_wind_down(ctx, r)) {}
+    memcpy(ctx->err, cause, sizeof(cause));
 }
 
 // ── Peek and send building blocks ─────────────────────────────────────────────
@@ -1086,21 +1164,6 @@ static int sb_send_peek_request(pn_link_t *tx, const char *reply_addr, uint64_t 
     int rc = sb_send_message_on_link(tx, req, "pk1");
     pn_message_free(req);
     return rc;
-}
-
-static int32_t sb_mgmt_status(pn_message_t *resp) {
-    int32_t status = 0;
-    pn_data_t *p = pn_message_properties(resp);
-    pn_data_rewind(p);
-    if (pn_data_next(p) && pn_data_type(p) == PN_MAP) {
-        pn_bytes_t key;
-        pn_data_enter(p);
-        while (sb_next_map_entry(p, &key)) {
-            if (sb_bytes_eq(key, "statusCode")) status = pn_data_get_int(p);
-        }
-        pn_data_exit(p);
-    }
-    return status;
 }
 
 static void sb_each_peeked_message(pn_data_t *d, sb_message_fn on_message, void *user) {
@@ -1136,7 +1199,7 @@ static int sb_peek_messages(
     char mgmt_addr[512];
     snprintf(mgmt_addr, sizeof(mgmt_addr), "%s%s/$management", entity_path, is_dlq ? "/$DeadLetterQueue" : "");
     char reply_addr[128];
-    snprintf(reply_addr, sizeof(reply_addr), "mgmt-reply-%ld", (long)getpid());
+    sb_reply_address(reply_addr, sizeof(reply_addr), "mgmt");
 
     pn_link_t *tx = pn_sender(ssn, "mgmt-tx");
     pn_terminus_set_address(pn_link_target(tx), mgmt_addr);
@@ -1176,12 +1239,12 @@ static int sb_peek_messages(
             if (!raw.start || pn_message_decode(resp, raw.start, len) != 0) {
                 snprintf(ctx->err, sizeof(ctx->err), "failed to decode peek response");
             } else {
-                int32_t status = sb_mgmt_status(resp);
+                int64_t status = sb_response_status(resp);
                 if (status >= 200 && status < 300) {
                     if (status != 204) sb_each_peeked_message(pn_message_body(resp), on_message, user);
                     rc = 0;
                 } else {
-                    snprintf(ctx->err, sizeof(ctx->err), "peek management call returned status %d", status);
+                    snprintf(ctx->err, sizeof(ctx->err), "peek management call returned status %lld", (long long)status);
                 }
             }
             pn_message_free(resp);
@@ -1264,11 +1327,10 @@ int32_t sb_amqp_probe(uint8_t *out_buf, size_t out_cap, uint32_t *out_len) {
 
 int32_t sb_amqp_peek(
     const char *host, uint16_t port, int32_t use_tls,
-    const char *sas_token, const char *sas_key_name, const char *sas_key_value,
+    const char *sas_token,
     const char *entity_path, int32_t is_dlq, uint64_t from_seq, uint32_t max_count,
     uint32_t timeout_ms, uint8_t *out_buf, size_t out_cap, uint32_t *out_len
 ) {
-    (void)sas_key_name; (void)sas_key_value;
     if (!host || !entity_path || !out_buf || !out_len) {
         return write_err(out_buf, out_cap, out_len, "invalid arguments to sb_amqp_peek");
     }
@@ -1313,13 +1375,12 @@ int32_t sb_amqp_peek(
 
 int32_t sb_amqp_send(
     const char *host, uint16_t port, int32_t use_tls,
-    const char *sas_token, const char *sas_key_name, const char *sas_key_value,
+    const char *sas_token,
     const char *entity_path, const char *message_id, const char *correlation_id,
     const char *session_id, const char *content_type, const char *body,
-    size_t body_len, const char *props_json, uint32_t timeout_ms,
+    size_t body_len, uint32_t timeout_ms,
     uint8_t *err_buf, size_t err_cap, uint32_t *err_len
 ) {
-    (void)sas_key_name; (void)sas_key_value; (void)props_json;
     if (!host || !entity_path || !err_buf || !err_len) {
         return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_send");
     }
@@ -1413,16 +1474,15 @@ int32_t sb_amqp_resend(
 
 int32_t sb_amqp_replay_dlq(
     const char *host, uint16_t port, int32_t use_tls,
-    const char *sas_token, const char *sas_key_name, const char *sas_key_value,
+    const char *sas_token,
     const char *entity_path, const char *target_path, const char *target_sas_token,
     uint64_t target_seq, int32_t has_override,
     const char *override_message_id, const char *override_correlation_id,
     const char *override_session_id, const char *override_content_type,
     const char *override_body, size_t override_body_len, int32_t override_keep_body,
-    const char *override_props_json, uint32_t timeout_ms,
+    uint32_t timeout_ms,
     uint8_t *err_buf, size_t err_cap, uint32_t *err_len
 ) {
-    (void)sas_key_name; (void)sas_key_value; (void)override_props_json;
     if (!host || !entity_path || !target_path || !err_buf || !err_len) {
         return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_replay_dlq");
     }
@@ -1492,7 +1552,7 @@ int32_t sb_amqp_replay_dlq(
         sb_ctx_pump(&ctx);
     }
 
-    sb_replay_release_locks(&r);
+    sb_replay_release_locks(&ctx, &r);
     pn_message_free(r.copy);
     sb_ctx_close(&ctx);
     if (r.done) {

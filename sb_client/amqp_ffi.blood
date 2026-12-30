@@ -1,14 +1,13 @@
 namespace sb_client
 
-extern service AmqpNative {
+/// Safe to call from several threads: every call opens and closes its own connection.
+shareable extern service AmqpNative {
     fn probe(mut out_buf: [u8], mut out_len: u32) -> i32 = "sb_amqp_probe"
     fn peek(
         host: std.ffi.CStr,
         port: u16,
         use_tls: i32,
         sas_token: std.ffi.CStr,
-        sas_key_name: std.ffi.CStr,
-        sas_key_value: std.ffi.CStr,
         entity_path: std.ffi.CStr,
         is_dlq: i32,
         from_seq: u64,
@@ -22,15 +21,12 @@ extern service AmqpNative {
         port: u16,
         use_tls: i32,
         sas_token: std.ffi.CStr,
-        sas_key_name: std.ffi.CStr,
-        sas_key_value: std.ffi.CStr,
         entity_path: std.ffi.CStr,
         message_id: std.ffi.CStr,
         correlation_id: std.ffi.CStr,
         session_id: std.ffi.CStr,
         content_type: std.ffi.CStr,
         body: [u8],
-        props_json: std.ffi.CStr,
         timeout_ms: u32,
         mut err_buf: [u8],
         mut err_len: u32,
@@ -59,8 +55,6 @@ extern service AmqpNative {
         port: u16,
         use_tls: i32,
         sas_token: std.ffi.CStr,
-        sas_key_name: std.ffi.CStr,
-        sas_key_value: std.ffi.CStr,
         entity_path: std.ffi.CStr,
         target_path: std.ffi.CStr,
         target_sas_token: std.ffi.CStr,
@@ -72,7 +66,6 @@ extern service AmqpNative {
         override_content_type: std.ffi.CStr,
         override_body: [u8],
         override_keep_body: i32,
-        override_props_json: std.ffi.CStr,
         timeout_ms: u32,
         mut err_buf: [u8],
         mut err_len: u32,
@@ -91,8 +84,14 @@ pub fn probe_proton() -> str needs { AmqpNative } {
 }
 
 const PEEK_BUFFER_START: u64 = 2 * 1024 * 1024
+const PEEK_BUFFER_MAX: u64 = 64 * 1024 * 1024
 const PEEK_ATTEMPTS: u64 = 4
 const BUFFER_TOO_SMALL: i32 = -2
+
+/// Buffer size for `wanted` bytes, with room for messages that arrive meanwhile.
+fn peek_capacity(wanted: u64) -> Option<u64> {
+    if wanted > PEEK_BUFFER_MAX { .None } else { .Some(wanted + PEEK_BUFFER_START) }
+}
 
 /// Non-destructively peeks messages from an Azure Service Bus queue, topic subscription,
 /// or dead-letter queue over AMQP 1.0 (`$management` `com.microsoft:peek-message`).
@@ -116,18 +115,19 @@ pub fn amqp_peek(
         let rc = provide { std.mem.Arena } {
             let c_host = cstr(cfg.endpoint_host)?
             let c_sas = cstr(sas_token)?
-            let c_skn = cstr(cfg.shared_access_key_name)?
-            let c_skv = cstr(cfg.shared_access_key)?
             let c_ent = cstr(entity_path)?
             AmqpNative.peek(
                 c_host, cfg.port, use_tls,
-                c_sas, c_skn, c_skv, c_ent,
+                c_sas, c_ent,
                 is_dlq, from_seq, max_count, timeout_ms,
                 mut buf.items.slice_mut(0, buf.len()), mut out_len,
             )
         }
         if rc == BUFFER_TOO_SMALL {
-            capacity = out_len.to_u64() + PEEK_BUFFER_START
+            let .Some(larger) = peek_capacity(out_len.to_u64()) else {
+                fail sb_core.SbError.Transport { detail: "these messages take up ${out_len / 1_048_576} MiB, more than can be shown at once" }
+            }
+            capacity = larger
             continue
         }
 
@@ -156,19 +156,16 @@ pub fn amqp_send(
     let rc = provide { std.mem.Arena } {
         let c_host = cstr(cfg.endpoint_host)?
         let c_sas = cstr(sas_token)?
-        let c_skn = cstr(cfg.shared_access_key_name)?
-        let c_skv = cstr(cfg.shared_access_key)?
         let c_ent = cstr(entity_path)?
         let c_mid = cstr(draft.message_id)?
         let c_cid = cstr(draft.correlation_id)?
         let c_sid = cstr(draft.session_id)?
         let c_ct = cstr(draft.content_type)?
-        let c_props = cstr("[]")?
         AmqpNative.send(
             c_host, cfg.port, use_tls,
-            c_sas, c_skn, c_skv, c_ent,
+            c_sas, c_ent,
             c_mid, c_cid, c_sid, c_ct,
-            body_bytes.view_of(), c_props, timeout_ms,
+            body_bytes.view_of(), timeout_ms,
             mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
         )
     }
@@ -247,8 +244,6 @@ pub fn amqp_replay_dlq(
     let rc = provide { std.mem.Arena } {
         let c_host = cstr(cfg.endpoint_host)?
         let c_sas = cstr(sas_token)?
-        let c_skn = cstr(cfg.shared_access_key_name)?
-        let c_skv = cstr(cfg.shared_access_key)?
         let c_ent = cstr(entity_path)?
         let c_target = cstr(target_path)?
         let c_target_sas = cstr(target_sas_token)?
@@ -256,13 +251,12 @@ pub fn amqp_replay_dlq(
         let c_cid = cstr(d.correlation_id)?
         let c_sid = cstr(d.session_id)?
         let c_ct = cstr(d.content_type)?
-        let c_props = cstr("[]")?
         AmqpNative.replay_dlq(
             c_host, cfg.port, use_tls,
-            c_sas, c_skn, c_skv, c_ent,
+            c_sas, c_ent,
             c_target, c_target_sas, target_seq, has_ovr,
             c_mid, c_cid, c_sid, c_ct,
-            body_bytes.view_of(), keep_body, c_props, timeout_ms,
+            body_bytes.view_of(), keep_body, timeout_ms,
             mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
         )
     }
@@ -284,60 +278,40 @@ pub fn decode_peek_json(raw: str) -> Vec<sb_core.ServiceBusMessage> fails { sb_c
     let bytes = std.bytes.of_str(raw)
     let cur = std.json.Cursor.new(bytes.view_of())
     let out: Vec<sb_core.ServiceBusMessage> = []
-    loop {
-        let elem = cur.next_elem() catch {
-            e => fail sb_core.SbError.Protocol { detail: "invalid AMQP JSON: $e" }
+    try {
+        while cur.next_elem()? is .Some(m) { out.push(decode_message(m)?) }
+    } catch {
+        e => fail sb_core.SbError.Protocol { detail: "invalid AMQP JSON: $e" }
+    }
+    out
+}
+
+priv fn decode_message(m: std.json.Cursor) -> sb_core.ServiceBusMessage fails { std.json.Bad } {
+    let props: Vec<sb_core.MessageProp> = []
+    if m.opt_field("props")? is .Some(list) {
+        let items = list
+        while items.next_elem()? is .Some(p) {
+            let key = p.str_or("key", "")?
+            if !key.is_empty() { props.push(sb_core.MessageProp { key, value: p.str_or("value", "")? }) }
         }
-        let .Some(mc) = elem else { break }
-        let seq = mc.u64_or("sequence_number", 0) catch {
-            e => fail sb_core.SbError.Protocol { detail: "$e" }
-        }
-        let mid = mc.str_or("message_id", "") catch { _ => "" }
-        let cid = mc.str_or("correlation_id", "") catch { _ => "" }
-        let sid = mc.str_or("session_id", "") catch { _ => "" }
-        let ct = mc.str_or("content_type", "application/json") catch { _ => "application/json" }
-        let subj = mc.str_or("subject", "") catch { _ => "" }
-        let dc = (mc.u64_or("delivery_count", 0) catch { _ => 0 }).to_u32()
-        let enq = mc.str_or("enqueued_time_utc", "") catch { _ => "" }
-        let dlq_r = mc.str_or("dead_letter_reason", "") catch { _ => "" }
-        let dlq_d = mc.str_or("dead_letter_error_description", "") catch { _ => "" }
-        let body = mc.str_or("body", "") catch { _ => "" }
-        let body_format: sb_core.BodyFormat = match (mc.str_or("body_format", "") catch { _ => "" }) {
+    }
+    sb_core.ServiceBusMessage {
+        sequence_number: m.u64_or("sequence_number", 0)?
+        message_id: m.str_or("message_id", "")?
+        correlation_id: m.str_or("correlation_id", "")?
+        session_id: m.str_or("session_id", "")?
+        content_type: m.str_or("content_type", "application/json")?
+        subject: m.str_or("subject", "")?
+        delivery_count: m.u64_or("delivery_count", 0)?.to_u32()
+        enqueued_time_utc: m.str_or("enqueued_time_utc", "")?
+        dead_letter_reason: m.str_or("dead_letter_reason", "")?
+        dead_letter_error_description: m.str_or("dead_letter_error_description", "")?
+        body: m.str_or("body", "")?
+        body_format: match m.str_or("body_format", "")? {
             "binary" => .Binary
             "amqp-value" => .AmqpValue
             _ => .Text
         }
-
-        let props: Vec<sb_core.MessageProp> = []
-        let props_opt = mc.opt_field("props") catch { _ => .None }
-        if props_opt is .Some(pc) {
-            let pcur = pc
-            loop {
-                let pe = pcur.next_elem() catch { _ => .None }
-                let .Some(item) = pe else { break }
-                let pk = item.str_or("key", "") catch { _ => "" }
-                let pv = item.str_or("value", "") catch { _ => "" }
-                if !pk.is_empty() {
-                    props.push(sb_core.MessageProp { key: pk, value: pv })
-                }
-            }
-        }
-
-        out.push(sb_core.ServiceBusMessage {
-            sequence_number: seq
-            message_id: mid
-            correlation_id: cid
-            session_id: sid
-            content_type: ct
-            subject: subj
-            delivery_count: dc
-            enqueued_time_utc: enq
-            dead_letter_reason: dlq_r
-            dead_letter_error_description: dlq_d
-            body
-            body_format
-            props
-        })
+        props
     }
-    out
 }

@@ -3,17 +3,20 @@ namespace sb_core
 /// Read-only Service Bus capability.
 ///
 /// Any browse, peek, inspect, or filter function declaring only `needs { ServiceBusRead }`
-/// is statically prevented by the Blood compiler from sending, replaying, or purging messages.
+/// is statically prevented by the Blood compiler from sending or replaying messages.
 pub service ServiceBusRead {
     fn list_entities() -> Vec<EntityInfo> fails { SbError }
+    fn entity_counts(path: str) -> EntityCounts fails { SbError }
     fn peek(entity_path: str, sub_queue: SubQueue, from_seq: u64, max_count: u32) -> Vec<ServiceBusMessage> fails { SbError }
 }
 
 /// Mutating Service Bus capability, deliberately separated from `ServiceBusRead`.
 pub service ServiceBusWrite {
-    fn send(entity_path: str, draft: MessageDraft) -> u64 fails { SbError }
-    fn replay_dlq(entity_path: str, target_path: str, seq: u64, modified: Option<MessageDraft>) -> u64 fails { SbError }
-    fn purge_dlq(entity_path: str, max_count: u32) -> u32 fails { SbError }
+    fn send(target_path: str, draft: MessageDraft) fails { SbError }
+    /// Sends a changed copy of an active message and leaves the original in place.
+    fn resend(entity_path: str, target_path: str, seq: u64, change: MessageDraft) fails { SbError }
+    /// Copies a dead letter to `target_path`, then removes the original.
+    fn replay_dlq(entity_path: str, target_path: str, seq: u64, change: Option<MessageDraft>) fails { SbError }
 }
 
 /// Pure read-only helper: guaranteed at compile time never to mutate queues.
@@ -358,9 +361,7 @@ pub fn MemStore.send(mut s: MemStore, entity_path: str, draft: MessageDraft) -> 
         correlation_id: draft.correlation_id.clone()
         session_id: draft.session_id.clone()
         content_type: if draft.content_type.is_empty() { "application/json" } else { draft.content_type.clone() }
-        subject: draft.subject.clone()
         body: draft.body.clone()
-        props: draft.props.clone()
     })?
 }
 
@@ -413,8 +414,6 @@ priv fn apply_change(mut copy: ServiceBusMessage, d: MessageDraft) {
     if !d.correlation_id.is_empty() { copy.correlation_id = d.correlation_id.clone() }
     if !d.session_id.is_empty() { copy.session_id = d.session_id.clone() }
     if !d.content_type.is_empty() { copy.content_type = d.content_type.clone() }
-    if !d.subject.is_empty() { copy.subject = d.subject.clone() }
-    if d.props.len() > 0 { copy.props = d.props.clone() }
     if !d.keep_body {
         copy.body = d.body.clone()
         copy.body_format = .Text
@@ -435,7 +434,7 @@ pub fn MemStore.replay_dlq(
         if b.entity.path != entity_path { continue }
         for i in 0..b.dlq.len() {
             if b.dlq[i].sequence_number == seq {
-                let _ = try b.dlq.remove(i)
+                let _ = b.dlq.remove(i) catch { NotFound => break }
                 break
             }
         }
@@ -479,6 +478,12 @@ pub fn MemStore.purge_dlq(mut s: MemStore, entity_path: str, max_count: u32) -> 
 pub layer MemRead(store: MemStore): ServiceBusRead {
     fn list_entities() -> Vec<EntityInfo> fails { SbError } {
         store.list_entities()
+    }
+    fn entity_counts(path: str) -> EntityCounts fails { SbError } {
+        for e in store.list_entities() {
+            if e.path == path { return EntityCounts { active: e.active_count, dead_letter: e.dlq_count, scheduled: e.scheduled_count } }
+        }
+        fail SbError.EntityNotFound { path: path.clone() }
     }
     fn peek(entity_path: str, sub_queue: SubQueue, from_seq: u64, max_count: u32) -> Vec<ServiceBusMessage> fails { SbError } {
         store.peek(entity_path, sub_queue, from_seq, max_count)?

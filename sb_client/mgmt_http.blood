@@ -1,40 +1,74 @@
 namespace sb_client
 
+/// The service never returns more entities than this at once.
+const PAGE_SIZE: u64 = 100
+/// More pages than the largest namespace can fill.
+const MAX_PAGES: u64 = 200
+
 /// Lists all queues, topics, and subscriptions for an Azure Service Bus Cloud namespace
-/// using the Atom XML Management API over HTTPS and `sb_core.build_sas_token`.
+/// using the Atom XML Management API over HTTPS and `sb_core.build_sas_token`. A key that only
+/// covers `cfg.entity_path` may not list anything, so it yields that entity alone.
 pub fn list_cloud_entities(
     cfg: sb_core.ConnectionConfig,
     expiry_unix_sec: u64,
 ) -> Vec<sb_core.EntityInfo> needs { http.Client } fails { sb_core.SbError } {
-    let out: Vec<sb_core.EntityInfo> = []
-
-    let queues_url = "https://${cfg.endpoint_host}/$$Resources/Queues?api-version=2021-05"
-    let q_sas = sb_core.build_sas_token(
-        sb_core.sas_resource_uri(cfg.endpoint_host, ""),
-        cfg.shared_access_key_name,
-        cfg.shared_access_key,
-        expiry_unix_sec,
-    )
-    let q_xml = fetch_atom(queues_url, q_sas)?
-    let queues = sb_core.parse_atom_entities(q_xml, .Queue, "")?
-    for q in queues {
-        out.push(q.clone())
+    let sas = entity_sas(cfg, "", expiry_unix_sec)
+    let queues = fetch_pages(cfg, "$$Resources/Queues", .Queue, "", sas) catch {
+        sb_core.SbError.AuthFailed { .. } if !cfg.entity_path.is_empty() => return [unlisted_entity(cfg.entity_path)]
+        e => fail e
     }
-
-    let topics_url = "https://${cfg.endpoint_host}/$$Resources/Topics?api-version=2021-05"
-    let t_xml = fetch_atom(topics_url, q_sas)?
-    let topics = sb_core.parse_atom_entities(t_xml, .Topic, "")?
-    for t in topics {
-        let tname = t.name.clone()
+    let out = queues
+    for t in fetch_pages(cfg, "$$Resources/Topics", .Topic, "", sas)? {
         out.push(t.clone())
-        let subs_url = "https://${cfg.endpoint_host}/$tname/Subscriptions?api-version=2021-05"
-        let s_xml = fetch_atom(subs_url, q_sas)?
-        let subs = sb_core.parse_atom_entities(s_xml, .Subscription, tname)?
-        for sub in subs {
+        for sub in fetch_pages(cfg, "${t.name}/Subscriptions", .Subscription, t.name, sas)? {
             out.push(sub.clone())
         }
     }
+    out
+}
 
+/// Reads the current message counts of one queue, topic or subscription.
+pub fn cloud_entity_counts(
+    cfg: sb_core.ConnectionConfig,
+    path: str,
+    expiry_unix_sec: u64,
+) -> sb_core.EntityCounts needs { http.Client } fails { sb_core.SbError } {
+    let xml = fetch_atom("https://${cfg.endpoint_host}/$path?api-version=2021-05", entity_sas(cfg, path, expiry_unix_sec))?
+    let found = sb_core.parse_atom_entities(xml, .Queue, "")?
+    if found.is_empty() { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
+    sb_core.EntityCounts { active: found[0].active_count, dead_letter: found[0].dlq_count, scheduled: found[0].scheduled_count }
+}
+
+/// Signs for one entity, or for the whole namespace when `path` is empty.
+fn entity_sas(cfg: sb_core.ConnectionConfig, path: str, expiry_unix_sec: u64) -> str {
+    let uri = sb_core.sas_resource_uri(cfg.endpoint_host, path)
+    sb_core.build_sas_token(uri, cfg.shared_access_key_name, cfg.shared_access_key, expiry_unix_sec)
+}
+
+/// What is known about an entity that the key may use but not look up.
+priv fn unlisted_entity(path: str) -> sb_core.EntityInfo {
+    let topic = sb_core.send_target(path)
+    if topic == path {
+        return sb_core.EntityInfo { kind: .Queue, name: path.clone(), path: path.clone() }
+    }
+    let name: view str = path[(topic.len() + "/Subscriptions/".len())..]
+    sb_core.EntityInfo { kind: .Subscription, name: name.to_owned(), path: path.clone(), parent_topic: topic }
+}
+
+priv fn fetch_pages(
+    cfg: sb_core.ConnectionConfig,
+    resource: str,
+    kind: sb_core.EntityKind,
+    parent_topic: str,
+    sas_token: str,
+) -> Vec<sb_core.EntityInfo> needs { http.Client } fails { sb_core.SbError } {
+    let out: Vec<sb_core.EntityInfo> = []
+    for page in 0..MAX_PAGES {
+        let url = "https://${cfg.endpoint_host}/$resource?api-version=2021-05&$$skip=${page * PAGE_SIZE}&$$top=$PAGE_SIZE"
+        let entities = sb_core.parse_atom_entities(fetch_atom(url, sas_token)?, kind, parent_topic)?
+        for e in entities { out.push(e.clone()) }
+        if entities.len() < PAGE_SIZE { break }
+    }
     out
 }
 

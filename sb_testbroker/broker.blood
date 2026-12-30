@@ -10,6 +10,7 @@ extern service MockBrokerNative {
 
 /// Behaviour of a loopback AMQP broker. Its queue holds messages `1..=active_messages` and its
 /// dead-letter queue holds messages `1..=dlq_messages`.
+@derive(Copy)
 pub struct BrokerOptions {
     dlq_messages: u32 = 1
     active_messages: u32 = 0
@@ -33,9 +34,14 @@ pub struct BrokerOptions {
     list_bodies: bool = false
     /// Give dead letters a 1200-byte description made of two-byte characters.
     long_descriptions: bool = false
+    /// Report statuses as a long under the key the other endpoint uses.
+    alternate_status: bool = false
+    /// Be slow to unlock released messages and to stop sending, like the real service. Whatever is
+    /// unfinished when the client goes stays locked.
+    slow_releases: bool = false
 }
 
-pub struct Broker {
+pub linear struct Broker {
     handle: u64
     port: u16
 }
@@ -50,6 +56,8 @@ pub fn Broker.start(o: BrokerOptions) -> Broker needs { MockBrokerNative } {
     if o.binary_bodies { flags += 32 }
     if o.list_bodies { flags += 64 }
     if o.long_descriptions { flags += 128 }
+    if o.alternate_status { flags += 256 }
+    if o.slow_releases { flags += 512 }
     let port: u16 = 0
     let handle = MockBrokerNative.start(o.dlq_messages, o.active_messages, o.body_size, o.sender_credit_delay_ms, flags, mut port)
     assert handle != 0
@@ -91,6 +99,7 @@ pub fn Broker.copied_message(b: Broker) -> str needs { MockBrokerNative } {
     std.text.from_utf8_slice(buf.view_of()[0..len.to_u64()]) ?? ""
 }
 
-pub fn Broker.stop(b: Broker) needs { MockBrokerNative } {
-    MockBrokerNative.stop(b.handle)
+pub fn Broker.stop(move b: Broker) needs { MockBrokerNative } {
+    let Broker { handle, .. } = b
+    MockBrokerNative.stop(handle)
 }

@@ -1,0 +1,40 @@
+namespace sb_e2e
+
+const SLOW_BROKER_MS: u32 = 400
+const SLOW_BROKER_NS: u64 = 400_000_000
+
+test "the window keeps responding while a slow broker answers" {
+    provide {
+        std.tasks.PoolTasks, sb_client.AmqpNative, sb_testbroker.MockBrokerNative,
+        http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed,
+    } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, sender_credit_delay_ms: SLOW_BROKER_MS })
+        defer b.stop()
+        let s = live_state(b.port, "orders")
+        let jobs = std.sync.Channel.new<sb_client.LiveJob>(0)
+        let results = std.sync.Channel.new<sb_client.LiveResult>(0)
+        scope {
+            let worker = fork { sb_client.serve_live_jobs(jobs, results) }
+            let started = std.perf.now_ns()
+            send_msg(mut s, .Refresh)
+            s.pending_read = .Peek
+            let _ = s.pump_live(jobs, results)
+            assert s.is_working()
+            send_msg(mut s, .SetEntityFilter { text: "typed meanwhile" })
+            assert std.perf.now_ns() - started < SLOW_BROKER_NS / 2
+            assert s.messages.len() == 1
+
+            while s.is_working() {
+                let result = results.recv() catch { std.sync.ChannelClosed => break }
+                s.apply_live_result(result)
+            }
+            assert s.messages.len() == 3
+            assert s.entity_filter == "typed meanwhile"
+            assert std.perf.now_ns() - started >= SLOW_BROKER_NS / 2
+            jobs.close()
+            worker.join_ok()
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move results)
+    }
+}

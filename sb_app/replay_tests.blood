@@ -10,7 +10,7 @@ fn live_state(port: u16, entity: str) -> AppState {
         use_tls: false
     }
     let s = AppState.initial(cfg, false, "test")
-    s.pending_op = .None
+    s.pending_read = .None
     s.selected_entity = entity.clone()
     s.sub_queue = .DeadLetter
     s.messages = [sb_core.ServiceBusMessage { sequence_number: 1, message_id: "msg-1", body: "original" }]
@@ -22,6 +22,11 @@ fn live_state(port: u16, entity: str) -> AppState {
     ]
     s.selected_seq = 1
     s
+}
+
+fn AppState.will_write(s: AppState, kind: sb_client.WriteKind) -> bool {
+    let .Some(w) = s.pending_write else { return false }
+    w.kind == kind
 }
 
 fn send_msg(mut s: AppState, move msg: Msg) {
@@ -79,24 +84,24 @@ test "replay keeps the ID when the target allows repeats" {
     let s = live_state(1u16, "orders")
     send_msg(mut s, .ReplaySelected)
     assert s.modal == .None
-    assert s.pending_op == .ReplaySelected
+    assert s.will_write(.Replay)
 }
 
 test "replay asks for a new ID when the target detects duplicates" {
     let s = live_state(1u16, "dedup")
     send_msg(mut s, .ReplaySelected)
     assert s.modal == .ReplayNewId
-    assert s.pending_op == .None
+    assert s.pending_write is .None
     send_msg(mut s, .ConfirmReplayNewId)
     assert s.modal == .None
-    assert s.pending_op == .ReplaySelected
+    assert s.will_write(.Replay)
 }
 
 test "replay asks for a new ID when the target could not be checked" {
     let s = live_state(1u16, "not-listed")
     send_msg(mut s, .ReplaySelected)
     assert s.modal == .ReplayNewId
-    assert s.pending_op == .None
+    assert s.pending_write is .None
 }
 
 test "cancelling the new ID prompt replays nothing" {
@@ -105,7 +110,7 @@ test "cancelling the new ID prompt replays nothing" {
     assert s.modal == .ReplayNewId
     send_msg(mut s, .CloseModal)
     assert s.modal == .None
-    assert s.pending_op == .None
+    assert s.pending_write is .None
 }
 
 test "read-only mode blocks the new ID prompt" {
@@ -114,7 +119,7 @@ test "read-only mode blocks the new ID prompt" {
     assert s.modal == .ReplayNewId
     s.read_only = true
     send_msg(mut s, .ConfirmReplayNewId)
-    assert s.pending_op == .None
+    assert s.pending_write is .None
 }
 
 test "edited replay must not repeat the original ID" {
@@ -122,18 +127,18 @@ test "edited replay must not repeat the original ID" {
     send_msg(mut s, .OpenEditResend)
     send_msg(mut s, .SetSendEntity { text: "dedup" })
     send_msg(mut s, .SubmitSend)
-    assert s.pending_op == .None
+    assert s.pending_write is .None
     assert s.modal == .Send
     assert s.status_is_error
 
     send_msg(mut s, .SetSendMsgId { text: "" })
     send_msg(mut s, .SubmitSend)
-    assert s.pending_op == .None
+    assert s.pending_write is .None
 
     send_msg(mut s, .GenerateReplayId)
     assert !s.send_msg_id.is_empty() && s.send_msg_id != "msg-1"
     send_msg(mut s, .SubmitSend)
-    assert s.pending_op == .ReplaySelected
+    assert s.will_write(.Replay)
 }
 
 test "entity names are matched like Service Bus does, ignoring case" {
@@ -141,7 +146,7 @@ test "entity names are matched like Service Bus does, ignoring case" {
     send_msg(mut s, .OpenEditResend)
     send_msg(mut s, .SetSendEntity { text: "Orders-Retry" })
     send_msg(mut s, .SubmitSend)
-    assert s.pending_op == .ReplaySelected
+    assert s.will_write(.Replay)
 }
 
 test "demo replay to a duplicate-detecting queue needs a new ID" {

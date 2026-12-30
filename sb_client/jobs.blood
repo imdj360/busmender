@@ -1,0 +1,135 @@
+namespace sb_client
+
+@derive(Copy, Eq, Hash)
+pub enum WriteKind {
+    Send
+    Resend
+    Replay
+}
+
+/// A send, resend or replay as it was when the user submitted it, so that clicks made while it
+/// waits or runs cannot change what it does.
+pub struct LiveWrite {
+    kind: WriteKind
+    config: sb_core.ConnectionConfig
+    source: str = ""
+    seq: u64 = 0
+    target: str
+    change: Option<sb_core.MessageDraft> = .None
+}
+
+pub struct ReadRequest {
+    id: u64
+    namespace_id: u64
+    config: sb_core.ConnectionConfig
+    /// Empty to peek the first entity that is listed.
+    entity: str
+    sub_queue: sb_core.SubQueue
+    list_entities: bool
+    keep_status: bool
+    /// Entities whose message counts to read again.
+    recount: Vec<str> = []
+}
+
+pub struct EntityRecount {
+    path: str
+    counts: sb_core.EntityCounts
+}
+
+pub struct ReadResult {
+    request: ReadRequest
+    entities: Option<Vec<sb_core.EntityInfo>> = .None
+    entity: str = ""
+    messages: Vec<sb_core.ServiceBusMessage> = []
+    counts: Vec<EntityRecount> = []
+    error: str = ""
+}
+
+pub enum LiveJob {
+    Read { request: ReadRequest }
+    Write { write: LiveWrite }
+}
+
+pub enum LiveResult {
+    Read { result: ReadResult }
+    /// `error` is empty when the write succeeded.
+    Write { write: LiveWrite, error: str }
+}
+
+/// Runs a job on the calling thread, which blocks until the network answers or times out.
+pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock } {
+    match job {
+        .Read { request } => {
+            provide { BrokerRead(request.config.clone()) } {
+                .Read { result: run_read(request) }
+            }
+        }
+        .Write { write } => {
+            let error = provide { BrokerWrite(write.config.clone()) } {
+                try {
+                    run_write(write)?
+                    ""
+                } catch { e => "$e" }
+            }
+            .Write { write: write.clone(), error }
+        }
+    }
+}
+
+/// Holds `ServiceBusRead` only, so code that sends or removes a message does not compile here.
+fn run_read(request: ReadRequest) -> ReadResult needs { sb_core.ServiceBusRead } {
+    let out = ReadResult { request: request.clone(), entity: request.entity.clone() }
+    for path in request.recount {
+        // The counts are only a hint, and a key for one entity may not read them.
+        if (try sb_core.ServiceBusRead.entity_counts(path)) is .Ok(counts) {
+            out.counts.push(EntityRecount { path: path.clone(), counts })
+        }
+    }
+    if request.list_entities {
+        let listed = sb_core.ServiceBusRead.list_entities() catch {
+            e => {
+                out.error = "Failed to list entities: $e"
+                return out
+            }
+        }
+        if out.entity.is_empty() { out.entity = first_with_messages(listed) }
+        out.entities = .Some(listed)
+    }
+    if out.entity.is_empty() { return out }
+    out.messages = sb_core.ServiceBusRead.peek(out.entity, request.sub_queue, 0, 50) catch {
+        e => {
+            out.error = "Could not peek ${out.entity}: $e"
+            return out
+        }
+    }
+    out
+}
+
+/// Topics hold no messages themselves, so there is nothing to peek on them.
+priv fn first_with_messages(entities: Vec<sb_core.EntityInfo>) -> str {
+    for e in entities {
+        if e.kind != .Topic { return e.path.clone() }
+    }
+    ""
+}
+
+/// Holds `ServiceBusWrite` only.
+priv fn run_write(w: LiveWrite) needs { sb_core.ServiceBusWrite } fails { sb_core.SbError } {
+    let draft = w.change ?? sb_core.MessageDraft {}
+    match w.kind {
+        .Send => sb_core.ServiceBusWrite.send(w.target, draft)?
+        .Resend => sb_core.ServiceBusWrite.resend(w.source, w.target, w.seq, draft)?
+        .Replay => sb_core.ServiceBusWrite.replay_dlq(w.source, w.target, w.seq, w.change)?
+    }
+}
+
+/// Runs jobs until `jobs` is closed. Meant for a worker thread.
+pub fn serve_live_jobs(
+    jobs: std.sync.Channel<LiveJob>,
+    results: std.sync.Channel<LiveResult>,
+) needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed => break }
+        let _ = results.try_send(run_live_job(job))
+    }
+}

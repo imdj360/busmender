@@ -1,0 +1,21 @@
+namespace sb_client
+
+test "a read runs with no authority to write" {
+    provide { sb_core.MemRead(sb_core.MemStore.seeded()) } {
+        let r = run_read(ReadRequest {
+            id: 1
+            namespace_id: 0
+            config: sb_core.ConnectionConfig.demo()
+            entity: ""
+            sub_queue: .DeadLetter
+            list_entities: true
+            keep_status: false
+            recount: ["orders", "unknown"]
+        })
+        assert r.error == ""
+        assert r.entity == "orders"
+        assert r.messages.len() == 3
+        assert r.counts.len() == 1
+        assert r.counts[0].counts.dead_letter == 3
+    }
+}

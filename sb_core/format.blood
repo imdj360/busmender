@@ -11,7 +11,7 @@ pub fn pretty_json_or_raw(body: str) -> str {
         return body.clone()
     }
     std.json.format_pretty(trimmed) catch {
-        _ => body.clone()
+        std.json.Bad { .. } => body.clone()
     }
 }
 

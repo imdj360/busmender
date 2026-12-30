@@ -84,3 +84,32 @@ test "peek reads more than two megabytes" {
         assert msgs[2].body.len() == 1_000_000
     }
 }
+
+test "a status under the other spelling and width is understood" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 2, require_tokens: true, alternate_status: true })
+        defer b.stop()
+        let cfg = broker_config(b)
+        cfg.shared_access_key_name = "Root"
+        cfg.shared_access_key = "secret"
+        assert live_peek(cfg, "orders", .DeadLetter, 0, 10)?.len() == 2
+    }
+}
+
+test "a leading slash in a path does not break authorisation" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed } {
+        let b = sb_testbroker.Broker.start(.{ require_tokens: true })
+        defer b.stop()
+        let cfg = broker_config(b)
+        cfg.shared_access_key_name = "Root"
+        cfg.shared_access_key = "secret"
+        live_send(cfg, "/orders", sb_core.MessageDraft { body: "x" })?
+        b.wait_idle()
+        assert b.copied_message().contains("target=orders\n")
+    }
+}
+
+test "peeked messages that would take too much memory are refused" {
+    assert peek_capacity(5_000_000) is .Some(_)
+    assert peek_capacity(500_000_000) is .None
+}

@@ -1,110 +1,115 @@
-# Blood SBX — Azure Service Bus Explorer
+# Blood SBX
 
-A fast, native, GPU-rendered **Azure Service Bus Explorer** written in the [Blood](https://github.com/anomalyco/blood) programming language (`pkg/ui` on Metal + CoreText), backed by a thin `qpid-proton` AMQP 1.0 C FFI transport.
+A native Azure Service Bus explorer for macOS, written in [Blood](https://github.com/anomalyco/blood).
 
-![Blood SBX screenshot](docs/screenshot.png)
+![Blood SBX showing a dead-lettered order and the reason it failed](docs/screenshot.png)
 
-## Why Blood?
+It lists queues, topics and subscriptions, shows the messages in them, and can put a dead letter back on its queue. It draws its own window with Blood's `ui` package and speaks AMQP through a small C layer over [Qpid Proton](https://qpid.apache.org/proton/).
 
-- **Tiny native binary:** `3.4 MB` arm64 macOS executable (Metal GPU rendering + CoreText + HTTPS/TLS + AMQP 1.0 via `qpid-proton`), vs. ~150–250 MB Electron apps.
-- **Instant frames:** Sub-millisecond Metal submits (`0.75 ms` headless render at `1280×800@2x`).
-- **Compile-time Safe Read-Only Mode:** `sb_core` declares `caps: []` (zero host I/O, zero FFI) and splits Azure Service Bus authority into two separate Blood services:
-  - `service ServiceBusRead` (`list_entities`, `peek`)
-  - `service ServiceBusWrite` (`send`, `replay_dlq`, `purge_dlq`)
-  Any browse/peek/filter function declaring only `needs { ServiceBusRead }` is statically prevented by the Blood compiler from mutating queues. In the UI, cloud connections default to **Safe Read-Only Mode ON**.
-- **Built-in testing:** Unit tests, `http.Client.Stub` tests for the Azure Atom XML management client, and property-based tests (`blood test`) on connection string parsing.
+This is a showcase: a real tool, built to find out what a desktop app in a pre-alpha language is like. If you need a complete Service Bus tool for daily work, use [Dispatched](https://github.com/Horizon-Tech-doo/dispatched). It is open source, runs on macOS, Windows and Linux, and does much more.
 
-## Features
+## Try it
 
-- **3-pane native desktop UI:**
-  - Sidebar with searchable **Queues** and **Topics & Subscriptions**, live active/DLQ count pills, and session indicators (`S`)
-  - Message list with **Active / Dead-Letter** tabs, instant search across ID/body/correlation/DLQ reason/properties, delivery-count badges, and DLQ reason pills
-  - Message inspector with **Dead-Letter Reason & Error Description** callout banner, **Pretty JSON / Raw Body** toggle, **Properties** table, and Read-Only-gated **Replay to Active Queue**, **Edit & Resend**, and **Purge DLQ** actions
-- **Three connection modes:**
-  1. **Demo Mode** (default — zero setup, rich seeded queues & DLQ messages)
-  2. **Local Azure Service Bus Emulator** (`emulator/docker-compose.yml` + `emulator/Config.json`, AMQP plain TCP on `localhost:5672`)
-  3. **Azure Cloud** (HTTPS Atom XML management discovery + AMQP 1.0 over TLS port `5671` with CBS SAS token authentication)
-
-## Quickstart (macOS Apple Silicon)
-
-### 1. Prerequisites
+You need an Apple Silicon Mac, Blood v0.0.28 and Qpid Proton:
 
 ```sh
-# Install Blood (v0.0.28)
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
-
-# Install Apache Qpid Proton (AMQP 1.0)
 brew install qpid-proton
-```
 
-### 2. Build & run tests
-
-```sh
-blood pkg lock
-blood check
-blood test
 blood build sb_app.main -o ./target/blood-sbx
+./target/blood-sbx
 ```
 
-### 3. Launch
+That starts in demo mode, with sample messages and no network. To connect to something real:
 
 ```sh
-# Zero-setup Demo Mode (default)
-./target/blood-sbx
-
-# Connect to the local Azure Service Bus Emulator
+# Microsoft's local emulator
 docker compose -f emulator/docker-compose.yml up -d
 ./target/blood-sbx --emulator
 
-# Connect to a real Azure Service Bus namespace (defaults to Read-Only ON)
-./target/blood-sbx --connection-string "Endpoint=sb://<ns>.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=..."
-
-# Render a headless screenshot
-./target/blood-sbx --headless-render docs/screenshot.png --frames 3
+# An Azure namespace, or a single entity when the string has an EntityPath
+export SBX_CONNECTION_STRING="Endpoint=sb://<namespace>.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=..."
+./target/blood-sbx
 ```
 
-## Architecture
+You can also paste a connection string into the Connect dialog, or pass it with `--connection-string`. Other users of the same computer can see command-line arguments, so prefer the variable.
+
+Azure connections start read-only. Add `--read-only` to start the emulator that way too.
+
+## What it does
+
+- **Browse** queues, topics and subscriptions, with message counts from Azure.
+- **Peek** at active and dead-lettered messages without locking them, and filter them by ID, body, reason or property.
+- **Send** a message, including to queues that require a session ID.
+- **Edit and resend** a copy of an active message. The original stays where it is.
+- **Replay** a dead letter, edited or unchanged. The original is removed only after the broker has accepted the copy.
+
+Replay has one trap that is easy to miss. A queue with duplicate detection accepts a message whose ID it has already seen, then silently drops it. Replaying with the original ID would then delete the dead letter and deliver nothing. Blood SBX asks for a new ID when the target has duplicate detection, or when it cannot tell.
+
+## What isn't built yet
+
+- Replaying many dead letters at once
+- Purging a live dead-letter queue (demo mode only)
+- Paging: you see the first 50 messages of a queue
+- Replaying a message that is not among the first 500 dead letters
+- Microsoft Entra sign-in and saved connections
+- Windows and Linux builds, and a ready-made download
+
+## What Blood made easier
+
+**Permissions are part of a function's type.** The code that reads a namespace declares that it needs `ServiceBusRead` and nothing else:
+
+```blood
+fn run_read(request: ReadRequest) -> ReadResult needs { sb_core.ServiceBusRead } {
+```
+
+Add a call that sends a message to that function, and it no longer compiles. Packages have limits too: `sb_core`, which parses connection strings and signs tokens, declares `caps: []` and has no access to the network or the disk. The read-only switch in the window is an ordinary runtime check, not a compiler guarantee.
+
+**Tests swap the outside world.** The clock, the file system, HTTP and Service Bus are all services, so a test provides its own. The function above runs against an in-memory store in one test and a real AMQP connection in another.
+
+**Unfinished work is a compile error.** A background task or a running test broker is a *linear* value: forget to stop it on any path, and the build fails.
+
+**C fits in.** A package lists its C files and `blood build` compiles them. `blood test --asan`, `--ubsan` and `--tsan` check the Blood and C code together.
+
+**The result is small.** The app is one 3.7 MB executable plus the Proton library.
+
+## What Blood made harder
+
+**There is no AMQP library.** The AMQP layer is about 1,600 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
+
+**C calls cannot be interrupted.** Network calls run on worker threads, so a slow broker does not freeze the window. But Blood can only cancel its own code, not a C call that is waiting for the network. If you quit while a send or replay is running, the app finishes it first; a waiting read is simply abandoned.
+
+**The language still has gaps.** Function types cannot say which services they need, so code that hands out permissions has to sit next to the code that uses them. The `ui` text field cannot hide what you type, so a pasted key is visible until you connect.
+
+**Everything can change.** Blood is pre-alpha and makes no compatibility promises before 1.0.
+
+## Before you use it on real data
+
+- It has been tested against Microsoft's emulator and a small test broker, but not yet against a live Azure namespace.
+- Blood's own TLS package is unaudited, and the app uses it to list entities over HTTPS. AMQP connections use OpenSSL through Proton, and both check the server's certificate.
+- To find a dead letter, replay locks the ones ahead of it, up to 500, and then releases them. In a long queue, they can take until their locks expire to become available to other receivers.
+
+## How it is put together
 
 ```text
-blood-servicebus-explorer/
-├── workspace.blood          # Blood workspace + transitive capability grants
-├── sb_core/                 # Pure Blood (caps: [])
-│   ├── model.blood          # Entities, messages, drafts, connection config, errors
-│   ├── conn_str.blood       # Azure & emulator connection string parser
-│   ├── sas.blood            # Deterministic HMAC-SHA256 SAS token generator
-│   ├── atom_xml.blood       # Streaming Atom XML feed parser (pkg/xml)
-│   ├── format.blood         # Pretty JSON (std.json) + search/filter helpers
-│   ├── effects.blood        # ServiceBusRead / ServiceBusWrite + seeded MemStore
-│   └── core_tests.blood     # Unit + property-based tests
-├── sb_client/               # Transport adapters (HTTP + C FFI)
-│   ├── csrc/sb_amqp.{h,c}   # Thin C11 wrapper over libqpid-proton-core (AMQP 1.0)
-│   ├── amqp_ffi.blood       # Blood extern service bindings + peek JSON decoder
-│   ├── mgmt_http.blood      # Azure Cloud HTTPS Atom management client (pkg/http)
-│   ├── emulator_config.blood# Local Service Bus Emulator Config.json parser
-│   ├── live.blood           # Live dispatch helpers
-│   ├── client_tests.blood   # FFI, JSON, emulator config & http.Client.Stub tests
-│   ├── peek_tests.blood     # Peek against the loopback broker (binary bodies, large lists)
-│   ├── resend_tests.blood   # Edit & Resend of active messages against the loopback broker
-│   └── replay_tests.blood   # Dead-letter replay against the loopback broker
-├── sb_app/                  # Native GPU desktop app (pkg/ui + ui.app)
-│   ├── theme.blood          # Dark Azure palette & style helpers
-│   ├── state.blood          # AppState, Msg, update logic & Demo Mode store
-│   ├── views.blood          # 3-pane layout, inspector, Connect & Send modals
-│   └── main.blood           # CLI flags + Runner loop + live op dispatch
-├── sb_testbroker/           # Test-only loopback AMQP broker (C, not linked into the app)
-├── sb_e2e/                  # Test-only: app state -> live operation -> loopback broker
-└── emulator/                # Local Docker Service Bus Emulator setup
-    ├── docker-compose.yml
-    └── Config.json
+sb_core/         Pure logic: messages, connection strings, tokens, feeds, demo data
+sb_client/       Talks to Service Bus
+  csrc/          The C layer over Qpid Proton
+  amqp_ffi       Blood bindings for the C layer
+  mgmt_http      Lists Azure entities over HTTPS
+  jobs           Reads and writes that run on worker threads
+sb_app/          The app
+  state          Everything on screen, and what each action does
+  live           Hands work to the worker threads and applies the results
+  views, theme   Drawing
+  main           Command line, window and threads
+sb_testbroker/   A small AMQP broker in C, used only by tests
+sb_e2e/          Tests that run the app's logic against that broker
+emulator/        Docker setup for Microsoft's emulator
 ```
 
-## Honest Pre-Alpha Caveats
-
-- **Blood is early pre-alpha (`v0.0.28`)** with no backward-compatibility guarantees before 1.0.
-- **Unaudited TLS for Cloud HTTP:** Blood's built-in `tls` package is unaudited; `sb_app/main.blood` explicitly opts into `tls.Unaudited` for HTTPS Atom XML entity discovery. Do not use with production secrets without your own security review.
-- **AMQP FFI boundary:** `sb_client/csrc/sb_amqp.c` links Homebrew `libqpid-proton-core` via Blood's FFI system and verifies TLS certificates against `/etc/ssl/cert.pem` for Azure Cloud connections.
-- **Platform support:** Built and tested on macOS arm64. Linux/Windows builds will need matching `qpid-proton` include/lib flags in `sb_client/package.blood`.
+Run `blood check`, `blood lint` and `blood test` before you send a change.
 
 ## License
 

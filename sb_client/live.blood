@@ -14,8 +14,7 @@ fn sas_for(cfg: sb_core.ConnectionConfig, entity_path: str) -> str needs { std.s
         return ""
     }
     let exp = unix_now_secs() + SAS_TTL_SECS
-    let uri = sb_core.sas_resource_uri(cfg.endpoint_host, entity_path)
-    sb_core.build_sas_token(uri, cfg.shared_access_key_name, cfg.shared_access_key, exp)
+    entity_sas(cfg, entity_path, exp)
 }
 
 /// Lists entities from Azure Cloud (Atom HTTPS) or local Service Bus Emulator (`Config.json`).
@@ -42,15 +41,24 @@ pub fn live_list_entities(
     }
 }
 
+pub fn live_entity_counts(
+    cfg: sb_core.ConnectionConfig,
+    path: str,
+) -> sb_core.EntityCounts needs { http.Client, std.sys.Clock } fails { sb_core.SbError } {
+    if cfg.mode != .AzureCloud { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
+    cloud_entity_counts(cfg, path, unix_now_secs() + SAS_TTL_SECS)?
+}
+
 /// Non-destructively peeks messages over AMQP 1.0 using `qpid-proton`.
 pub fn live_peek(
     cfg: sb_core.ConnectionConfig,
     entity_path: str,
     sub_queue: sb_core.SubQueue,
+    from_seq: u64,
     max_count: u32,
 ) -> Vec<sb_core.ServiceBusMessage> needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
-    let sas = sas_for(cfg, entity_path)
-    amqp_peek(cfg, entity_path, sub_queue, 0u64, max_count, sas, 10_000u32)?
+    let entity = sb_core.trim_entity_path(entity_path)
+    amqp_peek(cfg, entity, sub_queue, from_seq, max_count, sas_for(cfg, entity), 10_000u32)?
 }
 
 /// Sends a message over AMQP 1.0 using `qpid-proton`.
@@ -59,8 +67,8 @@ pub fn live_send(
     entity_path: str,
     draft: sb_core.MessageDraft,
 ) needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
-    let sas = sas_for(cfg, entity_path)
-    amqp_send(cfg, entity_path, draft, sas, 10_000u32)?
+    let entity = sb_core.trim_entity_path(entity_path)
+    amqp_send(cfg, entity, draft, sas_for(cfg, entity), 10_000u32)?
 }
 
 /// Sends a changed copy of active message `seq` to `target_path` and leaves the original in place.
@@ -71,9 +79,10 @@ pub fn live_resend(
     seq: u64,
     change: sb_core.MessageDraft,
 ) needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
-    let sas = sas_for(cfg, entity_path)
-    let target_sas = if target_path == entity_path { "" } else { sas_for(cfg, target_path) }
-    amqp_resend(cfg, entity_path, target_path, seq, change, sas, target_sas, 10_000u32)?
+    let entity = sb_core.trim_entity_path(entity_path)
+    let target = sb_core.trim_entity_path(target_path)
+    let target_sas = if target == entity { "" } else { sas_for(cfg, target) }
+    amqp_resend(cfg, entity, target, seq, change, sas_for(cfg, entity), target_sas, 10_000u32)?
 }
 
 /// Replays a dead-letter message of `entity_path` to `target_path` over AMQP 1.0.
@@ -84,7 +93,34 @@ pub fn live_replay_dlq(
     target_seq: u64,
     modified: Option<sb_core.MessageDraft>,
 ) needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
-    let sas = sas_for(cfg, entity_path)
-    let target_sas = if target_path == entity_path { "" } else { sas_for(cfg, target_path) }
-    amqp_replay_dlq(cfg, entity_path, target_path, target_seq, modified, sas, target_sas, 10_000u32)?
+    let entity = sb_core.trim_entity_path(entity_path)
+    let target = sb_core.trim_entity_path(target_path)
+    let target_sas = if target == entity { "" } else { sas_for(cfg, target) }
+    amqp_replay_dlq(cfg, entity, target, target_seq, modified, sas_for(cfg, entity), target_sas, 10_000u32)?
+}
+
+/// Reads the namespace that `cfg` connects to.
+pub layer BrokerRead(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusRead needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock } {
+    fn list_entities() -> Vec<sb_core.EntityInfo> fails { sb_core.SbError } {
+        live_list_entities(cfg)?
+    }
+    fn entity_counts(path: str) -> sb_core.EntityCounts fails { sb_core.SbError } {
+        live_entity_counts(cfg, path)?
+    }
+    fn peek(entity_path: str, sub_queue: sb_core.SubQueue, from_seq: u64, max_count: u32) -> Vec<sb_core.ServiceBusMessage> fails { sb_core.SbError } {
+        live_peek(cfg, entity_path, sub_queue, from_seq, max_count)?
+    }
+}
+
+/// Writes to the namespace that `cfg` connects to.
+pub layer BrokerWrite(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusWrite needs { AmqpNative, std.sys.Clock } {
+    fn send(target_path: str, draft: sb_core.MessageDraft) fails { sb_core.SbError } {
+        live_send(cfg, target_path, draft)?
+    }
+    fn resend(entity_path: str, target_path: str, seq: u64, change: sb_core.MessageDraft) fails { sb_core.SbError } {
+        live_resend(cfg, entity_path, target_path, seq, change)?
+    }
+    fn replay_dlq(entity_path: str, target_path: str, seq: u64, change: Option<sb_core.MessageDraft>) fails { sb_core.SbError } {
+        live_replay_dlq(cfg, entity_path, target_path, seq, change)?
+    }
 }

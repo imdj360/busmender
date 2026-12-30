@@ -1,0 +1,169 @@
+namespace sb_app
+
+/// Reads that may run at once: one that hangs must not block the entity selected after it.
+const MAX_READS: u32 = 2
+/// Entities whose counts are read again after a write; each takes a request.
+const MAX_RECOUNTS: u64 = 10
+/// Threads needed to run every job at once; writes run one at a time.
+pub const LIVE_WORKERS: u32 = MAX_READS + 1
+
+/// What to read from the live namespace next.
+@derive(Copy, Eq, Hash)
+pub enum LiveRead {
+    None
+    Peek
+    /// List the entities, then peek the selected one.
+    Refresh
+}
+
+/// The next job to run, or `.None` when there is nothing to do yet.
+pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
+    if s.pending_write is .Some(w) {
+        let write = w.clone()
+        s.pending_write = .None
+        s.write_running = true
+        return .Some(.Write { write })
+    }
+    if s.pending_read == .None || s.reads_running >= MAX_READS { return .None }
+    s.last_read_id += 1
+    let request = sb_client.ReadRequest {
+        id: s.last_read_id
+        namespace_id: s.namespace_id
+        config: s.config.clone()
+        entity: s.selected_entity.clone()
+        sub_queue: s.sub_queue
+        list_entities: s.pending_read == .Refresh
+        keep_status: s.read_keeps_status
+        recount: std.mem.take(mut s.pending_recount)
+    }
+    s.pending_read = .None
+    s.read_keeps_status = false
+    s.reads_running += 1
+    .Some(.Read { request })
+}
+
+pub fn AppState.is_working(s: AppState) -> bool {
+    s.reads_running > 0 || s.write_running
+}
+
+pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult) {
+    match result {
+        .Read { result: read } => s.apply_read(read)
+        .Write { write, error } => s.apply_write(write, error)
+    }
+}
+
+priv fn AppState.apply_read(mut s: AppState, r: sb_client.ReadResult) {
+    s.reads_running -= 1
+    if r.request.namespace_id != s.namespace_id { return }
+    if r.request.id > s.last_listing_id && (r.entities.is_some() || !r.counts.is_empty()) {
+        s.last_listing_id = r.request.id
+        if r.entities is .Some(list) { s.entities = list.clone() }
+        for c in r.counts { s.apply_counts(c) }
+    }
+    if r.request.id < s.first_wanted_read { return }
+    s.first_wanted_read = r.request.id + 1
+    if s.selected_entity.is_empty() { s.selected_entity = r.entity.clone() }
+    if !r.error.is_empty() {
+        s.status_text = r.error.clone()
+        s.status_is_error = true
+        return
+    }
+    s.messages = r.messages.clone()
+    s.ensure_selection_valid()
+    if r.request.keep_status { return }
+    s.status_text = if r.request.list_entities {
+        "Connected to ${s.config.display_target()} — ${s.entities.len()} entities"
+    } else {
+        "Peeked ${s.messages.len()} messages from ${s.selected_entity} (${s.sub_queue.label()})"
+    }
+    s.status_is_error = false
+}
+
+priv fn AppState.apply_counts(mut s: AppState, c: sb_client.EntityRecount) {
+    for e in mut s.entities {
+        if e.path != c.path { continue }
+        e.active_count = c.counts.active
+        e.dlq_count = c.counts.dead_letter
+        e.scheduled_count = c.counts.scheduled
+    }
+}
+
+/// Entities whose counts `w` changed. A topic hands its messages to its subscriptions.
+priv fn AppState.touched_by(s: AppState, w: sb_client.LiveWrite) -> Vec<str> {
+    let paths: Vec<str> = []
+    for e in s.entities {
+        let touched = e.path == w.target || (w.kind == .Replay && e.path == w.source) || e.parent_topic == w.target
+        if touched && e.kind != .Topic && paths.len() < MAX_RECOUNTS { paths.push(e.path.clone()) }
+    }
+    paths
+}
+
+priv fn AppState.apply_write(mut s: AppState, w: sb_client.LiveWrite, error: str) {
+    s.write_running = false
+    s.status_is_error = !error.is_empty()
+    if s.status_is_error {
+        s.status_text = match w.kind {
+            .Send => "AMQP send failed: $error"
+            .Resend => "Resend failed: $error"
+            .Replay => "DLQ replay failed: $error"
+        }
+        return
+    }
+    s.status_text = match w.kind {
+        .Send => "Sent message to ${w.target} via AMQP 1.0"
+        .Resend => "Sent a copy of #${w.seq} to ${w.target}"
+        .Replay => "Replayed DLQ #${w.seq} to ${w.target}"
+    }
+    if w.config != s.config { return }
+    if w.kind == .Replay && s.selected_entity == w.source && s.sub_queue.is_dlq() {
+        let left: Vec<sb_core.ServiceBusMessage> = []
+        for m in s.messages {
+            if m.sequence_number != w.seq { left.push(m.clone()) }
+        }
+        s.messages = left
+        s.ensure_selection_valid()
+    }
+    if s.config.mode == .AzureCloud { s.pending_recount = s.touched_by(w) }
+    s.request_read(.Peek)
+    s.read_keeps_status = true
+}
+
+pub fn AppState.request_read(mut s: AppState, read: LiveRead) {
+    s.read_keeps_status = false
+    // A refresh peeks the selected entity as well.
+    if s.pending_read != .Refresh { s.pending_read = read }
+}
+
+/// Clears the messages and ignores reads still on their way. Sequence numbers are only unique
+/// per entity, so acting on a leftover message could hit an unrelated one.
+pub fn AppState.leave_view(mut s: AppState) {
+    s.first_wanted_read = s.last_read_id + 1
+    s.messages = []
+    s.selected_seq = 0
+}
+
+pub fn AppState.leave_namespace(mut s: AppState) {
+    s.leave_view()
+    s.namespace_id += 1
+    s.pending_read = .None
+    s.read_keeps_status = false
+    s.pending_recount = []
+    s.entities = []
+}
+
+/// Applies finished work and hands over new work, without waiting for either. Returns whether
+/// anything on screen may have changed.
+pub fn AppState.pump_live(
+    mut s: AppState,
+    jobs: std.sync.Channel<sb_client.LiveJob>,
+    results: std.sync.Channel<sb_client.LiveResult>,
+) -> bool {
+    let changed = false
+    while results.try_recv() is .Ok(result) {
+        s.apply_live_result(result)
+        changed = true
+    }
+    while s.take_live_job() is .Some(job) { let _ = jobs.try_send(job) }
+    changed
+}

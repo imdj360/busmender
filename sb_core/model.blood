@@ -51,10 +51,26 @@ pub struct EntityInfo {
     max_size_mb: u64 = 1024
 }
 
+/// Message counts of one entity.
+@derive(Copy, Eq)
+pub struct EntityCounts {
+    active: u64 = 0
+    dead_letter: u64 = 0
+    scheduled: u64 = 0
+}
+
+/// `path` without surrounding spaces and slashes. Service Bus accepts neither in a link address.
+pub fn trim_entity_path(path: str) -> str {
+    let v: view str = path.trim()
+    while v.starts_with("/") { v = v[1..] }
+    while v.ends_with("/") { v = v[0..(v.len() - 1)] }
+    v.to_owned()
+}
+
 /// Entity that accepts sends on behalf of `entity_path`: the parent topic for a
 /// subscription, which cannot be sent to directly, and the entity itself otherwise.
 pub fn send_target(entity_path: str) -> str {
-    let end = entity_path.find("/Subscriptions/") catch { NotFound => return entity_path.clone() }
+    let end = std.text.ascii_lower_str(entity_path).find("/subscriptions/") catch { NotFound => return entity_path.clone() }
     let topic: view str = entity_path[0..end]
     topic.to_owned()
 }
@@ -66,13 +82,7 @@ pub fn replay_message_id(source_path: str, msg: ServiceBusMessage, salt: u64) ->
     let input = std.bytes.of_str("$source_path\n${msg.sequence_number}\n${msg.enqueued_time_utc}\n${msg.message_id}\n$salt")
     let key = std.bytes.of_str("replay-message-id")
     let digest = std.crypto.hmac_sha256(key.view_of(), input.view_of())
-    let out: str = "replay-"
-    for i in 0..16u64 {
-        let b = digest[i].to_u64()
-        out.push_byte(std.enc.hex_digit_lower(b / 16))
-        out.push_byte(std.enc.hex_digit_lower(b % 16))
-    }
-    out
+    "replay-${std.enc.hex_str(digest[0..16])}"
 }
 
 /// Key/value application property on a Service Bus message.
@@ -117,7 +127,8 @@ pub fn ServiceBusMessage.body_note(m: ServiceBusMessage) -> str {
         .Text => ""
         .Binary => {
             let size = m.body.len() / 4 * 3
-            if m.body.ends_with("==") { size -= 2 } else if m.body.ends_with("=") { size -= 1 }
+            let padding: u64 = if m.body.ends_with("==") { 2 } else if m.body.ends_with("=") { 1 } else { 0 }
+            if size >= padding { size -= padding }
             "Binary body, $size bytes, shown as Base64"
         }
         .AmqpValue => "AMQP value, not plain text"
@@ -132,11 +143,9 @@ pub struct MessageDraft {
     correlation_id: str = ""
     session_id: str = ""
     content_type: str = "application/json"
-    subject: str = ""
     body: str = ""
     /// Changes only: keep the original body instead of `body`.
     keep_body: bool = false
-    props: Vec<MessageProp> = []
 }
 
 /// Active backend connection mode.

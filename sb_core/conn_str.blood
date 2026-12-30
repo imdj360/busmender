@@ -32,7 +32,7 @@ pub fn parse_connection_string(raw: str) -> ConnectionConfig fails { SbError } {
             "endpoint" => endpoint = vt.clone()
             "sharedaccesskeyname" => key_name = vt.clone()
             "sharedaccesskey" => key_val = vt.clone()
-            "entitypath" => entity_path = vt.clone()
+            "entitypath" => entity_path = trim_entity_path(vt)
             "usedevelopmentemulator" => {
                 use_emulator = std.text.eq_ignore_ascii_case(vt, "true")
             }

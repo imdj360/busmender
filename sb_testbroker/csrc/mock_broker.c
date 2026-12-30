@@ -31,9 +31,11 @@
 #include <time.h>
 #include <unistd.h>
 
+enum { RELEASES_PER_TURN = 20, DRAIN_TURNS = 10 };
 enum { MAX_DLQ = 1000, MAX_AUDIENCES = 8, MAX_SENDERS = 8 };
 enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 4, FLAG_IGNORE_SENDS = 8, FLAG_DETECT_DUPLICATES = 16,
-       FLAG_BINARY_BODY = 32, FLAG_LIST_BODY = 64, FLAG_LONG_DESCRIPTION = 128 };
+       FLAG_BINARY_BODY = 32, FLAG_LIST_BODY = 64, FLAG_LONG_DESCRIPTION = 128, FLAG_ALTERNATE_STATUS = 256,
+       FLAG_SLOW_RELEASES = 512 };
 enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3 };
 
 typedef enum { MSG_AVAILABLE, MSG_LOCKED, MSG_REMOVED } msg_state;
@@ -66,6 +68,11 @@ typedef struct {
     broker *b;
     pn_connection_driver_t driver;
     pn_link_t *dlq_out;
+    uint32_t releases[MAX_DLQ];
+    uint32_t releases_due;
+    uint32_t releases_done;
+    int drain_turns;
+    pn_delivery_t *release_deliveries[MAX_DLQ];
     pn_link_t *cbs_out;
     pn_link_t *mgmt_out;
     pn_message_t *mgmt_reply;
@@ -169,6 +176,17 @@ static pn_message_t *make_message(const broker *b, uint32_t seq, bool dead) {
     pn_data_exit(p);
     put_body(b, m, seq);
     return m;
+}
+
+static void put_status(const broker *b, pn_message_t *m, const char *key, const char *alternate_key, int status) {
+    bool alternate = b->flags & FLAG_ALTERNATE_STATUS;
+    pn_data_t *p = pn_message_properties(m);
+    pn_data_put_map(p);
+    pn_data_enter(p);
+    put_str(p, alternate ? alternate_key : key);
+    if (alternate) pn_data_put_long(p, status);
+    else pn_data_put_int(p, status);
+    pn_data_exit(p);
 }
 
 static char *encode(pn_message_t *m, size_t *n) {
@@ -362,6 +380,12 @@ static void refuse_link(pn_link_t *l, const char *name, const char *description)
     pn_link_close(l);
 }
 
+static void add_sender(conn_state *c, pn_link_t *l) {
+    if (c->sender_count == MAX_SENDERS) return;
+    client_sender s = {.link = l, .credit_at_ms = mono_ms() + c->b->credit_delay_ms, .credited = false};
+    c->senders[c->sender_count++] = s;
+}
+
 static void on_link_open(conn_state *c, pn_link_t *l) {
     pn_terminus_copy(pn_link_source(l), pn_link_remote_source(l));
     pn_terminus_copy(pn_link_target(l), pn_link_remote_target(l));
@@ -382,7 +406,7 @@ static void on_link_open(conn_state *c, pn_link_t *l) {
     if (strstr(address, "/$management")) {
         pn_link_open(l);
         if (broker_sends) c->mgmt_out = l;
-        else pn_link_flow(l, 10);
+        else add_sender(c, l);
         return;
     }
     if (broker_sends) {
@@ -396,10 +420,7 @@ static void on_link_open(conn_state *c, pn_link_t *l) {
         return;
     }
     pn_link_open(l);
-    if (c->sender_count < MAX_SENDERS) {
-        client_sender s = {.link = l, .credit_at_ms = mono_ms() + c->b->credit_delay_ms, .credited = false};
-        c->senders[c->sender_count++] = s;
-    }
+    add_sender(c, l);
 }
 
 static int64_t request_field(pn_message_t *req, const char *name) {
@@ -451,12 +472,7 @@ static pn_message_t *answer_peek(const broker *b, const char *address, pn_messag
     pn_data_exit(body);
     pn_data_exit(body);
 
-    pn_data_t *p = pn_message_properties(reply);
-    pn_data_put_map(p);
-    pn_data_enter(p);
-    put_str(p, "statusCode");
-    pn_data_put_int(p, found > 0 ? 200 : 204);
-    pn_data_exit(p);
+    put_status(b, reply, "statusCode", "status-code", found > 0 ? 200 : 204);
     return reply;
 }
 
@@ -494,6 +510,13 @@ static void on_dlq_outcome(conn_state *c, pn_delivery_t *d) {
     if (outcome == PN_ACCEPTED) {
         if (c->b->flags & FLAG_IGNORE_COMPLETION) return;
         c->b->dlq[seq] = MSG_REMOVED;
+    } else if (outcome == PN_RELEASED && (c->b->flags & FLAG_SLOW_RELEASES)) {
+        pn_delivery_clear(d);
+        if (c->releases_due < MAX_DLQ) {
+            c->release_deliveries[c->releases_due] = d;
+            c->releases[c->releases_due++] = seq;
+        }
+        return;
     } else if (outcome == PN_RELEASED) {
         c->b->dlq[seq] = MSG_AVAILABLE;
     } else {
@@ -517,6 +540,14 @@ static void handle_event(conn_state *c, pn_event_t *ev) {
     }
 }
 
+static void send_dead_letters(conn_state *c) {
+    for (uint32_t seq = 1; c->dlq_out && seq <= c->b->dlq_count && pn_link_credit(c->dlq_out) > 0; seq++) {
+        if (c->b->dlq[seq] != MSG_AVAILABLE) continue;
+        c->b->dlq[seq] = MSG_LOCKED;
+        send_message(c, c->dlq_out, make_message(c->b, seq, true), (void *)(uintptr_t)seq);
+    }
+}
+
 static void produce(conn_state *c) {
     for (int i = 0; i < c->sender_count; i++) {
         if (!c->senders[i].credited && mono_ms() >= c->senders[i].credit_at_ms) {
@@ -526,12 +557,7 @@ static void produce(conn_state *c) {
     }
     while (c->cbs_out && c->cbs_replies_due > 0 && pn_link_credit(c->cbs_out) > 0) {
         pn_message_t *m = pn_message();
-        pn_data_t *p = pn_message_properties(m);
-        pn_data_put_map(p);
-        pn_data_enter(p);
-        put_str(p, "status-code");
-        pn_data_put_int(p, 202);
-        pn_data_exit(p);
+        put_status(c->b, m, "status-code", "statusCode", 202);
         send_message(c, c->cbs_out, m, NULL);
         c->cbs_replies_due--;
     }
@@ -539,10 +565,16 @@ static void produce(conn_state *c) {
         send_message(c, c->mgmt_out, c->mgmt_reply, NULL);
         c->mgmt_reply = NULL;
     }
-    for (uint32_t seq = 1; c->dlq_out && seq <= c->b->dlq_count && pn_link_credit(c->dlq_out) > 0; seq++) {
-        if (c->b->dlq[seq] != MSG_AVAILABLE) continue;
-        c->b->dlq[seq] = MSG_LOCKED;
-        send_message(c, c->dlq_out, make_message(c->b, seq, true), (void *)(uintptr_t)seq);
+    send_dead_letters(c);
+    // Released messages go out again on the next turn if the client still has credit.
+    for (int i = 0; i < RELEASES_PER_TURN && c->releases_done < c->releases_due; i++, c->releases_done++) {
+        c->b->dlq[c->releases[c->releases_done]] = MSG_AVAILABLE;
+        pn_delivery_update(c->release_deliveries[c->releases_done], PN_RELEASED);
+        pn_delivery_settle(c->release_deliveries[c->releases_done]);
+    }
+    if (c->dlq_out && pn_link_get_drain(c->dlq_out) &&
+        (!(c->b->flags & FLAG_SLOW_RELEASES) || ++c->drain_turns > DRAIN_TURNS)) {
+        pn_link_drained(c->dlq_out);
     }
 }
 
@@ -578,7 +610,11 @@ static void serve(broker *b, int fd) {
         pthread_mutex_lock(&b->mu);
         pn_event_t *ev;
         while ((ev = pn_connection_driver_next_event(&c.driver)) != NULL) handle_event(&c, ev);
-        if (c.client_closed) open = false;
+        if (c.client_closed) {
+            open = false;
+            // With credit left, more messages were already on their way to the client.
+            if (b->flags & FLAG_SLOW_RELEASES) send_dead_letters(&c);
+        }
         if (open) produce(&c);
         pthread_mutex_unlock(&b->mu);
 

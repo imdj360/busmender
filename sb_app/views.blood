@@ -85,7 +85,7 @@ priv fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) {
         v.button_styled("ro_toggle", ro_label, ro_pill, .ToggleReadOnly)
         v.button_styled("btn_connect", "Connect", btn_secondary_style(mut v), .OpenConnectModal)
         v.button_styled("btn_refresh", "Refresh", btn_secondary_style(mut v), .Refresh)
-        v.button_styled("btn_send", "+ Send", btn_primary_style(mut v, !s.read_only), .OpenSendModal)
+        v.button_styled("btn_send", "+ Send", btn_primary_style(mut v, s.can_write()), .OpenSendModal)
     }
 }
 
@@ -480,7 +480,7 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>) {
 
         // Action Bar
         v.row("insp_actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            let unlocked = !s.read_only
+            let unlocked = s.can_write()
             let edit_st = if unlocked {
                 btn_secondary_style(mut v)
             } else {
@@ -532,7 +532,7 @@ priv fn draw_status_bar(s: AppState, mut v: ui.View<Msg>) {
     v.row("status_bar", ui.Box { w: .Fill, h: ui.Sizing.fixed(30.0), gap: 12.0, align: .Center, style: bar_st }) { mut v =>
         v.text("st_msg", s.status_text, status_st)
         v.spacer("st_sp", .Fill, .Hug)
-        v.text("st_cap", "caps: ServiceBusRead  •", meta_st)
+        v.text("st_cap", "${s.access_label()}  •", meta_st)
         v.text("st_ver", "Blood 0.0.28  •  ${s.proton_version}", meta_st)
     }
 }
@@ -617,7 +617,7 @@ priv fn draw_replay_id_modal(s: AppState, mut v: ui.View<Msg>) {
             v.row("rid_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.spacer("rid_sp", .Fill, .Hug)
                 v.button_styled("rid_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
-                v.button_styled("rid_go", "Replay with New ID", btn_primary_style(mut v, true), .ConfirmReplayNewId)
+                v.button_styled("rid_go", "Replay with New ID", btn_primary_style(mut v, s.can_write()), .ConfirmReplayNewId)
             }
         }
     }
@@ -678,8 +678,16 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
 
-            v.text("sm_ctl", "Content-Type", lbl_st)
-            v.field("sm_ct", "application/json", s.send_content_type, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendContentType { text } })
+            v.row("sm_meta", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                v.col("sm_sid_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("sm_sid_l", "Session ID", lbl_st)
+                    v.field("sm_sid", if s.lacks_session_id() { "required by this entity" } else { empty_hint }, s.send_session_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendSessionId { text } })
+                }
+                v.col("sm_ct_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("sm_ctl", "Content-Type", lbl_st)
+                    v.field("sm_ct", "application/json", s.send_content_type, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendContentType { text } })
+                }
+            }
 
             v.text("sm_bl", "Payload Body", lbl_st)
             if s.send_keep_body {
@@ -691,7 +699,7 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
             v.row("sm_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.spacer("sm_sp", .Fill, .Hug)
                 v.button_styled("sm_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
-                v.button_styled("sm_submit", submit_label, btn_primary_style(mut v, true), .SubmitSend)
+                v.button_styled("sm_submit", submit_label, btn_primary_style(mut v, s.can_write()), .SubmitSend)
             }
         }
     }

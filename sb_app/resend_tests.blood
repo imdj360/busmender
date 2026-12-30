@@ -15,7 +15,7 @@ test "editing an active message sends a copy of the original, not a new message"
     send_msg(mut s, .SetSendBody { text: "fixed" })
     send_msg(mut s, .SubmitSend)
     assert s.modal == .None
-    assert s.pending_op == .ResendCopy
+    assert s.will_write(.Resend)
     assert s.replay_source_seq == 7
     assert s.edited_draft().body == "fixed"
     assert !s.edited_draft().keep_body
@@ -56,19 +56,19 @@ test "resending needs a new ID when the target would discard the copy" {
     let s = active_state("dedup", .Text)
     send_msg(mut s, .OpenEditResend)
     send_msg(mut s, .SubmitSend)
-    assert s.pending_op == .None
+    assert s.pending_write is .None
     assert s.modal == .Send
     assert s.status_is_error
     send_msg(mut s, .GenerateReplayId)
     send_msg(mut s, .SubmitSend)
-    assert s.pending_op == .ResendCopy
+    assert s.will_write(.Resend)
 }
 
 test "resending keeps the ID when the target could not be checked, since the original stays" {
     let s = active_state("not-listed", .Text)
     send_msg(mut s, .OpenEditResend)
     send_msg(mut s, .SubmitSend)
-    assert s.pending_op == .ResendCopy
+    assert s.will_write(.Resend)
 }
 
 test "read-only mode blocks a resend" {
@@ -76,5 +76,32 @@ test "read-only mode blocks a resend" {
     send_msg(mut s, .OpenEditResend)
     s.read_only = true
     send_msg(mut s, .SubmitSend)
-    assert s.pending_op == .None
+    assert s.pending_write is .None
+}
+
+test "a new message can carry a session ID" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), false, "test")
+    send_msg(mut s, .SelectEntity { path: "payments" })
+    send_msg(mut s, .OpenSendModal)
+    send_msg(mut s, .SubmitSend)
+    assert s.modal == .Send
+    assert s.status_is_error
+    assert s.status_text.contains("session ID")
+
+    send_msg(mut s, .SetSendSessionId { text: "acct-1" })
+    send_msg(mut s, .SubmitSend)
+    assert s.modal == .None
+    let active = s.mem_store.peek("payments", .Active, 0, 50)?
+    assert active[active.len() - 1].session_id == "acct-1"
+}
+
+test "a resend starts with the session ID of the original" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), false, "test")
+    send_msg(mut s, .SelectSubQueue { sq: .Active })
+    send_msg(mut s, .SelectEntity { path: "payments" })
+    send_msg(mut s, .OpenEditResend)
+    assert s.send_session_id == "acct-402"
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .OpenSendModal)
+    assert s.send_session_id == ""
 }

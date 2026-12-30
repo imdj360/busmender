@@ -1,0 +1,270 @@
+namespace sb_app
+
+fn AppState.take_read(mut s: AppState) -> sb_client.ReadRequest {
+    if s.take_live_job() is .Some(.Read { request }) { return request.clone() }
+    assert false
+    sb_client.ReadRequest { id: 0, namespace_id: 0, config: s.config.clone(), entity: "", sub_queue: .Active, list_entities: false, keep_status: false }
+}
+
+fn AppState.take_write(mut s: AppState) -> sb_client.LiveWrite {
+    if s.take_live_job() is .Some(.Write { write }) { return write.clone() }
+    assert false
+    sb_client.LiveWrite { kind: .Send, config: s.config.clone(), target: "" }
+}
+
+fn AppState.finish_read(mut s: AppState, request: sb_client.ReadRequest, message_id: str) {
+    s.apply_live_result(.Read { result: sb_client.ReadResult {
+        request: request.clone()
+        entity: request.entity.clone()
+        messages: [sb_core.ServiceBusMessage { sequence_number: 50, message_id: message_id.clone() }]
+    } })
+}
+
+fn AppState.finish_refresh(mut s: AppState, request: sb_client.ReadRequest, path: str) {
+    s.apply_live_result(.Read { result: sb_client.ReadResult {
+        request: request.clone()
+        entity: path.clone()
+        entities: .Some([sb_core.EntityInfo { kind: .Queue, name: path.clone(), path: path.clone() }])
+    } })
+}
+
+fn AppState.finish_write(mut s: AppState, write: sb_client.LiveWrite, error: str) {
+    s.apply_live_result(.Write { write: write.clone(), error: error.clone() })
+}
+
+test "messages of an entity the user has left are ignored" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .SelectEntity { path: "dedup" })
+    let left = s.take_read()
+    send_msg(mut s, .SelectEntity { path: "orders-retry" })
+    let status = s.status_text.clone()
+    s.finish_read(left, "from-dedup")
+    assert s.selected_entity == "orders-retry"
+    assert s.messages.len() == 0
+    assert s.status_text == status
+}
+
+test "an older read never replaces a newer one" {
+    let s = live_state(1u16, "orders")
+    s.pending_read = .Peek
+    let older = s.take_read()
+    s.pending_read = .Peek
+    let newer = s.take_read()
+    s.finish_read(newer, "new")
+    s.finish_read(older, "old")
+    assert s.messages[0].message_id == "new"
+}
+
+test "a refreshed entity list is kept when the user has moved to another entity" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .Refresh)
+    let refresh = s.take_read()
+    send_msg(mut s, .SelectEntity { path: "dedup" })
+    s.finish_refresh(refresh, "brand-new")
+    assert s.entities.len() == 1
+    assert s.selected_entity == "dedup"
+}
+
+test "results from a previous namespace are ignored" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .Refresh)
+    let refresh = s.take_read()
+    send_msg(mut s, .ConnectDemo)
+    let demo_entities = s.entities.len()
+    s.finish_refresh(refresh, "old-namespace")
+    assert s.entities.len() == demo_entities
+    assert s.selected_entity == "orders"
+    assert s.messages.len() > 0
+}
+
+test "switching to demo mode drops a read that has not started" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .Refresh)
+    send_msg(mut s, .ConnectDemo)
+    assert s.take_live_job() is .None
+}
+
+test "a click after submitting does not replace or redirect the write" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .ReplaySelected)
+    send_msg(mut s, .SelectEntity { path: "dedup" })
+    let w = s.take_write()
+    assert w.kind == .Replay
+    assert w.source == "orders"
+    assert w.target == "orders"
+    assert w.seq == 1
+    assert w.config.port == 1u16
+    assert s.take_read().entity == "dedup"
+}
+
+test "a second write waits for the first" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .ReplaySelected)
+    let first = s.take_write()
+    send_msg(mut s, .ReplaySelected)
+    assert s.pending_write is .None
+    assert s.status_is_error
+
+    send_msg(mut s, .OpenSendModal)
+    send_msg(mut s, .SubmitSend)
+    assert s.pending_write is .None
+    assert s.modal == .Send
+
+    s.finish_write(first, "")
+    send_msg(mut s, .SubmitSend)
+    assert s.will_write(.Send)
+}
+
+test "a replayed message leaves the list at once" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .ReplaySelected)
+    let w = s.take_write()
+    s.finish_write(w, "")
+    assert s.messages.len() == 0
+}
+
+test "the result of a write stays visible while the list refreshes" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .ReplaySelected)
+    let w = s.take_write()
+    s.finish_write(w, "")
+    let refresh = s.take_read()
+    s.finish_read(refresh, "x")
+    assert s.messages.len() == 1
+    assert s.status_text.contains("Replayed DLQ #1")
+}
+
+test "a write that finishes after switching to demo mode starts no live read" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .ReplaySelected)
+    let w = s.take_write()
+    send_msg(mut s, .ConnectDemo)
+    s.finish_write(w, "")
+    assert s.take_live_job() is .None
+    assert s.messages.len() > 0
+}
+
+test "a refresh behind the new ID prompt does not change which message is replayed" {
+    let s = live_state(1u16, "dedup")
+    send_msg(mut s, .Refresh)
+    let refresh = s.take_read()
+    send_msg(mut s, .ReplaySelected)
+    assert s.modal == .ReplayNewId
+    let expected = sb_core.replay_message_id("dedup", s.messages[0], 0)
+    s.finish_read(refresh, "another")
+    send_msg(mut s, .ConfirmReplayNewId)
+    let w = s.take_write()
+    assert w.seq == 1
+    let .Some(change) = w.change else { assert false; return }
+    assert change.message_id == expected
+}
+
+test "a slow namespace never has more than two reads running" {
+    let s = live_state(1u16, "orders")
+    s.pending_read = .Peek
+    let first = s.take_read()
+    s.pending_read = .Peek
+    let _ = s.take_read()
+    send_msg(mut s, .SelectEntity { path: "dedup" })
+    assert s.take_live_job() is .None
+    s.finish_read(first, "x")
+    assert s.take_read().entity == "dedup"
+}
+
+test "connecting opens the first entity that can hold messages" {
+    let cfg = sb_core.ConnectionConfig.emulator("Config.json")
+    assert AppState.initial(cfg, true, "test").selected_entity == ""
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), true, "test")
+    send_msg(mut s, .ConnectEmulator)
+    assert s.selected_entity == ""
+    s.conn_input = "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=k;EntityPath=mine"
+    send_msg(mut s, .ConnectCloud)
+    assert s.selected_entity == "mine"
+}
+
+test "finished work waiting in the channel is applied" {
+    let s = live_state(1u16, "orders")
+    s.pending_read = .Peek
+    let request = s.take_read()
+    let jobs = std.sync.Channel.new<sb_client.LiveJob>(0)
+    let results = std.sync.Channel.new<sb_client.LiveResult>(0)
+    let _ = results.try_send(.Read { result: sb_client.ReadResult { request, entity: "orders", messages: [sb_core.ServiceBusMessage { sequence_number: 9 }] } })
+    assert s.pump_live(jobs, results)
+    assert s.messages[0].sequence_number == 9
+    assert !s.pump_live(jobs, results)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+}
+
+test "a write to the cloud refreshes the counts of the entities it touched" {
+    let s = live_state(1u16, "orders")
+    s.config.mode = .AzureCloud
+    send_msg(mut s, .ReplaySelected)
+    let w = s.take_write()
+    s.finish_write(w, "")
+    let request = s.take_read()
+    assert request.recount == ["orders"]
+    s.apply_live_result(.Read { result: sb_client.ReadResult {
+        request: request.clone()
+        entity: "orders"
+        counts: [sb_client.EntityRecount { path: "orders", counts: sb_core.EntityCounts { active: 6, dead_letter: 2 } }]
+    } })
+    let .Some(info) = s.selected_entity_info() else { assert false; return }
+    assert info.active_count == 6
+    assert info.dlq_count == 2
+}
+
+test "connecting forgets the pasted connection string" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), true, "test")
+    s.conn_input = "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=k"
+    send_msg(mut s, .ConnectCloud)
+    assert s.conn_input == ""
+    assert s.config.shared_access_key == "k"
+}
+
+test "the status bar says whether writes are unlocked" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), true, "test")
+    assert s.access_label() == "Read-only"
+    send_msg(mut s, .ToggleReadOnly)
+    assert s.access_label() == "Writes unlocked"
+}
+
+test "an older refresh never replaces a newer entity list" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .Refresh)
+    let older = s.take_read()
+    send_msg(mut s, .Refresh)
+    let newer = s.take_read()
+    s.finish_refresh(newer, "new")
+    s.finish_refresh(older, "old")
+    assert s.entities[0].path == "new"
+}
+
+test "an older refresh does not undo newer counts" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .Refresh)
+    let older = s.take_read()
+    s.pending_read = .Peek
+    let recount = s.take_read()
+    s.apply_live_result(.Read { result: sb_client.ReadResult {
+        request: recount.clone()
+        entity: "orders"
+        counts: [sb_client.EntityRecount { path: "orders", counts: sb_core.EntityCounts { active: 6 } }]
+    } })
+    s.finish_refresh(older, "orders")
+    let .Some(info) = s.selected_entity_info() else { assert false; return }
+    assert info.active_count == 6
+}
+
+test "a refresh right after a write reports its own result" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .ReplaySelected)
+    let w = s.take_write()
+    s.finish_write(w, "")
+    send_msg(mut s, .Refresh)
+    assert !s.take_read().keep_status
+
+    s.read_keeps_status = true
+    send_msg(mut s, .ConnectEmulator)
+    assert !s.take_read().keep_status
+}

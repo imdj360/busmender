@@ -206,3 +206,16 @@ test "a body that is not text is described" {
     assert ServiceBusMessage { sequence_number: 1, body: "//4A", body_format: .Binary }.body_note().contains("3 bytes")
     assert ServiceBusMessage { sequence_number: 1, body: "[42]", body_format: .AmqpValue }.body_note().contains("AMQP value")
 }
+
+test "a malformed Base64 body is described without crashing" {
+    for body in ["=", "==", "a="] {
+        assert ServiceBusMessage { sequence_number: 1, body: body.clone(), body_format: .Binary }.body_note().contains("Binary body")
+    }
+}
+
+test "slashes around an entity path are dropped" {
+    let cfg = parse_connection_string("Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=k;EntityPath=/orders/")?
+    assert cfg.entity_path == "orders"
+    assert trim_entity_path(" /events/Subscriptions/billing ") == "events/Subscriptions/billing"
+    assert trim_entity_path("/") == ""
+}

@@ -3,93 +3,66 @@ namespace sb_client
 /// Parses a Microsoft Azure Service Bus Emulator `Config.json` into `EntityInfo` rows.
 pub fn parse_emulator_config(json_text: str) -> Vec<sb_core.EntityInfo> fails { sb_core.SbError } {
     let bytes = std.bytes.of_str(json_text)
-    let root = std.json.Cursor.new(bytes.view_of())
     let out: Vec<sb_core.EntityInfo> = []
-
-    let user_cfg = root.opt_field("UserConfig") catch {
+    try {
+        read_config(std.json.Cursor.new(bytes.view_of()), mut out)?
+    } catch {
         e => fail sb_core.SbError.Protocol { detail: "invalid emulator Config.json: $e" }
     }
-    let .Some(uc) = user_cfg else {
-        return out
-    }
-    let namespaces_opt = uc.opt_field("Namespaces") catch { _ => .None }
-    let .Some(ns_arr) = namespaces_opt else {
-        return out
-    }
-
-    let ns_cur = ns_arr
-    loop {
-        let ns_opt = ns_cur.next_elem() catch { _ => .None }
-        let .Some(ns) = ns_opt else { break }
-
-        // Queues
-        let queues_opt = ns.opt_field("Queues") catch { _ => .None }
-        if queues_opt is .Some(q_arr) {
-            let qc = q_arr
-            loop {
-                let q_opt = qc.next_elem() catch { _ => .None }
-                let .Some(q) = q_opt else { break }
-                let name = q.str_or("Name", "") catch { _ => "" }
-                if !name.is_empty() {
-                    let requires_session: bool = match (q.opt_field("Properties") catch { _ => .None }) {
-                        .Some(p) => p.bool_or("RequiresSession", false) catch { _ => false }
-                        .None => false
-                    }
-                    out.push(sb_core.EntityInfo {
-                        kind: .Queue
-                        name: name.clone()
-                        path: name
-                        requires_session
-                        duplicate_detection: duplicate_detection(q)
-                    })
-                }
-            }
-        }
-
-        // Topics + Subscriptions
-        let topics_opt = ns.opt_field("Topics") catch { _ => .None }
-        if topics_opt is .Some(t_arr) {
-            let tc = t_arr
-            loop {
-                let t_opt = tc.next_elem() catch { _ => .None }
-                let .Some(t) = t_opt else { break }
-                let topic_name = t.str_or("Name", "") catch { _ => "" }
-                if !topic_name.is_empty() {
-                    out.push(sb_core.EntityInfo {
-                        kind: .Topic
-                        name: topic_name.clone()
-                        path: topic_name.clone()
-                        duplicate_detection: duplicate_detection(t)
-                    })
-                    let subs_opt = t.opt_field("Subscriptions") catch { _ => .None }
-                    if subs_opt is .Some(s_arr) {
-                        let sc = s_arr
-                        loop {
-                            let s_opt = sc.next_elem() catch { _ => .None }
-                            let .Some(sub) = s_opt else { break }
-                            let sub_name = sub.str_or("Name", "") catch { _ => "" }
-                            if !sub_name.is_empty() {
-                                out.push(sb_core.EntityInfo {
-                                    kind: .Subscription
-                                    name: sub_name.clone()
-                                    path: "$topic_name/Subscriptions/$sub_name"
-                                    parent_topic: topic_name.clone()
-                                })
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     out
 }
 
+priv fn read_config(root: std.json.Cursor, mut out: Vec<sb_core.EntityInfo>) fails { std.json.Bad } {
+    let .Some(user_config) = root.opt_field("UserConfig")? else { return }
+    let .Some(list) = user_config.opt_field("Namespaces")? else { return }
+    let namespaces = list
+    while namespaces.next_elem()? is .Some(ns) {
+        if ns.opt_field("Queues")? is .Some(list) {
+            let queues = list
+            while queues.next_elem()? is .Some(q) { read_entity(q, .Queue, mut out)? }
+        }
+        if ns.opt_field("Topics")? is .Some(list) {
+            let topics = list
+            while topics.next_elem()? is .Some(t) {
+                read_entity(t, .Topic, mut out)?
+                read_subscriptions(t, mut out)?
+            }
+        }
+    }
+}
+
+priv fn read_entity(e: std.json.Cursor, kind: sb_core.EntityKind, mut out: Vec<sb_core.EntityInfo>) fails { std.json.Bad } {
+    let name = e.str_or("Name", "")?
+    if name.is_empty() { return }
+    out.push(sb_core.EntityInfo {
+        kind
+        name: name.clone()
+        path: name
+        requires_session: property_is_on(e, "RequiresSession")?
+        duplicate_detection: if property_is_on(e, "RequiresDuplicateDetection")? { .On } else { .Off }
+    })
+}
+
+priv fn read_subscriptions(topic: std.json.Cursor, mut out: Vec<sb_core.EntityInfo>) fails { std.json.Bad } {
+    let topic_name = topic.str_or("Name", "")?
+    let .Some(list) = topic.opt_field("Subscriptions")? else { return }
+    if topic_name.is_empty() { return }
+    let subscriptions = list
+    while subscriptions.next_elem()? is .Some(sub) {
+        let name = sub.str_or("Name", "")?
+        if name.is_empty() { continue }
+        out.push(sb_core.EntityInfo {
+            kind: .Subscription
+            name: name.clone()
+            path: "$topic_name/Subscriptions/$name"
+            parent_topic: topic_name.clone()
+            requires_session: property_is_on(sub, "RequiresSession")?
+        })
+    }
+}
+
 /// An absent setting means off, which is the service default.
-priv fn duplicate_detection(entity: std.json.Cursor) -> sb_core.DuplicateDetection {
-    let props = entity.opt_field("Properties") catch { _ => return .Unknown }
-    let .Some(p) = props else { return .Off }
-    let on = p.bool_or("RequiresDuplicateDetection", false) catch { _ => return .Unknown }
-    if on { .On } else { .Off }
+priv fn property_is_on(e: std.json.Cursor, name: str) -> bool fails { std.json.Bad } {
+    let .Some(props) = e.opt_field("Properties")? else { return false }
+    props.bool_or(name, false)?
 }
