@@ -21,6 +21,7 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             .Connect => draw_connect_modal(s, mut v)
             .Send => draw_send_modal(s, mut v)
             .ReplayNewId => draw_replay_id_modal(s, mut v)
+            .ReplayGroup => draw_replay_group_modal(s, mut v)
             .None => ()
         }
     }
@@ -291,6 +292,9 @@ priv fn draw_message_list(s: AppState, mut v: ui.View<Msg>) {
             } else {
                 for i in 0..filtered.len() { draw_message_card(s, filtered[i], mut v, i) }
             }
+            if s.has_more {
+                v.button_styled("load_more", if s.is_loading() { "Loading…" } else { "Load more" }, btn_secondary_style(mut v), .LoadMore)
+            }
         }
     }
 }
@@ -306,12 +310,17 @@ priv fn draw_reason_header(s: AppState, g: sb_core.ReasonGroup, mut v: ui.View<M
     let label_st = text_style(mut v, col_red(), font_semibold(12.0))
     let count_st = text_style(mut v, col_red(), font_tabular(12.0))
     let reason = g.reason.clone()
+    let replayed = g.reason.clone()
+    let replay_st = small_button_style(mut v, s.can_write())
     v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
-        v.text("rh_arrow", if s.is_collapsed(g.reason) { "▸" } else { "▾" }, label_st)
-        v.text("rh_label", sb_core.message_preview(g.label(), 42), label_st)
-        v.spacer("rh_sp", .Fill, .Hug)
-        v.text("rh_count", "${g.messages.len()}", count_st)
-        v.on_click(.ToggleReason { reason })
+        v.row("rh_toggle", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("rh_arrow", if s.is_collapsed(g.reason) { "▸" } else { "▾" }, label_st)
+            v.text("rh_label", sb_core.message_preview(g.label(), 34), label_st)
+            v.spacer("rh_sp", .Fill, .Hug)
+            v.text("rh_count", "${g.messages.len()}", count_st)
+            v.on_click(.ToggleReason { reason })
+        }
+        v.button_styled("rh_replay", "Replay all", replay_st, .ReplayGroup { reason: replayed })
     }
 }
 
@@ -542,6 +551,9 @@ priv fn draw_status_bar(s: AppState, mut v: ui.View<Msg>) {
 
     v.row("status_bar", ui.Box { w: .Fill, h: ui.Sizing.fixed(30.0), gap: 12.0, align: .Center, style: bar_st }) { mut v =>
         v.text("st_msg", s.status_text, status_st)
+        if s.group.running {
+            v.button_styled("st_stop", if s.group.stopping { "Stopping…" } else { "Stop" }, small_button_style(mut v, !s.group.stopping), .StopGroupReplay)
+        }
         v.spacer("st_sp", .Fill, .Hug)
         v.text("st_cap", "${s.access_label()}  •", meta_st)
         v.text("st_ver", "Blood 0.0.28  •  ${s.proton_version}", meta_st)
@@ -629,6 +641,50 @@ priv fn draw_replay_id_modal(s: AppState, mut v: ui.View<Msg>) {
                 v.spacer("rid_sp", .Fill, .Hug)
                 v.button_styled("rid_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
                 v.button_styled("rid_go", "Replay with New ID", btn_primary_style(mut v, s.can_write()), .ConfirmReplayNewId)
+            }
+        }
+    }
+}
+
+priv fn draw_replay_group_modal(s: AppState, mut v: ui.View<Msg>) {
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000, 0.65))
+        overlay: true
+        blocks_input: true
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_pane())
+        border: .Some(col_border_strong())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.45
+    })
+    let title_st = text_style(mut v, col_text(), font_bold(15.0))
+    let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
+    let warn_st = text_style(mut v, col_amber(), font_regular(12.0))
+    let count = s.group.items.len()
+    let what = if count == 1 { "1 dead letter" } else { "$count dead letters" }
+    let notes = s.group_notes()
+
+    v.col("rgr_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("rgr_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("rgr_title", "Replay $what to ${s.group.target}?", title_st)
+            v.text("rgr_reason", "Reason: ${sb_core.message_preview(s.group.label, 70)}", sub_st)
+            if !notes.is_empty() {
+                v.col("rgr_warn", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>
+                    for i in 0..notes.len() {
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("rgr_warn_txt", notes[i], warn_st) }
+                    }
+                }
+            }
+            v.text("rgr_note", "Each copy is confirmed before its original is removed. A message that is refused is skipped and stays here. If it is unclear whether a copy arrived, the replay stops.", sub_st)
+            v.row("rgr_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("rgr_sp", .Fill, .Hug)
+                v.button_styled("rgr_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
+                v.button_styled("rgr_go", "Replay $count", btn_primary_style(mut v, s.can_write()), .ConfirmReplayGroup)
             }
         }
     }

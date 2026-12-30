@@ -1,6 +1,6 @@
 namespace sb_client
 
-/// Messages loaded from a live entity; there is no paging yet.
+/// Messages loaded from a live entity at a time.
 pub const PEEK_LIMIT: u32 = 50
 
 @derive(Copy, Eq, Hash)
@@ -19,6 +19,8 @@ pub struct LiveWrite {
     seq: u64 = 0
     target: str
     change: Option<sb_core.MessageDraft> = .None
+    /// Dead letters to replay together, instead of `seq` with `change`.
+    items: Vec<sb_core.ReplayItem> = []
 }
 
 pub struct ReadRequest {
@@ -32,6 +34,9 @@ pub struct ReadRequest {
     keep_status: bool
     /// Entities whose message counts to read again.
     recount: Vec<str> = []
+    /// Where to start; 0 is the head of the queue.
+    from_seq: u64 = 0
+    wanted: u32 = PEEK_LIMIT
 }
 
 pub struct EntityRecount {
@@ -55,8 +60,8 @@ pub enum LiveJob {
 
 pub enum LiveResult {
     Read { result: ReadResult }
-    /// `error` is empty when the write succeeded.
-    Write { write: LiveWrite, error: str }
+    /// `error` is empty when the write succeeded. `report` is only about `write.items`.
+    Write { write: LiveWrite, error: str, report: sb_core.ReplayReport }
 }
 
 /// Runs a job on the calling thread, which blocks until the network answers or times out.
@@ -68,13 +73,14 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
             }
         }
         .Write { write } => {
-            let error = provide { BrokerWrite(write.config.clone()) } {
+            provide { BrokerWrite(write.config.clone()) } {
                 try {
-                    run_write(write)?
-                    ""
-                } catch { e => "$e" }
+                    let report = run_write(write)?
+                    .Write { write: write.clone(), error: "", report }
+                } catch {
+                    e => .Write { write: write.clone(), error: "$e", report: sb_core.ReplayReport {} }
+                }
             }
-            .Write { write: write.clone(), error }
         }
     }
 }
@@ -99,7 +105,7 @@ fn run_read(request: ReadRequest) -> ReadResult needs { sb_core.ServiceBusRead }
         out.entities = .Some(listed)
     }
     if out.entity.is_empty() { return out }
-    out.messages = sb_core.ServiceBusRead.peek(out.entity, request.sub_queue, 0, PEEK_LIMIT) catch {
+    out.messages = sb_core.ServiceBusRead.peek(out.entity, request.sub_queue, request.from_seq, request.wanted) catch {
         e => {
             out.error = "Could not peek ${out.entity}: $e"
             return out
@@ -117,13 +123,15 @@ priv fn first_with_messages(entities: Vec<sb_core.EntityInfo>) -> str {
 }
 
 /// Holds `ServiceBusWrite` only.
-priv fn run_write(w: LiveWrite) needs { sb_core.ServiceBusWrite } fails { sb_core.SbError } {
+priv fn run_write(w: LiveWrite) -> sb_core.ReplayReport needs { sb_core.ServiceBusWrite } fails { sb_core.SbError } {
+    if !w.items.is_empty() { return sb_core.ServiceBusWrite.replay_many(w.source, w.target, w.items)? }
     let draft = w.change ?? sb_core.MessageDraft {}
     match w.kind {
         .Send => sb_core.ServiceBusWrite.send(w.target, draft)?
         .Resend => sb_core.ServiceBusWrite.resend(w.source, w.target, w.seq, draft)?
         .Replay => sb_core.ServiceBusWrite.replay_dlq(w.source, w.target, w.seq, w.change)?
     }
+    sb_core.ReplayReport {}
 }
 
 /// Runs jobs until `jobs` is closed. Meant for a worker thread.

@@ -19,3 +19,21 @@ test "a read runs with no authority to write" {
         assert r.counts[0].counts.dead_letter == 3
     }
 }
+
+test "a read starts and ends where it was asked to" {
+    provide { sb_core.MemRead(sb_core.MemStore.seeded()) } {
+        let r = run_read(ReadRequest {
+            id: 1
+            namespace_id: 0
+            config: sb_core.ConnectionConfig.demo()
+            entity: "orders"
+            sub_queue: .DeadLetter
+            list_entities: false
+            keep_status: false
+            from_seq: 982
+            wanted: 1
+        })
+        assert r.messages.len() == 1
+        assert r.messages[0].sequence_number == 987
+    }
+}

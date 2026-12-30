@@ -70,6 +70,21 @@ shareable extern service AmqpNative {
         mut err_buf: [u8],
         mut err_len: u32,
     ) -> i32 = "sb_amqp_replay_dlq"
+    fn replay_many(
+        host: std.ffi.CStr,
+        port: u16,
+        use_tls: i32,
+        sas_token: std.ffi.CStr,
+        entity_path: std.ffi.CStr,
+        target_path: std.ffi.CStr,
+        target_sas_token: std.ffi.CStr,
+        seqs: [u64],
+        new_ids: std.ffi.CStr,
+        timeout_ms: u32,
+        mut results: [u8],
+        mut err_buf: [u8],
+        mut err_len: u32,
+    ) -> i32 = "sb_amqp_replay_many"
 }
 
 pub fn probe_proton() -> str needs { AmqpNative } {
@@ -87,6 +102,9 @@ const PEEK_BUFFER_START: u64 = 2 * 1024 * 1024
 const PEEK_BUFFER_MAX: u64 = 64 * 1024 * 1024
 const PEEK_ATTEMPTS: u64 = 4
 const BUFFER_TOO_SMALL: i32 = -2
+const RESULT_REPLAYED: u8 = 1
+const RESULT_REFUSED: u8 = 2
+const RESULT_UNCERTAIN: u8 = 3
 
 /// Buffer size for `wanted` bytes, with room for messages that arrive meanwhile.
 fn peek_capacity(wanted: u64) -> Option<u64> {
@@ -265,6 +283,58 @@ pub fn amqp_replay_dlq(
         let msg = std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "AMQP replay failed"
         fail sb_core.SbError.Transport { detail: msg }
     }
+}
+
+/// Replays several dead letters of `entity_path` to `target_path` over one connection. A failure
+/// to connect is reported as a batch that stopped before its first message.
+pub fn amqp_replay_many(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    target_path: str,
+    items: Vec<sb_core.ReplayItem>,
+    sas_token: str,
+    target_sas_token: str,
+    timeout_ms: u32,
+) -> sb_core.ReplayReport needs { AmqpNative } fails { sb_core.SbError } {
+    let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let err_len: u32 = 0
+    let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
+    let results: Vec<u8> = Vec.filled(items.len(), 0u8)
+    let seqs: Vec<u64> = []
+    let new_ids = ""
+    for item in items {
+        seqs.push(item.seq)
+        new_ids = "$new_ids${item.new_id}\n"
+    }
+
+    let rc = provide { std.mem.Arena } {
+        let c_host = cstr(cfg.endpoint_host)?
+        let c_sas = cstr(sas_token)?
+        let c_ent = cstr(entity_path)?
+        let c_target = cstr(target_path)?
+        let c_target_sas = cstr(target_sas_token)?
+        let c_ids = cstr(new_ids)?
+        AmqpNative.replay_many(
+            c_host, cfg.port, use_tls, c_sas, c_ent,
+            c_target, c_target_sas,
+            seqs.view_of(), c_ids, timeout_ms,
+            mut results.items.slice_mut(0, results.len()),
+            mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
+        )
+    }
+
+    let msg = std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "AMQP replay failed"
+    let report = sb_core.ReplayReport {}
+    if rc != 0 { report.stopped = msg } else { report.refusal = msg }
+    for i in 0..items.len() {
+        match results[i] {
+            RESULT_REPLAYED => report.replayed.push(items[i].seq)
+            RESULT_REFUSED => report.refused.push(items[i].seq)
+            RESULT_UNCERTAIN => { report.uncertain = items[i].seq }
+            _ => ()
+        }
+    }
+    report
 }
 
 priv fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { sb_core.SbError } {

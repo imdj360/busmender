@@ -35,7 +35,8 @@ enum { RELEASES_PER_TURN = 20, DRAIN_TURNS = 10 };
 enum { MAX_DLQ = 1000, MAX_AUDIENCES = 8, MAX_SENDERS = 8 };
 enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 4, FLAG_IGNORE_SENDS = 8, FLAG_DETECT_DUPLICATES = 16,
        FLAG_BINARY_BODY = 32, FLAG_LIST_BODY = 64, FLAG_LONG_DESCRIPTION = 128, FLAG_ALTERNATE_STATUS = 256,
-       FLAG_SLOW_RELEASES = 512 };
+       FLAG_SLOW_RELEASES = 512, FLAG_SHORT_PEEKS = 1024 };
+enum { SHORT_PEEK = 10 };
 enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3 };
 
 typedef enum { MSG_AVAILABLE, MSG_LOCKED, MSG_REMOVED } msg_state;
@@ -446,6 +447,7 @@ static pn_message_t *answer_peek(const broker *b, const char *address, pn_messag
     uint32_t available = dead ? b->dlq_count : b->active_count;
     int64_t from = request_field(req, "from-sequence-number");
     int64_t limit = request_field(req, "message-count");
+    if ((b->flags & FLAG_SHORT_PEEKS) && limit > SHORT_PEEK) limit = SHORT_PEEK;
     int64_t found = 0;
 
     pn_message_t *reply = pn_message();
@@ -499,6 +501,12 @@ static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
     }
     pn_message_free(m);
     pn_link_advance(l);
+    pn_link_flow(l, 1);
+    if (outcome == PN_REJECTED) {
+        pn_condition_t *why = pn_disposition_condition(pn_delivery_local(d));
+        pn_condition_set_name(why, "amqp:resource-limit-exceeded");
+        pn_condition_set_description(why, "The queue is full.");
+    }
     pn_delivery_update(d, outcome);
     pn_delivery_settle(d);
 }

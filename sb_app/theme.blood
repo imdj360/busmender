@@ -102,6 +102,18 @@ pub fn btn_secondary_style(mut v: ui.View<Msg>) -> ui.StyleId {
     })
 }
 
+pub fn small_button_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(col_card())
+        border: .Some(col_border_strong())
+        border_w: 1.0
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 2.0)
+        color: .Some(if enabled { col_text() } else { col_text_muted() })
+        font: font_medium(11.0)
+    })
+}
+
 pub fn btn_danger_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId {
     if enabled {
         v.style(ui.Style {

@@ -39,6 +39,8 @@ pub struct BrokerOptions {
     /// Be slow to unlock released messages and to stop sending, like the real service. Whatever is
     /// unfinished when the client goes stays locked.
     slow_releases: bool = false
+    /// Answer a peek with at most ten messages, however many were asked for.
+    short_peeks: bool = false
 }
 
 pub linear struct Broker {
@@ -58,6 +60,7 @@ pub fn Broker.start(o: BrokerOptions) -> Broker needs { MockBrokerNative } {
     if o.long_descriptions { flags += 128 }
     if o.alternate_status { flags += 256 }
     if o.slow_releases { flags += 512 }
+    if o.short_peeks { flags += 1024 }
     let port: u16 = 0
     let handle = MockBrokerNative.start(o.dlq_messages, o.active_messages, o.body_size, o.sender_credit_delay_ms, flags, mut port)
     assert handle != 0

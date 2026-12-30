@@ -1,0 +1,226 @@
+namespace sb_app
+
+/// Messages 1 and 4 have the reason "Rare"; 2, 3 and 5 have "Common".
+fn replayable_state(entity: str) -> AppState {
+    let s = live_state(1u16, entity)
+    s.messages = []
+    for i in 1..6u64 {
+        let reason = if i == 1 || i == 4 { "Rare" } else { "Common" }
+        s.messages.push(sb_core.ServiceBusMessage { sequence_number: i, message_id: "msg-$i", dead_letter_reason: reason })
+    }
+    s
+}
+
+fn AppState.start_group(mut s: AppState, reason: str) {
+    send_msg(mut s, .ReplayGroup { reason: reason.clone() })
+    assert s.modal == .ReplayGroup
+    send_msg(mut s, .ConfirmReplayGroup)
+}
+
+/// 45 messages with one reason, which take three batches.
+fn long_state() -> AppState {
+    let s = replayable_state("orders")
+    s.messages = []
+    for i in 1..46u64 { s.messages.push(sb_core.ServiceBusMessage { sequence_number: i, dead_letter_reason: "Common" }) }
+    s
+}
+
+fn seqs_of(w: sb_client.LiveWrite) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for item in w.items { out.push(item.seq) }
+    out
+}
+
+fn AppState.finish_batch(mut s: AppState, write: sb_client.LiveWrite, report: sb_core.ReplayReport) {
+    s.apply_live_result(.Write { write: write.clone(), error: "", report: report.clone() })
+}
+
+fn AppState.finish_whole_batch(mut s: AppState, write: sb_client.LiveWrite) {
+    s.finish_batch(write, .{ replayed: seqs_of(write) })
+}
+
+test "replaying a group asks first" {
+    let s = replayable_state("orders")
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    assert s.modal == .ReplayGroup
+    assert s.group.items.len() == 3
+    assert s.take_live_job() is .None
+    send_msg(mut s, .CloseModal)
+    assert s.take_live_job() is .None
+}
+
+test "a group is replayed in queue order" {
+    let s = replayable_state("orders")
+    s.start_group("Common")
+    let w = s.take_write()
+    assert w.kind == .Replay && w.source == "orders" && w.target == "orders"
+    assert seqs_of(w) == [2, 3, 5]
+    assert w.items[0].new_id == ""
+    assert s.take_live_job() is .None
+    s.finish_whole_batch(w)
+    assert s.messages.len() == 2
+    assert s.status_text == "Replayed 3 of 3 messages to orders"
+    assert !s.status_is_error
+    assert s.take_read().keep_status
+}
+
+test "a large group is replayed in batches" {
+    let s = long_state()
+    s.start_group("Common")
+    let first = s.take_write()
+    assert first.items.len() == 20 && first.items[0].seq == 1
+    s.finish_whole_batch(first)
+    assert s.messages.len() == 25
+    assert s.status_text == "Replaying messages 21 to 40 of 45 to orders..."
+    let second = s.take_write()
+    s.finish_whole_batch(second)
+    let third = s.take_write()
+    assert seqs_of(third) == [41, 42, 43, 44, 45]
+    s.finish_whole_batch(third)
+    assert s.status_text == "Replayed 45 of 45 messages to orders"
+}
+
+test "a refused message is skipped and stays in the list" {
+    let s = long_state()
+    s.start_group("Common")
+    let first = s.take_write()
+    let done = seqs_of(first)
+    let _ = done.pop()?
+    s.finish_batch(first, .{ replayed: done, refused: [20], refusal: "too old" })
+    let second = s.take_write()
+    s.finish_whole_batch(second)
+    let third = s.take_write()
+    s.finish_whole_batch(third)
+    assert s.messages.len() == 1
+    assert s.status_text == "Replayed 44 of 45 messages to orders, skipped #20: too old"
+    assert s.status_is_error
+}
+
+test "a group stops when it is unknown whether a message was delivered" {
+    let s = replayable_state("orders")
+    s.start_group("Common")
+    let w = s.take_write()
+    s.finish_batch(w, .{ replayed: [2], uncertain: 3, stopped: "no answer" })
+    assert s.pending_write is .None
+    assert s.messages.len() == 4
+    assert s.status_text == "Replayed 1 of 3 messages to orders, stopped at #3 with 1 not tried: no answer"
+    assert s.status_is_error
+    assert s.can_write()
+}
+
+test "a group stops when the connection fails" {
+    let s = long_state()
+    s.start_group("Common")
+    let first = s.take_write()
+    s.finish_whole_batch(first)
+    let second = s.take_write()
+    s.finish_batch(second, .{ stopped: "cannot connect" })
+    assert s.pending_write is .None
+    assert s.status_text == "Replayed 20 of 45 messages to orders, stopped with 25 not tried: cannot connect"
+
+    s.start_group("Common")
+    let third = s.take_write()
+    s.finish_write(third, "bad entity name")
+    assert s.pending_write is .None
+    assert s.status_text == "Replayed 0 of 25 messages to orders, stopped with 25 not tried: bad entity name"
+}
+
+test "a running group can be stopped" {
+    let s = long_state()
+    s.start_group("Common")
+    let first = s.take_write()
+    send_msg(mut s, .StopGroupReplay)
+    s.finish_whole_batch(first)
+    assert s.pending_write is .None
+    assert s.status_text == "Replayed 20 of 45 messages to orders, stopped with 25 not tried"
+    assert !s.status_is_error
+}
+
+test "a group can be stopped before its next batch is handed over" {
+    let s = replayable_state("orders")
+    s.start_group("Common")
+    send_msg(mut s, .StopGroupReplay)
+    assert s.pending_write is .None
+    assert s.can_write()
+    assert s.status_text == "Replayed 0 of 3 messages to orders, stopped with 3 not tried"
+}
+
+test "locking writes stops a running group" {
+    let s = long_state()
+    s.start_group("Common")
+    let first = s.take_write()
+    send_msg(mut s, .ToggleReadOnly)
+    s.finish_whole_batch(first)
+    assert s.pending_write is .None
+}
+
+test "leaving the namespace stops a running group" {
+    let s = long_state()
+    s.start_group("Common")
+    let first = s.take_write()
+    send_msg(mut s, .ConnectDemo)
+    s.finish_whole_batch(first)
+    assert s.take_live_job() is .None
+    assert s.messages.len() == 3
+}
+
+test "a group keeps going when another entity is opened" {
+    let s = long_state()
+    s.start_group("Common")
+    let first = s.take_write()
+    send_msg(mut s, .SelectEntity { path: "dedup" })
+    s.finish_whole_batch(first)
+    let second = s.take_write()
+    assert second.source == "orders" && second.items[0].seq == 21
+}
+
+test "nothing else can be sent while a group is replayed" {
+    let s = long_state()
+    s.start_group("Common")
+    let first = s.take_write()
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    assert s.modal == .None
+    s.finish_whole_batch(first)
+    assert !s.can_write()
+    assert s.take_write().items[0].seq == 21
+}
+
+test "every copy gets its own new ID when the target may discard repeats" {
+    for entity in ["dedup", "not-listed"] {
+        let s = replayable_state(entity)
+        s.start_group("Rare")
+        let w = s.take_write()
+        assert w.items[0].new_id == sb_core.replay_message_id(entity, sb_core.ServiceBusMessage { sequence_number: 1, message_id: "msg-1" }, 0)
+        assert w.items[1].new_id != w.items[0].new_id
+    }
+}
+
+test "a filter limits which messages of a group are replayed" {
+    let s = replayable_state("orders")
+    send_msg(mut s, .SetMessageFilter { text: "msg-5" })
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    assert s.group.items.len() == 1
+    assert s.group.items[0].seq == 5
+}
+
+test "read-only mode blocks replaying a group" {
+    let s = replayable_state("orders")
+    s.read_only = true
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    assert s.modal == .None && s.status_is_error
+
+    s.read_only = false
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    assert s.modal == .ReplayGroup
+    s.read_only = true
+    send_msg(mut s, .ConfirmReplayGroup)
+    assert s.pending_write is .None && s.modal == .None
+}
+
+test "demo mode replays a group" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), false, "test")
+    s.start_group("MaxDeliveryCountExceeded")
+    assert s.status_text == "Replayed 1 of 1 messages to orders"
+    assert s.messages.len() == 2
+    assert s.can_write()
+}

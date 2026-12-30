@@ -1,0 +1,87 @@
+namespace sb_app
+
+fn page(from: u64, count: u64) -> Vec<sb_core.ServiceBusMessage> {
+    let out: Vec<sb_core.ServiceBusMessage> = []
+    for i in 0..count { out.push(sb_core.ServiceBusMessage { sequence_number: from + i }) }
+    out
+}
+
+fn AppState.finish_page(mut s: AppState, request: sb_client.ReadRequest, move messages: Vec<sb_core.ServiceBusMessage>) {
+    s.apply_live_result(.Read { result: sb_client.ReadResult { request: request.clone(), entity: request.entity.clone(), messages } })
+}
+
+/// Shows messages 1 to 50 of a longer queue.
+fn first_page_state() -> AppState {
+    let s = live_state(1u16, "orders")
+    s.messages = []
+    s.pending_read = .Peek
+    let r = s.take_read()
+    assert r.from_seq == 0 && r.wanted == sb_client.PEEK_LIMIT
+    s.finish_page(r, page(1, 50))
+    s
+}
+
+test "the next page is added below the first" {
+    let s = first_page_state()
+    assert s.has_more
+    assert s.shown_label(50) == "50 shown, more not loaded"
+    send_msg(mut s, .SelectMessage { seq: 7 })
+    send_msg(mut s, .LoadMore)
+    let r = s.take_read()
+    assert r.from_seq == 51
+    s.finish_page(r, page(51, 20))
+    assert s.messages.len() == 70
+    assert s.messages[69].sequence_number == 70
+    assert s.selected_seq == 7
+    assert !s.has_more
+    assert s.shown_label(70) == "70 shown"
+}
+
+test "a queue that ends exactly at a page has nothing more to load" {
+    let s = first_page_state()
+    send_msg(mut s, .LoadMore)
+    let r = s.take_read()
+    s.finish_page(r, [])
+    assert s.messages.len() == 50
+    assert !s.has_more
+}
+
+test "a refresh loads as many messages as were shown" {
+    let s = first_page_state()
+    send_msg(mut s, .LoadMore)
+    let more = s.take_read()
+    s.finish_page(more, page(51, 50))
+    send_msg(mut s, .Refresh)
+    let r = s.take_read()
+    assert r.from_seq == 0 && r.wanted == 100
+    s.finish_page(r, page(1, 100))
+    assert s.has_more
+}
+
+test "one page is loaded at a time" {
+    let s = first_page_state()
+    send_msg(mut s, .LoadMore)
+    let _ = s.take_read()
+    send_msg(mut s, .LoadMore)
+    assert s.take_live_job() is .None
+}
+
+test "a page for an entity the user has left is ignored" {
+    let s = first_page_state()
+    send_msg(mut s, .LoadMore)
+    let r = s.take_read()
+    send_msg(mut s, .SelectEntity { path: "dedup" })
+    s.finish_page(r, page(51, 20))
+    assert s.messages.len() == 0
+    assert !s.has_more
+}
+
+test "a page that fails to load keeps what is shown" {
+    let s = first_page_state()
+    send_msg(mut s, .LoadMore)
+    let r = s.take_read()
+    s.apply_live_result(.Read { result: sb_client.ReadResult { request: r.clone(), entity: "orders", error: "timed out" } })
+    assert s.messages.len() == 50
+    assert s.has_more
+    assert s.status_is_error
+}

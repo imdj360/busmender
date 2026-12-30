@@ -29,7 +29,7 @@ fn AppState.finish_refresh(mut s: AppState, request: sb_client.ReadRequest, path
 }
 
 fn AppState.finish_write(mut s: AppState, write: sb_client.LiveWrite, error: str) {
-    s.apply_live_result(.Write { write: write.clone(), error: error.clone() })
+    s.apply_live_result(.Write { write: write.clone(), error: error.clone(), report: sb_core.ReplayReport {} })
 }
 
 test "messages of an entity the user has left are ignored" {

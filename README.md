@@ -6,7 +6,7 @@ A native Azure Service Bus explorer for macOS, written in [Blood](https://github
 
 It lists queues, topics and subscriptions, shows the messages in them, and can put a dead letter back on its queue. It draws its own window with Blood's `ui` package and speaks AMQP through a small C layer over [Qpid Proton](https://qpid.apache.org/proton/).
 
-This is a showcase: a real tool, built to find out what a desktop app in a pre-alpha language is like. If you need a complete Service Bus tool for daily work, use [Dispatched](https://github.com/Horizon-Tech-doo/dispatched). It is open source, runs on macOS, Windows and Linux, and does much more.
+This is a showcase: a real tool, built to find out what a desktop app in a pre-alpha language is like. If you need a more complete tool, look at [Service Bus Explorer](https://github.com/paolosalvatori/ServiceBusExplorer), the established choice on Windows, or [Dispatched](https://github.com/Horizon-Tech-doo/dispatched), which runs on macOS, Windows and Linux. Dispatched is a public preview, and its authors say it is not ready for production use yet.
 
 ## Try it
 
@@ -40,19 +40,18 @@ Azure connections start read-only. Add `--read-only` to start the emulator that 
 ## What it does
 
 - **Browse** queues, topics and subscriptions, with message counts from Azure.
-- **Peek** at active and dead-lettered messages without locking them, and filter them by ID, body, reason or property.
+- **Peek** at active and dead-lettered messages without locking them, 50 at a time, and filter them by ID, body, reason or property.
 - **Group** dead letters by reason, most common first. Click a reason to hide or show its messages. The counts cover the messages that are loaded, not the whole queue.
 - **Send** a message, including to queues that require a session ID.
 - **Edit and resend** a copy of an active message. The original stays where it is.
 - **Replay** a dead letter, edited or unchanged. The original is removed only after the broker has accepted the copy.
+- **Replay a group**: all loaded dead letters with the same reason, in batches of 20. You can stop between batches. Refused messages are skipped and listed, and the replay stops if it is unclear whether a copy arrived.
 
-Replay has one trap that is easy to miss. A queue with duplicate detection accepts a message whose ID it has already seen, then silently drops it. Replaying with the original ID would then delete the dead letter and deliver nothing. Blood SBX asks for a new ID when the target has duplicate detection, or when it cannot tell.
+Replay has one trap that is easy to miss. A queue with duplicate detection accepts a message whose ID it has already seen, then silently drops it. Replaying with the original ID would then delete the dead letter and deliver nothing. Blood SBX asks for a new ID when the target has duplicate detection, or when it cannot tell. A group replay gives every copy a new ID in those cases.
 
 ## What isn't built yet
 
-- Replaying many dead letters at once
 - Purging a live dead-letter queue (demo mode only)
-- Paging: you see the first 50 messages of a queue
 - Replaying a message that is not among the first 500 dead letters
 - Microsoft Entra sign-in and saved connections
 - Windows and Linux builds, and a ready-made download
@@ -77,7 +76,7 @@ Add a call that sends a message to that function, and it no longer compiles. Pac
 
 ## What Blood made harder
 
-**There is no AMQP library.** The AMQP layer is about 1,600 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
+**There is no AMQP library.** The AMQP layer is about 1,700 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
 
 **C calls cannot be interrupted.** Network calls run on worker threads, so a slow broker does not freeze the window. But Blood can only cancel its own code, not a C call that is waiting for the network. If you quit while a send or replay is running, the app finishes it first; a waiting read is simply abandoned.
 
@@ -89,7 +88,7 @@ Add a call that sends a message to that function, and it no longer compiles. Pac
 
 - It has been tested against Microsoft's emulator and a small test broker, but not yet against a live Azure namespace.
 - Blood's own TLS package is unaudited, and the app uses it to list entities over HTTPS. AMQP connections use OpenSSL through Proton, and both check the server's certificate.
-- To find a dead letter, replay locks the ones ahead of it, up to 500, and then releases them. In a long queue, they can take until their locks expire to become available to other receivers.
+- To find dead letters, replay locks the ones ahead of them, up to 500, and then releases those it did not replay. In a long queue, they can take until their locks expire to become available to other receivers.
 
 ## How it is put together
 

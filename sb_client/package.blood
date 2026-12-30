@@ -14,6 +14,7 @@ Package {
             "sb_amqp_send",
             "sb_amqp_resend",
             "sb_amqp_replay_dlq",
+            "sb_amqp_replay_many",
             "sb_amqp_probe",
         ]
         common: Link {

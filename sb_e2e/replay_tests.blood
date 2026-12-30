@@ -107,3 +107,30 @@ test "live edit of an active message keeps what was not edited and leaves the or
         assert s.messages[0].body_format == .Text
     }
 }
+
+test "a whole group is replayed to a queue that detects duplicates" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 60, detect_duplicates: true, short_peeks: true })
+        defer b.stop()
+        let s = live_state(b.port, "dedup")
+        s.messages = []
+        send_msg(mut s, .Refresh)
+        s.pending_read = .Peek
+        run_pending(mut s)
+        assert s.messages.len() == 50 && s.has_more
+        send_msg(mut s, .LoadMore)
+        run_pending(mut s)
+        assert s.messages.len() == 60 && !s.has_more
+
+        send_msg(mut s, .ReplayGroup { reason: "Boom" })
+        send_msg(mut s, .ConfirmReplayGroup)
+        for _ in 0..3 { run_pending(mut s) }
+        assert s.status_text == "Replayed 60 of 60 messages to dedup"
+        run_pending(mut s)
+        assert s.messages.len() == 0
+        b.wait_idle()
+        assert b.copies() == 60
+        assert b.discarded() == 0
+        assert b.dlq_remaining() == 0
+    }
+}

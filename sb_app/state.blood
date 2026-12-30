@@ -12,6 +12,7 @@ pub enum ModalKind {
     Connect
     Send
     ReplayNewId
+    ReplayGroup
 }
 
 /// What the send dialog does when submitted.
@@ -52,6 +53,10 @@ pub enum Msg {
     SubmitSend
     ReplaySelected
     ConfirmReplayNewId
+    ReplayGroup { reason: str }
+    ConfirmReplayGroup
+    StopGroupReplay
+    LoadMore
     GenerateReplayId
     PurgeDlq
     Quit
@@ -68,6 +73,10 @@ pub struct AppState {
     entity_filter: str = ""
     message_filter: str = ""
     collapsed_reasons: Vec<str> = []
+    /// The queue may hold messages after the last one in `messages`.
+    has_more: bool = false
+    /// The group being replayed, or shown in the dialog that asks whether to.
+    group: GroupReplay = GroupReplay {}
     inspector_tab: InspectorTab = .Body
     pretty_json: bool = true
     read_only: bool = true
@@ -172,11 +181,7 @@ pub fn AppState.is_collapsed(s: AppState, reason: str) -> bool {
 }
 
 pub fn AppState.shown_label(s: AppState, shown: u64) -> str {
-    let limit = sb_client.PEEK_LIMIT.to_u64()
-    if s.config.mode != .Demo && s.messages.len() >= limit {
-        return "$shown shown, only the first $limit are loaded"
-    }
-    "$shown shown"
+    if s.has_more { "$shown shown, more not loaded" } else { "$shown shown" }
 }
 
 pub fn AppState.selected_entity_info(s: AppState) -> Option<sb_core.EntityInfo> {
@@ -265,7 +270,12 @@ pub fn AppState.edited_draft(s: AppState) -> sb_core.MessageDraft {
 pub fn AppState.replay_change(s: AppState) -> Option<sb_core.MessageDraft> {
     if s.send_mode == .ReplayEdit { return .Some(s.edited_draft()) }
     if s.replay_new_id.is_empty() { return .None }
-    .Some(sb_core.MessageDraft { message_id: s.replay_new_id.clone(), content_type: "", keep_body: true })
+    .Some(new_id_change(s.replay_new_id))
+}
+
+/// Changes the message ID and nothing else.
+fn new_id_change(id: str) -> sb_core.MessageDraft {
+    sb_core.MessageDraft { message_id: id.clone(), content_type: "", keep_body: true }
 }
 
 fn AppState.set_replay_source(mut s: AppState, m: sb_core.ServiceBusMessage) {
@@ -379,6 +389,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ToggleReadOnly => {
             s.read_only = !s.read_only
             if s.read_only {
+                s.stop_group()
                 s.status_text = "Safe Read-Only Mode ENABLED — write actions locked"
             } else {
                 s.status_text = "Write Mode unlocked — Send, Replay & Purge enabled"
@@ -560,6 +571,24 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.send_msg_id = sb_core.replay_message_id(s.replay_source_entity, s.replay_source_msg, std.perf.now_ns())
             s.status_is_error = false
             s.status_text = "Generated a new message ID"
+        }
+        .ReplayGroup { reason } => { s.prepare_group(reason) }
+        .ConfirmReplayGroup => {
+            s.modal = .None
+            if s.read_only {
+                s.status_text = "Blocked by Safe Read-Only Mode"
+                s.status_is_error = true
+                return
+            }
+            if s.write_must_wait() { return }
+            s.start_group_replay()
+        }
+        .StopGroupReplay => { s.stop_group() }
+        .LoadMore => {
+            if !s.has_more || s.is_loading() { return }
+            s.request_read(.More)
+            s.status_text = "Loading more messages from ${s.selected_entity}..."
+            s.status_is_error = false
         }
         .PurgeDlq => {
             if s.read_only {

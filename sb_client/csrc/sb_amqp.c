@@ -1007,17 +1007,27 @@ static int sb_prepare_replay(pn_message_t *msg, const sb_override *ovr) {
 enum { SB_REPLAY_CREDIT = 50, SB_REPLAY_MAX_SCAN = 500 };
 
 typedef struct {
+    uint64_t seq;
+    const sb_override *change;  // NULL to copy the message as it is
+    uint8_t result;             // SB_REPLAY_*
+    pn_delivery_t *original;    // NULL until the message is found
+    pn_message_t *copy;
+} sb_replay_item;
+
+typedef struct {
     pn_link_t *rx;
     pn_link_t *tx;
-    uint64_t target_seq;
-    const sb_override *ovr;
-    pn_delivery_t *original;
-    pn_message_t *copy;
+    sb_replay_item *items;
+    size_t count;
+    sb_replay_item **found;  // In order of arrival, which is the order they are replayed in.
+    size_t found_count;
+    size_t current;  // Index in `found` of the item being replayed.
     uint32_t scanned;
     int64_t last_arrival_ms;
+    int64_t item_ms;  // Time allowed for each item.
     bool copy_sent;
     bool copy_accepted;
-    bool done;
+    char refusal[512];  // Why the first refused item was refused.
 } sb_replay;
 
 static void sb_replay_fail(sb_amqp_ctx *ctx, const char *msg) {
@@ -1025,33 +1035,70 @@ static void sb_replay_fail(sb_amqp_ctx *ctx, const char *msg) {
     ctx->failed = true;
 }
 
+static sb_replay_item *sb_replay_current(const sb_replay *r) {
+    return r->current < r->found_count ? r->found[r->current] : NULL;
+}
+
+static void sb_replay_refuse(sb_replay *r, sb_replay_item *item, const char *why) {
+    item->result = SB_REPLAY_REFUSED;
+    if (!r->refusal[0]) snprintf(r->refusal, sizeof(r->refusal), "%s", why);
+}
+
+static void sb_replay_next(sb_amqp_ctx *ctx, sb_replay *r) {
+    r->current++;
+    r->copy_sent = false;
+    r->copy_accepted = false;
+    ctx->deadline_ms = now_ms() + r->item_ms;
+}
+
 // Non-matching messages stay locked while scanning: releasing one straight away makes the
 // broker redeliver it, and the scan never gets past the head of the queue.
-static void sb_replay_scan(sb_amqp_ctx *ctx, sb_replay *r, pn_delivery_t *dlv) {
-    if (pn_delivery_partial(dlv) || !pn_delivery_readable(dlv)) return;
+static void sb_replay_scan(sb_replay *r, pn_delivery_t *dlv) {
+    if (r->found_count == r->count || pn_delivery_partial(dlv) || !pn_delivery_readable(dlv)) return;
     size_t len = 0;
     pn_bytes_t raw = sb_recv_delivery_bytes(dlv, &len);
     pn_link_advance(r->rx);
     r->scanned++;
-    if (r->scanned + SB_REPLAY_CREDIT <= SB_REPLAY_MAX_SCAN) pn_link_flow(r->rx, 1);
     r->last_arrival_ms = now_ms();
-    if (!raw.start) return;
 
     pn_message_t *msg = pn_message();
-    bool match = pn_message_decode(msg, raw.start, len) == 0 && sb_message_sequence(msg) == r->target_seq;
-    free((void *)raw.start);
-    if (!match) {
-        pn_message_free(msg);
-        if (r->scanned >= SB_REPLAY_MAX_SCAN) {
-            snprintf(ctx->err, sizeof(ctx->err), "message #%llu is not among the first %d available dead-letter messages",
-                     (unsigned long long)r->target_seq, SB_REPLAY_MAX_SCAN);
-            ctx->failed = true;
+    sb_replay_item *item = NULL;
+    if (raw.start && pn_message_decode(msg, raw.start, len) == 0) {
+        uint64_t seq = sb_message_sequence(msg);
+        for (size_t i = 0; i < r->count && !item; i++) {
+            if (r->items[i].seq == seq && !r->items[i].original) item = &r->items[i];
         }
-        return;
     }
-    r->original = dlv;
-    r->copy = msg;
-    if (sb_prepare_replay(msg, r->ovr) != 0) sb_replay_fail(ctx, "failed to prepare replayed message");
+    free((void *)raw.start);
+    if (item) {
+        item->original = dlv;
+        item->copy = msg;
+        r->found[r->found_count++] = item;
+    } else {
+        pn_message_free(msg);
+    }
+    if (r->found_count < r->count && r->scanned + SB_REPLAY_CREDIT <= SB_REPLAY_MAX_SCAN) pn_link_flow(r->rx, 1);
+}
+
+static void sb_replay_on_outcome(sb_amqp_ctx *ctx, sb_replay *r, sb_replay_item *item, pn_delivery_t *dlv) {
+    uint64_t state = pn_delivery_remote_state(dlv);
+    char why[400] = "the broker rejected the copy";
+    pn_condition_t *cond = pn_disposition_condition(pn_delivery_remote(dlv));
+    if (state == PN_REJECTED && pn_condition_is_set(cond)) {
+        const char *name = pn_condition_get_name(cond);
+        const char *desc = pn_condition_get_description(cond);
+        snprintf(why, sizeof(why), "the broker rejected the copy: %s: %s", name ? name : "amqp-error", desc ? desc : "no description");
+    }
+    pn_delivery_settle(dlv);
+    if (state == PN_ACCEPTED) {
+        r->copy_accepted = true;
+        pn_delivery_update(item->original, PN_ACCEPTED);
+    } else if (state == 0) {
+        sb_replay_fail(ctx, "no outcome was given");
+    } else {
+        sb_replay_refuse(r, item, why);
+        sb_replay_next(ctx, r);
+    }
 }
 
 static void sb_replay_on_event(sb_amqp_ctx *ctx, sb_replay *r, pn_event_t *ev) {
@@ -1063,31 +1110,66 @@ static void sb_replay_on_event(sb_amqp_ctx *ctx, sb_replay *r, pn_event_t *ev) {
     if (et != PN_DELIVERY) return;
 
     pn_delivery_t *dlv = pn_event_delivery(ev);
+    sb_replay_item *item = sb_replay_current(r);
     if (pn_event_link(ev) == r->rx) {
-        if (!r->original) {
-            sb_replay_scan(ctx, r, dlv);
-        } else if (dlv == r->original && r->copy_accepted && pn_delivery_updated(dlv)) {
+        if (!item || dlv != item->original || !r->copy_accepted) {
+            sb_replay_scan(r, dlv);
+        } else if (pn_delivery_updated(dlv)) {
             uint64_t state = pn_delivery_remote_state(dlv);
-            if (state == PN_ACCEPTED || (state == 0 && pn_delivery_settled(dlv))) r->done = true;
-            else sb_replay_fail(ctx, "broker refused to complete the original");
+            if (state == PN_ACCEPTED || (state == 0 && pn_delivery_settled(dlv))) {
+                pn_delivery_settle(dlv);
+                item->result = SB_REPLAY_DONE;
+                sb_replay_next(ctx, r);
+            } else {
+                sb_replay_fail(ctx, "broker refused to complete the original");
+            }
         }
-    } else if (pn_event_link(ev) == r->tx && r->copy_sent && pn_delivery_updated(dlv)) {
-        bool accepted = pn_delivery_remote_state(dlv) == PN_ACCEPTED;
-        pn_delivery_settle(dlv);
-        if (accepted) {
-            r->copy_accepted = true;
-            pn_delivery_update(r->original, PN_ACCEPTED);
-        } else {
-            r->copy_sent = false;
-            sb_replay_fail(ctx, "replayed message rejected by broker");
-        }
+    } else if (pn_event_link(ev) == r->tx && item && r->copy_sent && !r->copy_accepted && pn_delivery_updated(dlv)) {
+        sb_replay_on_outcome(ctx, r, item, dlv);
     }
+}
+
+// Sends the next copy when it can, or decides about messages that were not found. Returns false
+// once nothing is left to do.
+static bool sb_replay_step(sb_amqp_ctx *ctx, sb_replay *r, int64_t quiet_ms) {
+    sb_replay_item *item = sb_replay_current(r);
+    if (item) {
+        if (r->copy_sent || pn_link_credit(r->tx) <= 0) return true;
+        char tag[24];
+        snprintf(tag, sizeof(tag), "rpl%zu", r->current);
+        if (sb_prepare_replay(item->copy, item->change) != 0 || sb_send_message_on_link(r->tx, item->copy, tag) != 0) {
+            sb_replay_refuse(r, item, "failed to prepare the copy");
+            sb_replay_next(ctx, r);
+        } else {
+            r->copy_sent = true;
+        }
+        return true;
+    }
+    if (r->found_count == r->count) return false;
+
+    bool out_of_reach = r->scanned >= SB_REPLAY_MAX_SCAN;
+    if (!out_of_reach && (r->last_arrival_ms == 0 || now_ms() - r->last_arrival_ms <= quiet_ms)) return true;
+    for (size_t i = 0; i < r->count; i++) {
+        if (r->items[i].original) continue;
+        unsigned long long seq = r->items[i].seq;
+        char why[256];
+        if (out_of_reach) {
+            snprintf(why, sizeof(why), "message #%llu is not among the first %d available dead-letter messages", seq, SB_REPLAY_MAX_SCAN);
+            sb_replay_fail(ctx, why);
+            return false;
+        }
+        snprintf(why, sizeof(why), "message #%llu not found among %u available dead-letter messages; it may be locked by another receiver",
+                 seq, r->scanned);
+        sb_replay_refuse(r, &r->items[i], why);
+    }
+    return false;
 }
 
 enum { SB_DRAIN_WAIT_MS = 2000, SB_RELEASE_WAIT_MS = 5000 };
 
 static bool sb_replay_must_release(const sb_replay *r, pn_delivery_t *d) {
-    return !pn_delivery_partial(d) && (d != r->original || !r->copy_accepted);
+    const sb_replay_item *item = sb_replay_current(r);
+    return !pn_delivery_partial(d) && !(item && d == item->original && r->copy_accepted);
 }
 
 // Settles the releases that the broker has confirmed and returns how many it has not.
@@ -1104,16 +1186,21 @@ static uint32_t sb_replay_settle_released(sb_replay *r) {
 }
 
 // Handles one round of input. Returns false once the connection or the time limit is gone.
-static bool sb_replay_wind_down(sb_amqp_ctx *ctx, sb_replay *r) {
+static bool sb_replay_wind_down(sb_amqp_ctx *ctx) {
     if (sb_ctx_pump(ctx) != 0) return false;
     pn_event_t *ev;
     while ((ev = pn_connection_driver_next_event(&ctx->driver)) != NULL) {
         if (sb_check_remote_error(ctx, ev)) return false;
-        if (pn_event_type(ev) != PN_DELIVERY || pn_event_link(ev) != r->rx) continue;
-        pn_delivery_t *d = pn_event_delivery(ev);
-        if (d == pn_link_current(r->rx) && !pn_delivery_partial(d)) pn_link_advance(r->rx);
     }
     return true;
+}
+
+// Whether the broker may still send. A message counts as credit until the link has moved past it,
+// including those that came in while the copy was being sent.
+static bool sb_replay_may_receive(sb_replay *r) {
+    pn_delivery_t *d;
+    while ((d = pn_link_current(r->rx)) != NULL && !pn_delivery_partial(d)) pn_link_advance(r->rx);
+    return pn_link_credit(r->rx) > 0;
 }
 
 // Unlocks every scanned message. The order matters: while the broker may still send, it hands
@@ -1126,14 +1213,14 @@ static void sb_replay_release_locks(sb_amqp_ctx *ctx, sb_replay *r) {
 
     pn_link_drain(r->rx, 0);
     ctx->deadline_ms = now_ms() + SB_DRAIN_WAIT_MS;
-    while (pn_link_credit(r->rx) > 0 && sb_replay_wind_down(ctx, r)) {}
+    while (sb_replay_may_receive(r) && sb_replay_wind_down(ctx)) {}
 
     for (pn_delivery_t *d = pn_unsettled_head(r->rx); d != NULL; d = pn_unsettled_next(d)) {
         if (sb_replay_must_release(r, d)) pn_delivery_update(d, PN_RELEASED);
     }
     ctx->failed = false;
     ctx->deadline_ms = now_ms() + SB_RELEASE_WAIT_MS;
-    while (sb_replay_settle_released(r) > 0 && sb_replay_wind_down(ctx, r)) {}
+    while (sb_replay_settle_released(r) > 0 && sb_replay_wind_down(ctx)) {}
     memcpy(ctx->err, cause, sizeof(cause));
 }
 
@@ -1142,7 +1229,7 @@ static void sb_replay_release_locks(sb_amqp_ctx *ctx, sb_replay *r) {
 // Returns true to take ownership of `msg`.
 typedef bool (*sb_message_fn)(void *user, pn_message_t *msg);
 
-static int sb_send_peek_request(pn_link_t *tx, const char *reply_addr, uint64_t from_seq, uint32_t max_count) {
+static int sb_send_peek_request(pn_link_t *tx, const char *reply_addr, uint32_t page, uint64_t from_seq, uint32_t max_count) {
     pn_message_t *req = pn_message();
     pn_message_set_reply_to(req, reply_addr);
     pn_data_t *props = pn_message_properties(req);
@@ -1161,12 +1248,19 @@ static int sb_send_peek_request(pn_link_t *tx, const char *reply_addr, uint64_t 
     pn_data_put_int(body, (int32_t)max_count);
     pn_data_exit(body);
 
-    int rc = sb_send_message_on_link(tx, req, "pk1");
+    char tag[16];
+    snprintf(tag, sizeof(tag), "pk%u", page);
+    int rc = sb_send_message_on_link(tx, req, tag);
     pn_message_free(req);
     return rc;
 }
 
-static void sb_each_peeked_message(pn_data_t *d, sb_message_fn on_message, void *user) {
+typedef struct {
+    uint32_t count;
+    uint64_t last_seq;
+} sb_peek_page;
+
+static void sb_each_peeked_message(pn_data_t *d, sb_message_fn on_message, void *user, sb_peek_page *page) {
     pn_bytes_t key;
     pn_data_rewind(d);
     if (!pn_data_next(d) || pn_data_type(d) != PN_MAP) return;
@@ -1181,7 +1275,12 @@ static void sb_each_peeked_message(pn_data_t *d, sb_message_fn on_message, void 
                 if (!sb_bytes_eq(key, "message") || pn_data_type(d) != PN_BINARY) continue;
                 pn_bytes_t raw = pn_data_get_binary(d);
                 pn_message_t *msg = pn_message();
-                bool taken = pn_message_decode(msg, raw.start, raw.size) == 0 && on_message(user, msg);
+                bool decoded = pn_message_decode(msg, raw.start, raw.size) == 0;
+                if (decoded) {
+                    page->count++;
+                    page->last_seq = sb_message_sequence(msg);
+                }
+                bool taken = decoded && on_message(user, msg);
                 if (!taken) pn_message_free(msg);
             }
             pn_data_exit(d);
@@ -1191,7 +1290,9 @@ static void sb_each_peeked_message(pn_data_t *d, sb_message_fn on_message, void 
     pn_data_exit(d);
 }
 
-// Peeks messages from `from_seq` on, calling `on_message` for each. On failure ctx->err says why.
+// Peeks up to `max_count` messages from `from_seq` on, calling `on_message` for each. On failure
+// ctx->err says why. The service may answer with fewer messages than asked for, so only an empty
+// answer marks the end of the queue.
 static int sb_peek_messages(
     sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, bool is_dlq,
     uint64_t from_seq, uint32_t max_count, sb_message_fn on_message, void *user
@@ -1212,20 +1313,14 @@ static int sb_peek_messages(
     pn_link_flow(rx, 1);
     pn_link_open(rx);
 
-    bool sent = false;
+    const int64_t page_ms = ctx->deadline_ms - now_ms();
+    uint32_t pages = 0;
+    bool request_due = true;
     for (;;) {
         pn_event_t *ev;
         while ((ev = pn_connection_driver_next_event(&ctx->driver)) != NULL) {
             if (sb_check_remote_error(ctx, ev)) return -1;
             pn_event_type_t et = pn_event_type(ev);
-            if (!sent && et == PN_LINK_FLOW && pn_event_link(ev) == tx && pn_link_credit(tx) > 0) {
-                if (sb_send_peek_request(tx, reply_addr, from_seq, max_count) != 0) {
-                    snprintf(ctx->err, sizeof(ctx->err), "failed to encode peek request");
-                    return -1;
-                }
-                sent = true;
-                continue;
-            }
             if (et != PN_DELIVERY || pn_event_link(ev) != rx) continue;
             pn_delivery_t *dlv = pn_event_delivery(ev);
             if (pn_delivery_partial(dlv) || !pn_delivery_readable(dlv)) continue;
@@ -1236,12 +1331,13 @@ static int sb_peek_messages(
             pn_delivery_settle(dlv);
             pn_message_t *resp = pn_message();
             int rc = -1;
+            sb_peek_page page = {0, 0};
             if (!raw.start || pn_message_decode(resp, raw.start, len) != 0) {
                 snprintf(ctx->err, sizeof(ctx->err), "failed to decode peek response");
             } else {
                 int64_t status = sb_response_status(resp);
                 if (status >= 200 && status < 300) {
-                    if (status != 204) sb_each_peeked_message(pn_message_body(resp), on_message, user);
+                    if (status != 204) sb_each_peeked_message(pn_message_body(resp), on_message, user, &page);
                     rc = 0;
                 } else {
                     snprintf(ctx->err, sizeof(ctx->err), "peek management call returned status %lld", (long long)status);
@@ -1249,9 +1345,24 @@ static int sb_peek_messages(
             }
             pn_message_free(resp);
             free((void *)raw.start);
+            if (rc == 0 && page.count > 0 && page.count < max_count && page.last_seq >= from_seq) {
+                max_count -= page.count;
+                from_seq = page.last_seq + 1;
+                ctx->deadline_ms = now_ms() + page_ms;
+                pn_link_flow(rx, 1);
+                request_due = true;
+                continue;
+            }
             pn_link_close(tx);
             pn_link_close(rx);
             return rc;
+        }
+        if (request_due && pn_link_credit(tx) > 0) {
+            if (sb_send_peek_request(tx, reply_addr, ++pages, from_seq, max_count) != 0) {
+                snprintf(ctx->err, sizeof(ctx->err), "failed to encode peek request");
+                return -1;
+            }
+            request_due = false;
         }
         if (sb_ctx_pump(ctx) != 0) return -1;
     }
@@ -1472,6 +1583,75 @@ int32_t sb_amqp_resend(
     return 0;
 }
 
+// Replays `items` over one connection and sets the result of each. Returns 0 when all of them were
+// tried. `detail` says why it stopped or else why the first refused item was refused.
+static int sb_replay_run(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token,
+    const char *entity_path, const char *target_path, const char *target_sas_token,
+    sb_replay_item *items, size_t count, uint32_t timeout_ms, char *detail, size_t detail_cap
+) {
+    detail[0] = '\0';
+    sb_amqp_ctx ctx;
+    if (sb_ctx_open(&ctx, host, port, use_tls, timeout_ms, detail, detail_cap) != 0) return -1;
+
+    pn_session_t *ssn = pn_session(ctx.driver.connection);
+    pn_session_open(ssn);
+    sb_replay r = { .items = items, .count = count, .item_ms = timeout_ms > 0 ? timeout_ms : 10000 };
+    r.found = (sb_replay_item **)calloc(count, sizeof(*r.found));
+    if (!r.found) sb_replay_fail(&ctx, "out of memory");
+    if (ctx.failed || sb_cbs_auth(&ctx, ssn, "entity", host, entity_path, sas_token) != 0 ||
+        sb_cbs_auth(&ctx, ssn, "target", host, target_path, target_sas_token) != 0) {
+        snprintf(detail, detail_cap, "%s", ctx.err);
+        free(r.found);
+        sb_ctx_close(&ctx);
+        return -1;
+    }
+
+    char dlq_addr[512];
+    snprintf(dlq_addr, sizeof(dlq_addr), "%s/$DeadLetterQueue", entity_path);
+    r.rx = pn_receiver(ssn, "dlq-rx");
+    pn_terminus_set_address(pn_link_source(r.rx), dlq_addr);
+    // With settle-mode "second" the broker confirms the removal of the original.
+    pn_link_set_rcv_settle_mode(r.rx, PN_RCV_SECOND);
+    pn_link_flow(r.rx, SB_REPLAY_CREDIT);
+    pn_link_open(r.rx);
+
+    r.tx = pn_sender(ssn, "replay-tx");
+    pn_terminus_set_address(pn_link_target(r.tx), target_path);
+    pn_link_open(r.tx);
+
+    while (!ctx.failed) {
+        pn_event_t *ev;
+        while (!ctx.failed && (ev = pn_connection_driver_next_event(&ctx.driver)) != NULL) {
+            if (!sb_check_remote_error(&ctx, ev)) sb_replay_on_event(&ctx, &r, ev);
+        }
+        if (ctx.failed || !sb_replay_step(&ctx, &r, r.item_ms / 4)) break;
+        sb_ctx_pump(&ctx);
+    }
+    bool stopped = ctx.failed;
+
+    sb_replay_release_locks(&ctx, &r);
+    const char *cause = ctx.err[0] ? ctx.err : "replay failed";
+    sb_replay_item *item = sb_replay_current(&r);
+    if (!stopped) {
+        snprintf(detail, detail_cap, "%s", r.refusal);
+    } else if (item && r.copy_accepted) {
+        item->result = SB_REPLAY_UNCERTAIN;
+        snprintf(detail, detail_cap,
+                 "the copy was delivered, but the original may still be in the dead-letter queue (%s); replaying again would duplicate it",
+                 cause);
+    } else if (item && r.copy_sent) {
+        item->result = SB_REPLAY_UNCERTAIN;
+        snprintf(detail, detail_cap, "the broker did not confirm the copy (%s); check the target before replaying again", cause);
+    } else {
+        snprintf(detail, detail_cap, "%s", cause);
+    }
+    for (size_t i = 0; i < count; i++) pn_message_free(items[i].copy);
+    free(r.found);
+    sb_ctx_close(&ctx);
+    return stopped ? -1 : 0;
+}
+
 int32_t sb_amqp_replay_dlq(
     const char *host, uint16_t port, int32_t use_tls,
     const char *sas_token,
@@ -1486,27 +1666,7 @@ int32_t sb_amqp_replay_dlq(
     if (!host || !entity_path || !target_path || !err_buf || !err_len) {
         return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_replay_dlq");
     }
-
-    sb_amqp_ctx ctx;
-    char err[512] = "";
-    if (sb_ctx_open(&ctx, host, port, use_tls, timeout_ms, err, sizeof(err)) != 0) {
-        return write_err(err_buf, err_cap, err_len, err);
-    }
-
-    pn_session_t *ssn = pn_session(ctx.driver.connection);
-    pn_session_open(ssn);
-
-    if (sb_cbs_auth(&ctx, ssn, "entity", host, entity_path, sas_token) != 0 ||
-        sb_cbs_auth(&ctx, ssn, "target", host, target_path, target_sas_token) != 0) {
-        int32_t rc = write_err(err_buf, err_cap, err_len, ctx.err);
-        sb_ctx_close(&ctx);
-        return rc;
-    }
-
-    char dlq_addr[512];
-    snprintf(dlq_addr, sizeof(dlq_addr), "%s/$DeadLetterQueue", entity_path);
-
-    sb_override ovr = {
+    sb_override change = {
         .message_id = override_message_id,
         .correlation_id = override_correlation_id,
         .session_id = override_session_id,
@@ -1515,63 +1675,46 @@ int32_t sb_amqp_replay_dlq(
         .body_len = override_body_len,
         .keep_body = override_keep_body != 0,
     };
-    sb_replay r = { .target_seq = target_seq, .ovr = has_override ? &ovr : NULL };
-
-    r.rx = pn_receiver(ssn, "dlq-rx");
-    pn_terminus_set_address(pn_link_source(r.rx), dlq_addr);
-    // With settle-mode "second" the broker confirms the removal of the original.
-    pn_link_set_rcv_settle_mode(r.rx, PN_RCV_SECOND);
-    pn_link_flow(r.rx, SB_REPLAY_CREDIT);
-    pn_link_open(r.rx);
-
-    r.tx = pn_sender(ssn, "replay-tx");
-    pn_terminus_set_address(pn_link_target(r.tx), target_path);
-    pn_link_open(r.tx);
-
-    int64_t quiet_ms = (int64_t)(timeout_ms > 0 ? timeout_ms : 10000) / 4;
-    while (!r.done && !ctx.failed) {
-        pn_event_t *ev;
-        while (!r.done && !ctx.failed && (ev = pn_connection_driver_next_event(&ctx.driver)) != NULL) {
-            if (!sb_check_remote_error(&ctx, ev)) sb_replay_on_event(&ctx, &r, ev);
-        }
-        if (r.done || ctx.failed) break;
-        if (r.copy && !r.copy_sent && pn_link_credit(r.tx) > 0) {
-            if (sb_send_message_on_link(r.tx, r.copy, "rpl1") != 0) {
-                sb_replay_fail(&ctx, "failed to encode replayed message");
-                break;
-            }
-            r.copy_sent = true;
-        }
-        if (!r.original && r.last_arrival_ms > 0 && now_ms() - r.last_arrival_ms > quiet_ms) {
-            snprintf(ctx.err, sizeof(ctx.err),
-                     "message #%llu not found among %u available dead-letter messages; it may be locked by another receiver",
-                     (unsigned long long)target_seq, r.scanned);
-            ctx.failed = true;
-            break;
-        }
-        sb_ctx_pump(&ctx);
-    }
-
-    sb_replay_release_locks(&ctx, &r);
-    pn_message_free(r.copy);
-    sb_ctx_close(&ctx);
-    if (r.done) {
-        *err_len = 0;
-        err_buf[0] = '\0';
-        return 0;
-    }
-
-    const char *cause = ctx.err[0] ? ctx.err : "replay failed";
+    sb_replay_item item = { .seq = target_seq, .change = has_override ? &change : NULL };
     char detail[900];
-    if (r.copy_accepted) {
-        snprintf(detail, sizeof(detail),
-                 "the copy was delivered, but the original may still be in the dead-letter queue (%s); replaying again would duplicate it",
-                 cause);
-    } else if (r.copy_sent) {
-        snprintf(detail, sizeof(detail),
-                 "the broker did not confirm the copy (%s); check the target before replaying again", cause);
-    } else {
-        snprintf(detail, sizeof(detail), "%s", cause);
+    sb_replay_run(host, port, use_tls, sas_token, entity_path, target_path, target_sas_token, &item, 1, timeout_ms, detail, sizeof(detail));
+    if (item.result != SB_REPLAY_DONE) return write_err(err_buf, err_cap, err_len, detail);
+    *err_len = 0;
+    err_buf[0] = '\0';
+    return 0;
+}
+
+int32_t sb_amqp_replay_many(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token,
+    const char *entity_path, const char *target_path, const char *target_sas_token,
+    const uint64_t *seqs, size_t count, const char *new_ids, uint32_t timeout_ms,
+    uint8_t *results, size_t results_cap,
+    uint8_t *err_buf, size_t err_cap, uint32_t *err_len
+) {
+    if (!host || !entity_path || !target_path || !seqs || !new_ids || !results || count == 0 || results_cap < count || !err_buf || !err_len) {
+        return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_replay_many");
     }
-    return write_err(err_buf, err_cap, err_len, detail);
+    sb_replay_item *items = (sb_replay_item *)calloc(count, sizeof(*items));
+    sb_override *changes = (sb_override *)calloc(count, sizeof(*changes));
+    char *ids = strdup(new_ids);
+    char detail[900] = "out of memory";
+    int rc = -1;
+    if (items && changes && ids) {
+        char *line = ids;
+        for (size_t i = 0; i < count; i++) {
+            char *end = line + strcspn(line, "\n");
+            char *next = *end ? end + 1 : end;
+            *end = '\0';
+            changes[i] = (sb_override){ .message_id = line, .keep_body = true };
+            items[i] = (sb_replay_item){ .seq = seqs[i], .change = &changes[i] };
+            line = next;
+        }
+        rc = sb_replay_run(host, port, use_tls, sas_token, entity_path, target_path, target_sas_token, items, count, timeout_ms, detail, sizeof(detail));
+        for (size_t i = 0; i < count; i++) results[i] = items[i].result;
+    }
+    free(ids);
+    free(changes);
+    free(items);
+    if (rc != 0) return write_err(err_buf, err_cap, err_len, detail);
+    return write_buf_len(err_buf, err_cap, err_len, detail, strlen(detail));
 }

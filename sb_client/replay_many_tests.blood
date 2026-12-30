@@ -1,0 +1,109 @@
+namespace sb_client
+
+fn replay_many(b: sb_testbroker.Broker, seqs: Vec<u64>, new_ids: bool) -> sb_core.ReplayReport needs { AmqpNative, sb_testbroker.MockBrokerNative } fails { sb_core.SbError } {
+    let items: Vec<sb_core.ReplayItem> = []
+    for seq in seqs { items.push(sb_core.ReplayItem { seq, new_id: if new_ids { "new-$seq" } else { "" } }) }
+    let report = amqp_replay_many(broker_config(b), "orders", "orders", items, "", "", 1_000u32)?
+    b.wait_idle()
+    report
+}
+
+test "a batch replays the chosen messages and leaves the others unlocked" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 120, slow_releases: true })
+        defer b.stop()
+        let r = replay_many(b, [2, 4, 115], false)?
+        assert r.replayed == [2, 4, 115]
+        assert r.refused.is_empty() && r.uncertain == 0 && r.stopped == ""
+        assert b.copies() == 3
+        assert b.copied_message().contains("id=msg-115\n")
+        assert b.dlq_remaining() == 117
+        assert b.dlq_locked() == 0
+    }
+}
+
+test "a batch gives every copy its own ID" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, detect_duplicates: true })
+        defer b.stop()
+        let r = replay_many(b, [1, 2, 3], true)?
+        assert r.replayed.len() == 3
+        assert b.discarded() == 0 && b.copies() == 3
+        let copy = b.copied_message()
+        assert copy.contains("id=new-3\n")
+        assert copy.contains("body={\"n\":3}\n")
+        assert copy.contains("property:tenant=string:acme\n")
+    }
+}
+
+test "a batch skips a message that is gone" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+        defer b.stop()
+        let r = replay_many(b, [1, 99, 3], false)?
+        assert r.replayed == [1, 3]
+        assert r.refused == [99]
+        assert r.refusal.contains("#99 not found")
+        assert r.stopped == ""
+        assert b.dlq_remaining() == 1
+        assert b.dlq_locked() == 0
+    }
+}
+
+test "a batch skips what the broker rejects and says why" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, reject_sends: true })
+        defer b.stop()
+        let r = replay_many(b, [1, 2], false)?
+        assert r.refused == [1, 2]
+        assert r.refusal.contains("The queue is full.")
+        assert r.stopped == ""
+        assert b.dlq_remaining() == 3
+        assert b.dlq_locked() == 0
+    }
+}
+
+test "a batch stops when a copy is not confirmed" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, ignore_sends: true })
+        defer b.stop()
+        let r = replay_many(b, [1, 2], false)?
+        assert r.replayed.is_empty() && r.refused.is_empty()
+        assert r.uncertain == 1
+        assert r.stopped.contains("did not confirm the copy")
+        assert b.dlq_locked() == 0
+    }
+}
+
+test "a batch stops when an original cannot be removed" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, ignore_completion: true })
+        defer b.stop()
+        let r = replay_many(b, [1, 2], false)?
+        assert r.uncertain == 1
+        assert r.stopped.contains("may still be in the dead-letter queue")
+        assert b.copies() == 1
+    }
+}
+
+test "a batch stops at a message that is out of reach" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 700 })
+        defer b.stop()
+        let r = replay_many(b, [1, 650], false)?
+        assert r.replayed == [1]
+        assert r.refused.is_empty() && r.uncertain == 0
+        assert r.stopped.contains("first 500")
+        assert b.dlq_remaining() == 699
+        assert b.dlq_locked() == 0
+    }
+}
+
+test "a batch that cannot connect tries nothing" {
+    provide { AmqpNative } {
+        let cfg = sb_core.ConnectionConfig { mode: .Emulator, endpoint_host: "127.0.0.1", port: 1u16, use_tls: false }
+        let r = amqp_replay_many(cfg, "orders", "orders", [sb_core.ReplayItem { seq: 1 }], "", "", 1_000u32)?
+        assert r.replayed.is_empty() && r.refused.is_empty() && r.uncertain == 0
+        assert r.stopped != ""
+    }
+}

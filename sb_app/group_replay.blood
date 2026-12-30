@@ -1,0 +1,170 @@
+namespace sb_app
+
+/// Messages replayed over one connection. A batch cannot be interrupted, but a larger one fetches
+/// the head of the dead-letter queue less often.
+const BATCH_SIZE: u64 = 20
+/// Skipped messages named in the status bar.
+const MAX_NAMED: u64 = 5
+
+/// Dead letters with one reason, replayed one after another.
+@derive(std.Default)
+pub struct GroupReplay {
+    label: str = ""
+    source: str = ""
+    target: str = ""
+    /// The copies get new message IDs.
+    new_ids: bool = false
+    items: Vec<sb_core.ReplayItem> = []
+    /// How many of `items` were tried.
+    done: u64 = 0
+    replayed: u64 = 0
+    skipped: Vec<u64> = []
+    /// Why the first skipped message was refused.
+    skip_reason: str = ""
+    running: bool = false
+    stopping: bool = false
+}
+
+/// Fixes which messages a group replay covers and opens the dialog that asks whether to start.
+fn AppState.prepare_group(mut s: AppState, reason: str) {
+    if s.read_only {
+        s.status_text = "Blocked by Safe Read-Only Mode"
+        s.status_is_error = true
+        return
+    }
+    if !s.sub_queue.is_dlq() || s.write_must_wait() { return }
+    for g in sb_core.group_by_reason(sb_core.filter_messages(s.messages, s.message_filter)) {
+        if g.reason != reason { continue }
+        let target = sb_core.send_target(s.selected_entity)
+        let new_ids = s.duplicate_detection(target) != .Off
+        let items: Vec<sb_core.ReplayItem> = []
+        for m in g.messages {
+            let new_id = if new_ids { sb_core.replay_message_id(s.selected_entity, m, 0) } else { "" }
+            items.push(sb_core.ReplayItem { seq: m.sequence_number, new_id })
+        }
+        s.group = GroupReplay { label: g.label(), source: s.selected_entity.clone(), target, new_ids, items }
+        s.modal = .ReplayGroup
+        return
+    }
+}
+
+fn AppState.start_group_replay(mut s: AppState) {
+    if s.group.items.is_empty() { return }
+    s.group.running = true
+    if s.config.mode != .Demo {
+        s.replay_next_batch()
+        return
+    }
+    for item in s.group.items.clone() {
+        let error = try {
+            let _ = s.mem_store.replay_dlq(s.group.source, s.group.target, item.seq, .Some(new_id_change(item.new_id)))?
+            ""
+        } catch { e => "$e" }
+        s.group.done += 1
+        if error.is_empty() { s.group.replayed += 1 } else { s.skip_in_group([item.seq], error) }
+    }
+    s.reload_demo_entities()
+    s.reload_demo_messages()
+    s.end_group("", "")
+}
+
+priv fn AppState.replay_next_batch(mut s: AppState) {
+    let first = s.group.done
+    let total = s.group.items.len()
+    let end = if total - first > BATCH_SIZE { first + BATCH_SIZE } else { total }
+    let items: Vec<sb_core.ReplayItem> = []
+    for i in first..end { items.push(s.group.items[i].clone()) }
+    s.pending_write = .Some(sb_client.LiveWrite {
+        kind: .Replay
+        config: s.config.clone()
+        source: s.group.source.clone()
+        target: s.group.target.clone()
+        items
+    })
+    s.status_text = "Replaying messages ${first + 1} to $end of $total to ${s.group.target}..."
+    s.status_is_error = false
+}
+
+priv fn AppState.skip_in_group(mut s: AppState, seqs: Vec<u64>, reason: str) {
+    if s.group.skipped.is_empty() && !seqs.is_empty() { s.group.skip_reason = reason.clone() }
+    for seq in seqs { s.group.skipped.push(seq) }
+}
+
+fn AppState.apply_batch(mut s: AppState, w: sb_client.LiveWrite, error: str, r: sb_core.ReplayReport) {
+    s.group.done += r.replayed.len() + r.refused.len() + if r.uncertain == 0 { 0 } else { 1 }
+    s.group.replayed += r.replayed.len()
+    s.skip_in_group(r.refused, r.refusal)
+    s.forget_replayed(w, r.replayed)
+
+    let left = s.group.not_tried()
+    let cause = if error.is_empty() { r.stopped } else { error.clone() }
+    if !cause.is_empty() {
+        s.end_group(stopped_label(if r.uncertain == 0 { "stopped" } else { "stopped at #${r.uncertain}" }, left), cause)
+    } else if left == 0 {
+        s.end_group("", "")
+    } else if s.group.stopping {
+        s.end_group(stopped_label("stopped", left), "")
+    } else {
+        s.replay_next_batch()
+        return
+    }
+    s.refresh_after(w)
+}
+
+/// Starts no other batch. One that is already being replayed is finished first.
+fn AppState.stop_group(mut s: AppState) {
+    if !s.group.running { return }
+    if s.pending_write is .Some(w) {
+        let next = w.clone()
+        s.pending_write = .None
+        s.end_group(stopped_label("stopped", s.group.not_tried()), "")
+        s.refresh_after(next)
+        return
+    }
+    s.group.stopping = true
+    s.status_text = "Stopping once the current batch is finished..."
+    s.status_is_error = false
+}
+
+priv fn GroupReplay.not_tried(g: GroupReplay) -> u64 {
+    g.items.len() - g.done
+}
+
+priv fn stopped_label(how: str, not_tried: u64) -> str {
+    if not_tried == 0 { ", $how" } else { ", $how with $not_tried not tried" }
+}
+
+/// Reports how the group went. `error` is why it could not go on, if anything.
+priv fn AppState.end_group(mut s: AppState, stopped: str, error: str) {
+    let g = std.mem.take(mut s.group)
+    let text = "Replayed ${g.replayed} of ${g.items.len()} messages to ${g.target}$stopped"
+    if !g.skipped.is_empty() { text = "$text, skipped ${named(g.skipped)}" }
+    let cause = if error.is_empty() { g.skip_reason } else { error.clone() }
+    s.status_text = if cause.is_empty() { text } else { "$text: $cause" }
+    s.status_is_error = !cause.is_empty()
+}
+
+priv fn named(seqs: Vec<u64>) -> str {
+    let out = ""
+    for i in 0..seqs.len() {
+        if i == MAX_NAMED { return "$out and ${seqs.len() - i} more" }
+        out = if i == 0 { "#${seqs[i]}" } else { "$out, #${seqs[i]}" }
+    }
+    out
+}
+
+/// What the user should know before the group in the dialog is replayed.
+pub fn AppState.group_notes(s: AppState) -> Vec<str> {
+    let g = s.group
+    let notes: Vec<str> = []
+    if g.source != g.target { notes.push("Every subscription of ${g.target} receives the copies.") }
+    if !s.message_filter.trim().is_empty() { notes.push("Messages hidden by the filter are not included.") }
+    if s.has_more { notes.push("Messages that are not loaded yet are not included.") }
+    if g.new_ids {
+        notes.push(match s.duplicate_detection(g.target) {
+            .On => "${g.target} discards messages whose ID it has already seen, so every copy gets a new message ID."
+            _ => "Could not check whether ${g.target} discards repeated message IDs, so every copy gets a new message ID."
+        })
+    }
+    notes
+}

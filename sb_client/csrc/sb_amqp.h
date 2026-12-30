@@ -95,6 +95,36 @@ int32_t sb_amqp_replay_dlq(
     uint32_t *err_len
 );
 
+// What sb_amqp_replay_many reports for each message.
+enum {
+    SB_REPLAY_NOT_TRIED = 0,
+    SB_REPLAY_DONE = 1,
+    SB_REPLAY_REFUSED = 2,    // not delivered; the original stays
+    SB_REPLAY_UNCERTAIN = 3,  // the copy may have arrived although the original is still there
+};
+
+// Replays the dead letters `seqs` one after another. `new_ids` holds one line for each: the message
+// ID of its copy, or nothing to keep the original's. Returns 0 when every message was tried;
+// err_buf then says why the first refused one was refused. Otherwise err_buf says why it stopped.
+int32_t sb_amqp_replay_many(
+    const char *host,
+    uint16_t port,
+    int32_t use_tls,
+    const char *sas_token,
+    const char *entity_path,
+    const char *target_path,
+    const char *target_sas_token,
+    const uint64_t *seqs,
+    size_t count,
+    const char *new_ids,
+    uint32_t timeout_ms,
+    uint8_t *results,
+    size_t results_cap,
+    uint8_t *err_buf,
+    size_t err_cap,
+    uint32_t *err_len
+);
+
 #ifdef __cplusplus
 }
 #endif

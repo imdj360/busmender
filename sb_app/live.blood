@@ -12,6 +12,8 @@ pub const LIVE_WORKERS: u32 = MAX_READS + 1
 pub enum LiveRead {
     None
     Peek
+    /// Peek the messages after the last one shown.
+    More
     /// List the entities, then peek the selected one.
     Refresh
 }
@@ -26,6 +28,8 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
     }
     if s.pending_read == .None || s.reads_running >= MAX_READS { return .None }
     s.last_read_id += 1
+    let more = s.pending_read == .More && !s.messages.is_empty()
+    let shown = s.messages.len()
     let request = sb_client.ReadRequest {
         id: s.last_read_id
         namespace_id: s.namespace_id
@@ -35,11 +39,18 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         list_entities: s.pending_read == .Refresh
         keep_status: s.read_keeps_status
         recount: std.mem.take(mut s.pending_recount)
+        from_seq: if more { s.messages[shown - 1].sequence_number + 1 } else { 0 }
+        // A refresh must not throw away pages that were loaded before.
+        wanted: if !more && shown > sb_client.PEEK_LIMIT.to_u64() { shown.to_u32() } else { sb_client.PEEK_LIMIT }
     }
     s.pending_read = .None
     s.read_keeps_status = false
     s.reads_running += 1
     .Some(.Read { request })
+}
+
+pub fn AppState.is_loading(s: AppState) -> bool {
+    s.reads_running > 0 || s.pending_read != .None
 }
 
 pub fn AppState.is_working(s: AppState) -> bool {
@@ -49,7 +60,7 @@ pub fn AppState.is_working(s: AppState) -> bool {
 pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult) {
     match result {
         .Read { result: read } => s.apply_read(read)
-        .Write { write, error } => s.apply_write(write, error)
+        .Write { write, error, report } => s.apply_write(write, error, report)
     }
 }
 
@@ -69,15 +80,25 @@ priv fn AppState.apply_read(mut s: AppState, r: sb_client.ReadResult) {
         s.status_is_error = true
         return
     }
-    s.messages = r.messages.clone()
+    let count = r.messages.len()
+    s.has_more = count >= r.request.wanted.to_u64()
+    if r.request.from_seq > 0 {
+        for m in r.messages { s.messages.push(m.clone()) }
+    } else {
+        s.messages = r.messages.clone()
+    }
     s.ensure_selection_valid()
     if r.request.keep_status { return }
+    s.status_is_error = false
+    if r.request.from_seq > 0 {
+        s.status_text = "Loaded $count more messages from ${s.selected_entity} (${s.messages.len()} in total)"
+        return
+    }
     s.status_text = if r.request.list_entities {
         "Connected to ${s.config.display_target()} — ${s.entities.len()} entities"
     } else {
         "Peeked ${s.messages.len()} messages from ${s.selected_entity} (${s.sub_queue.label()})"
     }
-    s.status_is_error = false
 }
 
 priv fn AppState.apply_counts(mut s: AppState, c: sb_client.EntityRecount) {
@@ -99,8 +120,12 @@ priv fn AppState.touched_by(s: AppState, w: sb_client.LiveWrite) -> Vec<str> {
     paths
 }
 
-priv fn AppState.apply_write(mut s: AppState, w: sb_client.LiveWrite, error: str) {
+priv fn AppState.apply_write(mut s: AppState, w: sb_client.LiveWrite, error: str, report: sb_core.ReplayReport) {
     s.write_running = false
+    if !w.items.is_empty() {
+        s.apply_batch(w, error, report)
+        return
+    }
     s.status_is_error = !error.is_empty()
     if s.status_is_error {
         s.status_text = match w.kind {
@@ -115,15 +140,24 @@ priv fn AppState.apply_write(mut s: AppState, w: sb_client.LiveWrite, error: str
         .Resend => "Sent a copy of #${w.seq} to ${w.target}"
         .Replay => "Replayed DLQ #${w.seq} to ${w.target}"
     }
-    if w.config != s.config { return }
-    if w.kind == .Replay && s.selected_entity == w.source && s.sub_queue.is_dlq() {
-        let left: Vec<sb_core.ServiceBusMessage> = []
-        for m in s.messages {
-            if m.sequence_number != w.seq { left.push(m.clone()) }
-        }
-        s.messages = left
-        s.ensure_selection_valid()
+    if w.kind == .Replay { s.forget_replayed(w, [w.seq]) }
+    s.refresh_after(w)
+}
+
+/// Takes replayed dead letters off the list without waiting for a refresh.
+fn AppState.forget_replayed(mut s: AppState, w: sb_client.LiveWrite, seqs: Vec<u64>) {
+    if w.config != s.config || s.selected_entity != w.source || !s.sub_queue.is_dlq() { return }
+    let left: Vec<sb_core.ServiceBusMessage> = []
+    for m in s.messages {
+        if !seqs.contains(m.sequence_number) { left.push(m.clone()) }
     }
+    s.messages = left
+    s.ensure_selection_valid()
+}
+
+/// Reads the list and the counts that `w` changed again, and keeps the status text.
+fn AppState.refresh_after(mut s: AppState, w: sb_client.LiveWrite) {
+    if w.config != s.config { return }
     if s.config.mode == .AzureCloud { s.pending_recount = s.touched_by(w) }
     s.request_read(.Peek)
     s.read_keeps_status = true
@@ -140,10 +174,12 @@ pub fn AppState.request_read(mut s: AppState, read: LiveRead) {
 pub fn AppState.leave_view(mut s: AppState) {
     s.first_wanted_read = s.last_read_id + 1
     s.messages = []
+    s.has_more = false
     s.selected_seq = 0
 }
 
 pub fn AppState.leave_namespace(mut s: AppState) {
+    s.stop_group()
     s.leave_view()
     s.namespace_id += 1
     s.collapsed_reasons = []

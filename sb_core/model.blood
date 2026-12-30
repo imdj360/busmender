@@ -206,6 +206,27 @@ pub fn ConnectionConfig.display_target(cfg: ConnectionConfig) -> str {
     }
 }
 
+/// A dead letter to replay in a batch.
+pub struct ReplayItem {
+    seq: u64
+    /// Message ID of the copy; empty keeps the original's.
+    new_id: str = ""
+}
+
+/// How a batch of replays went. Items it does not name were not tried and are untouched.
+@derive(std.Default)
+pub struct ReplayReport {
+    replayed: Vec<u64> = []
+    /// Not delivered, and still in the dead-letter queue.
+    refused: Vec<u64> = []
+    /// Why the first of `refused` was refused.
+    refusal: str = ""
+    /// The message whose copy may have arrived although its original is still there, or 0.
+    uncertain: u64 = 0
+    /// Why the batch ended early; empty when every item was tried.
+    stopped: str = ""
+}
+
 /// Structured errors returned by Service Bus operations and parsers.
 @derive(Eq, Show)
 pub enum SbError {

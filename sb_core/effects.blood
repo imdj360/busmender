@@ -17,6 +17,8 @@ pub service ServiceBusWrite {
     fn resend(entity_path: str, target_path: str, seq: u64, change: MessageDraft) fails { SbError }
     /// Copies a dead letter to `target_path`, then removes the original.
     fn replay_dlq(entity_path: str, target_path: str, seq: u64, change: Option<MessageDraft>) fails { SbError }
+    /// Replays several dead letters in the order of the queue, each confirmed before the next.
+    fn replay_many(entity_path: str, target_path: str, items: Vec<ReplayItem>) -> ReplayReport fails { SbError }
 }
 
 /// Pure read-only helper: guaranteed at compile time never to mutate queues.

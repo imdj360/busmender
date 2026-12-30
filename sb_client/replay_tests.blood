@@ -124,7 +124,7 @@ test "rejected replay keeps the original available" {
         defer b.stop()
         let res = try amqp_replay_dlq(broker_config(b), "orders", "orders", 1, .None, "", "", 3_000u32)
         b.wait_idle()
-        assert res.is_err()
+        assert "$res".contains("The queue is full.")
         assert b.dlq_remaining() == 1
         assert b.dlq_locked() == 0
     }
@@ -214,6 +214,19 @@ test "released messages are not handed straight back" {
         defer b.stop()
         let _ = try amqp_replay_dlq(broker_config(b), "orders", "orders", 99, .None, "", "", 1_000u32)
         b.wait_idle()
+        assert b.dlq_locked() == 0
+    }
+}
+
+test "a replay does not linger over messages that arrive after the one it wants" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 5 })
+        defer b.stop()
+        let started = std.perf.now_ns()
+        amqp_replay_dlq(broker_config(b), "orders", "orders", 1, .None, "", "", 10_000u32)?
+        assert std.perf.now_ns() - started < 1_000_000_000
+        b.wait_idle()
+        assert b.dlq_remaining() == 4
         assert b.dlq_locked() == 0
     }
 }
