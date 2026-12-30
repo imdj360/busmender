@@ -1,0 +1,686 @@
+// Loopback AMQP broker for tests: one queue with a dead-letter queue, peek-lock semantics,
+// `$management` peeks, CBS tokens.
+// It serves one connection at a time on its own thread.
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <proton/codec.h>
+#include <proton/condition.h>
+#include <proton/connection.h>
+#include <proton/connection_driver.h>
+#include <proton/delivery.h>
+#include <proton/disposition.h>
+#include <proton/event.h>
+#include <proton/link.h>
+#include <proton/message.h>
+#include <proton/sasl.h>
+#include <proton/session.h>
+#include <proton/terminus.h>
+#include <proton/transport.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { MAX_DLQ = 1000, MAX_AUDIENCES = 8, MAX_SENDERS = 8 };
+enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 4, FLAG_IGNORE_SENDS = 8, FLAG_DETECT_DUPLICATES = 16,
+       FLAG_BINARY_BODY = 32, FLAG_LIST_BODY = 64, FLAG_LONG_DESCRIPTION = 128 };
+enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3 };
+
+typedef enum { MSG_AVAILABLE, MSG_LOCKED, MSG_REMOVED } msg_state;
+
+typedef struct {
+    pthread_t thread;
+    pthread_mutex_t mu;
+    int listen_fd;
+    uint32_t dlq_count;
+    uint32_t active_count;
+    uint32_t body_size;
+    uint32_t credit_delay_ms;
+    uint32_t flags;
+    bool stopping;
+    uint32_t finished_connections;
+    msg_state dlq[MAX_DLQ + 1];
+    uint32_t copies;
+    uint32_t discarded;
+    char last_copy_id[256];
+    char copied[8192];
+} broker;
+
+typedef struct {
+    pn_link_t *link;
+    int64_t credit_at_ms;
+    bool credited;
+} client_sender;
+
+typedef struct {
+    broker *b;
+    pn_connection_driver_t driver;
+    pn_link_t *dlq_out;
+    pn_link_t *cbs_out;
+    pn_link_t *mgmt_out;
+    pn_message_t *mgmt_reply;
+    int cbs_replies_due;
+    client_sender senders[MAX_SENDERS];
+    int sender_count;
+    char audiences[MAX_AUDIENCES][256];
+    int audience_count;
+    uint64_t next_tag;
+    bool client_closed;
+} conn_state;
+
+static int64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void put_str(pn_data_t *d, const char *s) { pn_data_put_string(d, pn_bytes(strlen(s), s)); }
+static void put_sym(pn_data_t *d, const char *s) { pn_data_put_symbol(d, pn_bytes(strlen(s), s)); }
+static pn_atom_t str_atom(const char *s) {
+    pn_atom_t a = {.type = PN_STRING, .u.as_bytes = pn_bytes(strlen(s), s)};
+    return a;
+}
+
+static void put_body(const broker *b, pn_message_t *m, uint32_t seq) {
+    pn_data_t *body = pn_message_body(m);
+    if (b->flags & FLAG_LIST_BODY) {
+        pn_data_put_list(body);
+        pn_data_enter(body);
+        pn_data_put_int(body, 42);
+        pn_data_exit(body);
+        return;
+    }
+    pn_message_set_inferred(m, true);
+    if (b->flags & FLAG_BINARY_BODY) {
+        pn_data_put_binary(body, pn_bytes(5, "\xff\xfe\x00\x01!"));
+        return;
+    }
+    char json[32];
+    snprintf(json, sizeof json, "{\"n\":%u}", seq);
+    size_t n = strlen(json);
+    size_t size = b->body_size > n ? b->body_size : n;
+    char *text = malloc(size);
+    memset(text, ' ', size);
+    memcpy(text, json, n);
+    pn_data_put_binary(body, pn_bytes(size, text));
+    free(text);
+}
+
+static pn_message_t *make_message(const broker *b, uint32_t seq, bool dead) {
+    char id[32], corr[32];
+    snprintf(id, sizeof id, "msg-%u", seq);
+    snprintf(corr, sizeof corr, "corr-%u", seq);
+
+    pn_message_t *m = pn_message();
+    pn_message_set_id(m, str_atom(id));
+    pn_message_set_correlation_id(m, str_atom(corr));
+    pn_message_set_subject(m, "OrderCreated");
+    pn_message_set_reply_to(m, "replies");
+    pn_message_set_address(m, "order-service");
+    pn_message_set_group_id(m, "session-7");
+    pn_message_set_content_type(m, "application/json");
+    pn_message_set_ttl(m, 60000);
+    pn_message_set_creation_time(m, 1000);
+    pn_message_set_expiry_time(m, 61000);
+    pn_message_set_delivery_count(m, dead ? 10 : 0);
+
+    pn_data_t *a = pn_message_annotations(m);
+    pn_data_put_map(a);
+    pn_data_enter(a);
+    put_sym(a, "x-opt-enqueued-time");
+    pn_data_put_timestamp(a, 1000);
+    put_sym(a, "x-opt-sequence-number");
+    pn_data_put_long(a, seq);
+    put_sym(a, "x-opt-partition-key");
+    put_str(a, "session-7");
+    pn_data_exit(a);
+
+    pn_data_t *p = pn_message_properties(m);
+    pn_data_put_map(p);
+    pn_data_enter(p);
+    put_str(p, "tenant");
+    put_str(p, "acme");
+    put_str(p, "isVip");
+    pn_data_put_bool(p, true);
+    put_str(p, "retries");
+    pn_data_put_uint(p, 7);
+    if (dead) {
+        put_str(p, "DeadLetterReason");
+        put_str(p, "Boom");
+        put_str(p, "DeadLetterErrorDescription");
+        if (b->flags & FLAG_LONG_DESCRIPTION) {
+            char text[1201] = "";
+            for (size_t i = 0; i < 1200; i += 2) memcpy(text + i, "\xc3\xa9", 3);
+            put_str(p, text);
+        } else {
+            put_str(p, "It broke");
+        }
+    }
+    pn_data_exit(p);
+    put_body(b, m, seq);
+    return m;
+}
+
+static char *encode(pn_message_t *m, size_t *n) {
+    for (size_t cap = 4096;; cap *= 2) {
+        char *buf = malloc(cap);
+        *n = cap;
+        int rc = pn_message_encode(m, buf, n);
+        if (rc == 0) return buf;
+        free(buf);
+        if (rc != PN_OVERFLOW) return NULL;
+    }
+}
+
+static void send_message(conn_state *c, pn_link_t *link, pn_message_t *m, void *context) {
+    char tag[24];
+    size_t n;
+    char *buf = encode(m, &n);
+    if (buf) {
+        snprintf(tag, sizeof tag, "s%llu", (unsigned long long)++c->next_tag);
+        pn_delivery_t *d = pn_delivery(link, pn_dtag(tag, strlen(tag)));
+        pn_delivery_set_context(d, context);
+        pn_link_send(link, buf, n);
+        pn_link_advance(link);
+        free(buf);
+    }
+    pn_message_free(m);
+}
+
+static pn_message_t *read_message(pn_delivery_t *d) {
+    size_t n = pn_delivery_pending(d);
+    char *buf = malloc(n ? n : 1);
+    pn_link_recv(pn_delivery_link(d), buf, n);
+    pn_message_t *m = pn_message();
+    pn_message_decode(m, buf, n);
+    free(buf);
+    return m;
+}
+
+static void append(char *out, size_t cap, const char *fmt, ...) {
+    size_t len = strlen(out);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(out + len, cap - len, fmt, ap);
+    va_end(ap);
+}
+
+static void append_map(char *out, size_t cap, const char *prefix, pn_data_t *d) {
+    pn_data_rewind(d);
+    if (!pn_data_next(d) || pn_data_type(d) != PN_MAP) return;
+    pn_data_enter(d);
+    while (pn_data_next(d)) {
+        pn_bytes_t k = pn_data_get_atom(d).u.as_bytes;
+        char key[128];
+        snprintf(key, sizeof key, "%.*s", (int)k.size, k.start);
+        if (!pn_data_next(d)) break;
+        pn_atom_t v = pn_data_get_atom(d);
+        switch (v.type) {
+            case PN_STRING:
+                append(out, cap, "%s:%s=string:%.*s\n", prefix, key, (int)v.u.as_bytes.size, v.u.as_bytes.start);
+                break;
+            case PN_BOOL: append(out, cap, "%s:%s=bool:%d\n", prefix, key, v.u.as_bool); break;
+            case PN_UINT: append(out, cap, "%s:%s=uint:%u\n", prefix, key, v.u.as_uint); break;
+            default: append(out, cap, "%s:%s=%s\n", prefix, key, pn_type_name(v.type)); break;
+        }
+    }
+    pn_data_exit(d);
+}
+
+static const char *or_empty(const char *s) { return s ? s : ""; }
+
+static void append_id(char *out, size_t cap, const char *name, pn_atom_t id) {
+    if (id.type == PN_STRING) {
+        append(out, cap, "%s=%.*s\n", name, (int)id.u.as_bytes.size, id.u.as_bytes.start);
+    } else {
+        append(out, cap, "%s=\n", name);
+    }
+}
+
+static void record_copy(broker *b, const char *target, pn_message_t *m) {
+    char *o = b->copied;
+    size_t cap = sizeof b->copied;
+    o[0] = '\0';
+    append(o, cap, "target=%s\n", target);
+    append_id(o, cap, "id", pn_message_get_id(m));
+    append_id(o, cap, "correlation", pn_message_get_correlation_id(m));
+    append(o, cap, "session=%s\n", or_empty(pn_message_get_group_id(m)));
+    append(o, cap, "subject=%s\n", or_empty(pn_message_get_subject(m)));
+    append(o, cap, "reply_to=%s\n", or_empty(pn_message_get_reply_to(m)));
+    append(o, cap, "to=%s\n", or_empty(pn_message_get_address(m)));
+    append(o, cap, "content_type=%s\n", or_empty(pn_message_get_content_type(m)));
+    append(o, cap, "ttl=%u\n", pn_message_get_ttl(m));
+    append(o, cap, "expiry=%lld\n", (long long)pn_message_get_expiry_time(m));
+    append(o, cap, "delivery_count=%u\n", pn_message_get_delivery_count(m));
+    append_map(o, cap, "annotation", pn_message_annotations(m));
+    append_map(o, cap, "property", pn_message_properties(m));
+    pn_data_t *body = pn_message_body(m);
+    pn_data_rewind(body);
+    if (pn_data_next(body) && pn_data_type(body) == PN_BINARY) {
+        pn_bytes_t v = pn_data_get_binary(body);
+        bool ascii = true;
+        for (size_t i = 0; i < v.size; i++) ascii = ascii && v.start[i] > 0;
+        if (ascii) {
+            append(o, cap, "body=%.*s\n", (int)v.size, v.start);
+        } else {
+            append(o, cap, "body_hex=");
+            for (size_t i = 0; i < v.size; i++) append(o, cap, "%02x", (unsigned)(unsigned char)v.start[i]);
+            append(o, cap, "\n");
+        }
+    }
+    b->copies++;
+}
+
+static bool is_duplicate(broker *b, pn_message_t *m) {
+    pn_atom_t id = pn_message_get_id(m);
+    if (id.type != PN_STRING) return false;
+    char text[256];
+    snprintf(text, sizeof text, "%.*s", (int)id.u.as_bytes.size, id.u.as_bytes.start);
+    unsigned seq;
+    int end = 0;
+    if (sscanf(text, "msg-%u%n", &seq, &end) == 1 && text[end] == '\0' && seq >= 1 && seq <= b->dlq_count) return true;
+    if (strcmp(text, b->last_copy_id) == 0) return true;
+    snprintf(b->last_copy_id, sizeof b->last_copy_id, "%s", text);
+    return false;
+}
+
+static void percent_decode(char *s) {
+    char *w = s;
+    for (char *r = s; *r; r++) {
+        unsigned v;
+        if (r[0] == '%' && r[1] && r[2] && sscanf(r + 1, "%2x", &v) == 1) {
+            *w++ = (char)v;
+            r += 2;
+        } else {
+            *w++ = *r;
+        }
+    }
+    *w = '\0';
+}
+
+// Authorises the audience only when the token was signed for that audience or a parent of it.
+static bool accept_token(conn_state *c, pn_message_t *m) {
+    char name[256] = "", token[1024] = "", resource[512] = "";
+    pn_data_t *p = pn_message_properties(m);
+    pn_data_rewind(p);
+    if (pn_data_next(p) && pn_data_type(p) == PN_MAP) {
+        pn_data_enter(p);
+        while (pn_data_next(p)) {
+            pn_bytes_t k = pn_data_get_string(p);
+            if (!pn_data_next(p)) break;
+            if (k.size == 4 && strncmp(k.start, "name", 4) == 0) {
+                pn_bytes_t v = pn_data_get_string(p);
+                snprintf(name, sizeof name, "%.*s", (int)v.size, v.start);
+            }
+        }
+        pn_data_exit(p);
+    }
+    pn_data_t *body = pn_message_body(m);
+    pn_data_rewind(body);
+    if (pn_data_next(body)) {
+        pn_bytes_t v = pn_data_get_string(body);
+        snprintf(token, sizeof token, "%.*s", (int)v.size, v.start);
+    }
+    const char *sr = strstr(token, "sr=");
+    if (!sr) return false;
+    snprintf(resource, sizeof resource, "%.*s", (int)strcspn(sr + 3, "&"), sr + 3);
+    percent_decode(resource);
+    size_t n = strlen(resource);
+    if (strncmp(name, resource, n) != 0 || (name[n] != '\0' && name[n] != '/')) return false;
+
+    const char *path = strstr(name, "://");
+    path = path ? strchr(path + 3, '/') : NULL;
+    if (!path || c->audience_count == MAX_AUDIENCES) return false;
+    snprintf(c->audiences[c->audience_count++], sizeof c->audiences[0], "%s", path + 1);
+    return true;
+}
+
+static bool authorised(conn_state *c, const char *address) {
+    if (!(c->b->flags & FLAG_REQUIRE_TOKENS)) return true;
+    for (int i = 0; i < c->audience_count; i++) {
+        size_t n = strlen(c->audiences[i]);
+        if (strncmp(address, c->audiences[i], n) == 0 && (address[n] == '\0' || address[n] == '/')) return true;
+    }
+    return false;
+}
+
+static void refuse_link(pn_link_t *l, const char *name, const char *description) {
+    pn_condition_t *cond = pn_link_condition(l);
+    pn_condition_set_name(cond, name);
+    pn_condition_set_description(cond, description);
+    pn_link_open(l);
+    pn_link_close(l);
+}
+
+static void on_link_open(conn_state *c, pn_link_t *l) {
+    pn_terminus_copy(pn_link_source(l), pn_link_remote_source(l));
+    pn_terminus_copy(pn_link_target(l), pn_link_remote_target(l));
+    bool broker_sends = pn_link_is_sender(l);
+    const char *address = or_empty(pn_terminus_get_address(
+        broker_sends ? pn_link_remote_source(l) : pn_link_remote_target(l)));
+
+    if (strcmp(address, "$cbs") == 0) {
+        pn_link_open(l);
+        if (broker_sends) c->cbs_out = l;
+        else pn_link_flow(l, 10);
+        return;
+    }
+    if (!authorised(c, address)) {
+        refuse_link(l, "amqp:unauthorized-access", "no token for entity");
+        return;
+    }
+    if (strstr(address, "/$management")) {
+        pn_link_open(l);
+        if (broker_sends) c->mgmt_out = l;
+        else pn_link_flow(l, 10);
+        return;
+    }
+    if (broker_sends) {
+        pn_link_set_rcv_settle_mode(l, pn_link_remote_rcv_settle_mode(l));
+        pn_link_open(l);
+        c->dlq_out = l;
+        return;
+    }
+    if (strstr(address, "/Subscriptions/")) {
+        refuse_link(l, "amqp:not-allowed", "cannot send to a subscription");
+        return;
+    }
+    pn_link_open(l);
+    if (c->sender_count < MAX_SENDERS) {
+        client_sender s = {.link = l, .credit_at_ms = mono_ms() + c->b->credit_delay_ms, .credited = false};
+        c->senders[c->sender_count++] = s;
+    }
+}
+
+static int64_t request_field(pn_message_t *req, const char *name) {
+    pn_data_t *d = pn_message_body(req);
+    int64_t value = 0;
+    pn_data_rewind(d);
+    if (!pn_data_next(d) || pn_data_type(d) != PN_MAP) return 0;
+    pn_data_enter(d);
+    while (pn_data_next(d)) {
+        pn_bytes_t k = pn_data_get_string(d);
+        if (!pn_data_next(d)) break;
+        if (k.size == strlen(name) && memcmp(k.start, name, k.size) == 0) {
+            value = pn_data_type(d) == PN_LONG ? pn_data_get_long(d) : pn_data_get_int(d);
+        }
+    }
+    pn_data_exit(d);
+    return value;
+}
+
+// Like the real service, answers with messages at or after the requested sequence number.
+static pn_message_t *answer_peek(const broker *b, const char *address, pn_message_t *req) {
+    bool dead = strstr(address, "/$DeadLetterQueue/") != NULL;
+    uint32_t available = dead ? b->dlq_count : b->active_count;
+    int64_t from = request_field(req, "from-sequence-number");
+    int64_t limit = request_field(req, "message-count");
+    int64_t found = 0;
+
+    pn_message_t *reply = pn_message();
+    pn_data_t *body = pn_message_body(reply);
+    pn_data_put_map(body);
+    pn_data_enter(body);
+    put_str(body, "messages");
+    pn_data_put_list(body);
+    pn_data_enter(body);
+    for (uint32_t seq = 1; seq <= available && found < limit; seq++) {
+        if (seq < from || (dead && b->dlq[seq] == MSG_REMOVED)) continue;
+        pn_message_t *m = make_message(b, seq, dead);
+        size_t n;
+        char *raw = encode(m, &n);
+        pn_data_put_map(body);
+        pn_data_enter(body);
+        put_str(body, "message");
+        pn_data_put_binary(body, pn_bytes(n, raw));
+        pn_data_exit(body);
+        free(raw);
+        pn_message_free(m);
+        found++;
+    }
+    pn_data_exit(body);
+    pn_data_exit(body);
+
+    pn_data_t *p = pn_message_properties(reply);
+    pn_data_put_map(p);
+    pn_data_enter(p);
+    put_str(p, "statusCode");
+    pn_data_put_int(p, found > 0 ? 200 : 204);
+    pn_data_exit(p);
+    return reply;
+}
+
+static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
+    if (!pn_delivery_readable(d) || pn_delivery_partial(d)) return;
+    pn_message_t *m = read_message(d);
+    const char *target = or_empty(pn_terminus_get_address(pn_link_remote_target(l)));
+    uint64_t outcome = PN_ACCEPTED;
+    if (strcmp(target, "$cbs") == 0) {
+        c->cbs_replies_due += accept_token(c, m) ? 1 : 0;
+    } else if (strstr(target, "/$management")) {
+        if (c->mgmt_reply) pn_message_free(c->mgmt_reply);
+        c->mgmt_reply = answer_peek(c->b, target, m);
+    } else if (c->b->flags & FLAG_IGNORE_SENDS) {
+        pn_message_free(m);
+        pn_link_advance(l);
+        return;
+    } else if (c->b->flags & FLAG_REJECT_SENDS) {
+        outcome = PN_REJECTED;
+    } else if ((c->b->flags & FLAG_DETECT_DUPLICATES) && is_duplicate(c->b, m)) {
+        c->b->discarded++;
+    } else {
+        record_copy(c->b, target, m);
+    }
+    pn_message_free(m);
+    pn_link_advance(l);
+    pn_delivery_update(d, outcome);
+    pn_delivery_settle(d);
+}
+
+static void on_dlq_outcome(conn_state *c, pn_delivery_t *d) {
+    if (!pn_delivery_updated(d)) return;
+    uint32_t seq = (uint32_t)(uintptr_t)pn_delivery_get_context(d);
+    uint64_t outcome = pn_delivery_remote_state(d);
+    if (outcome == PN_ACCEPTED) {
+        if (c->b->flags & FLAG_IGNORE_COMPLETION) return;
+        c->b->dlq[seq] = MSG_REMOVED;
+    } else if (outcome == PN_RELEASED) {
+        c->b->dlq[seq] = MSG_AVAILABLE;
+    } else {
+        return;
+    }
+    pn_delivery_update(d, outcome);
+    pn_delivery_settle(d);
+}
+
+static void handle_event(conn_state *c, pn_event_t *ev) {
+    switch (pn_event_type(ev)) {
+        case PN_CONNECTION_REMOTE_OPEN: pn_connection_open(pn_event_connection(ev)); break;
+        case PN_CONNECTION_REMOTE_CLOSE: c->client_closed = true; break;
+        case PN_SESSION_REMOTE_OPEN: pn_session_open(pn_event_session(ev)); break;
+        case PN_LINK_REMOTE_OPEN: on_link_open(c, pn_event_link(ev)); break;
+        case PN_DELIVERY:
+            if (pn_event_link(ev) == c->dlq_out) on_dlq_outcome(c, pn_event_delivery(ev));
+            else if (pn_link_is_receiver(pn_event_link(ev))) on_client_message(c, pn_event_delivery(ev), pn_event_link(ev));
+            break;
+        default: break;
+    }
+}
+
+static void produce(conn_state *c) {
+    for (int i = 0; i < c->sender_count; i++) {
+        if (!c->senders[i].credited && mono_ms() >= c->senders[i].credit_at_ms) {
+            pn_link_flow(c->senders[i].link, 10);
+            c->senders[i].credited = true;
+        }
+    }
+    while (c->cbs_out && c->cbs_replies_due > 0 && pn_link_credit(c->cbs_out) > 0) {
+        pn_message_t *m = pn_message();
+        pn_data_t *p = pn_message_properties(m);
+        pn_data_put_map(p);
+        pn_data_enter(p);
+        put_str(p, "status-code");
+        pn_data_put_int(p, 202);
+        pn_data_exit(p);
+        send_message(c, c->cbs_out, m, NULL);
+        c->cbs_replies_due--;
+    }
+    if (c->mgmt_reply && c->mgmt_out && pn_link_credit(c->mgmt_out) > 0) {
+        send_message(c, c->mgmt_out, c->mgmt_reply, NULL);
+        c->mgmt_reply = NULL;
+    }
+    for (uint32_t seq = 1; c->dlq_out && seq <= c->b->dlq_count && pn_link_credit(c->dlq_out) > 0; seq++) {
+        if (c->b->dlq[seq] != MSG_AVAILABLE) continue;
+        c->b->dlq[seq] = MSG_LOCKED;
+        send_message(c, c->dlq_out, make_message(c->b, seq, true), (void *)(uintptr_t)seq);
+    }
+}
+
+static bool stopping(broker *b) {
+    pthread_mutex_lock(&b->mu);
+    bool s = b->stopping;
+    pthread_mutex_unlock(&b->mu);
+    return s;
+}
+
+static void serve(broker *b, int fd) {
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+    conn_state c;
+    memset(&c, 0, sizeof c);
+    c.b = b;
+    pn_connection_driver_init(&c.driver, NULL, NULL);
+    pn_transport_set_server(c.driver.transport);
+    pn_sasl_allowed_mechs(pn_sasl(c.driver.transport), "ANONYMOUS");
+    pn_transport_require_auth(c.driver.transport, false);
+
+    bool open = true;
+    while (open && !stopping(b)) {
+        pn_rwbytes_t r = pn_connection_driver_read_buffer(&c.driver);
+        if (r.size > 0) {
+            ssize_t n = recv(fd, r.start, r.size, 0);
+            if (n > 0) pn_connection_driver_read_done(&c.driver, (size_t)n);
+            else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) open = false;
+        }
+        pthread_mutex_lock(&b->mu);
+        pn_event_t *ev;
+        while ((ev = pn_connection_driver_next_event(&c.driver)) != NULL) handle_event(&c, ev);
+        if (c.client_closed) open = false;
+        if (open) produce(&c);
+        pthread_mutex_unlock(&b->mu);
+
+        pn_bytes_t w = pn_connection_driver_write_buffer(&c.driver);
+        if (open && w.size > 0) {
+            ssize_t n = send(fd, w.start, w.size, 0);
+            if (n > 0) pn_connection_driver_write_done(&c.driver, (size_t)n);
+        }
+        struct pollfd p = {.fd = fd, .events = POLLIN, .revents = 0};
+        if (open) poll(&p, 1, 2);
+    }
+    if (c.mgmt_reply) pn_message_free(c.mgmt_reply);
+    pn_connection_driver_destroy(&c.driver);
+    close(fd);
+    pthread_mutex_lock(&b->mu);
+    b->finished_connections++;
+    pthread_mutex_unlock(&b->mu);
+}
+
+static void *run(void *arg) {
+    broker *b = arg;
+    while (!stopping(b)) {
+        struct pollfd p = {.fd = b->listen_fd, .events = POLLIN, .revents = 0};
+        if (poll(&p, 1, 10) <= 0) continue;
+        int fd = accept(b->listen_fd, NULL, NULL);
+        if (fd >= 0) serve(b, fd);
+    }
+    return NULL;
+}
+
+uint64_t sb_mock_start(uint32_t dlq_messages, uint32_t active_messages, uint32_t body_size,
+                       uint32_t credit_delay_ms, uint32_t flags, uint16_t *out_port) {
+    if (dlq_messages > MAX_DLQ) return 0;
+    broker *b = calloc(1, sizeof *b);
+    if (!b) return 0;
+    b->dlq_count = dlq_messages;
+    b->active_count = active_messages;
+    b->body_size = body_size;
+    b->credit_delay_ms = credit_delay_ms;
+    b->flags = flags;
+    pthread_mutex_init(&b->mu, NULL);
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof addr;
+    b->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (b->listen_fd < 0 || bind(b->listen_fd, (struct sockaddr *)&addr, sizeof addr) != 0 ||
+        listen(b->listen_fd, 4) != 0 || getsockname(b->listen_fd, (struct sockaddr *)&addr, &len) != 0 ||
+        pthread_create(&b->thread, NULL, run, b) != 0) {
+        if (b->listen_fd >= 0) close(b->listen_fd);
+        free(b);
+        return 0;
+    }
+    *out_port = ntohs(addr.sin_port);
+    return (uint64_t)(uintptr_t)b;
+}
+
+int32_t sb_mock_wait_idle(uint64_t handle) {
+    broker *b = (broker *)(uintptr_t)handle;
+    for (int64_t end = mono_ms() + 3000; mono_ms() < end; usleep(2000)) {
+        pthread_mutex_lock(&b->mu);
+        bool idle = b->finished_connections > 0;
+        pthread_mutex_unlock(&b->mu);
+        if (idle) return 0;
+    }
+    return -1;
+}
+
+uint32_t sb_mock_stat(uint64_t handle, int32_t which) {
+    broker *b = (broker *)(uintptr_t)handle;
+    uint32_t remaining = 0, locked = 0;
+    pthread_mutex_lock(&b->mu);
+    for (uint32_t i = 1; i <= b->dlq_count; i++) {
+        remaining += b->dlq[i] != MSG_REMOVED;
+        locked += b->dlq[i] == MSG_LOCKED;
+    }
+    uint32_t copies = b->copies;
+    uint32_t discarded = b->discarded;
+    pthread_mutex_unlock(&b->mu);
+    return which == STAT_REMAINING ? remaining : which == STAT_LOCKED ? locked : which == STAT_DISCARDED ? discarded : copies;
+}
+
+int32_t sb_mock_copied_message(uint64_t handle, uint8_t *out, size_t cap, uint32_t *out_len) {
+    broker *b = (broker *)(uintptr_t)handle;
+    pthread_mutex_lock(&b->mu);
+    size_t n = strlen(b->copied);
+    if (n > cap) n = cap;
+    memcpy(out, b->copied, n);
+    pthread_mutex_unlock(&b->mu);
+    *out_len = (uint32_t)n;
+    return 0;
+}
+
+void sb_mock_stop(uint64_t handle) {
+    broker *b = (broker *)(uintptr_t)handle;
+    pthread_mutex_lock(&b->mu);
+    b->stopping = true;
+    pthread_mutex_unlock(&b->mu);
+    pthread_join(b->thread, NULL);
+    close(b->listen_fd);
+    pthread_mutex_destroy(&b->mu);
+    free(b);
+}

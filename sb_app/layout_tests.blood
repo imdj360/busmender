@@ -1,0 +1,47 @@
+namespace sb_app
+
+const WINDOW_W: f32 = 1280.0
+const WINDOW_H: f32 = 800.0
+
+fn draw_scene(modal: ModalKind) -> ui.Scene<Msg> {
+    let s = AppState.initial(sb_core.ConnectionConfig {}, true, "test")
+    s.modal = modal
+    s.replay_source_entity = "orders"
+    s.replay_source_seq = 1
+    let scene = ui.Scene.open<Msg>(1024, WINDOW_W, WINDOW_H)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    scene
+}
+
+fn assert_fills_window(r: Option<ui.Rect>) {
+    let .Some(rect) = r else { assert false; return }
+    assert rect.x == 0.0 && rect.y == 0.0
+    assert rect.w == WINDOW_W && rect.h == WINDOW_H
+}
+
+fn assert_dialog_centered(modal: ModalKind, backdrop: str, card: str) {
+    let scene = draw_scene(modal)
+    let root = ui.Id.root().child("root")
+    assert_fills_window(scene.rect_of(root.child("app_root")))
+    assert_fills_window(scene.rect_of(root.child(backdrop)))
+    let .Some(r) = scene.rect_of(root.child(backdrop).child(card)) else { assert false; return }
+    assert r.x >= 0.0 && r.y >= 0.0
+    assert r.right() <= WINDOW_W && r.bottom() <= WINDOW_H
+    let off_x = r.x + r.w / 2.0 - WINDOW_W / 2.0
+    let off_y = r.y + r.h / 2.0 - WINDOW_H / 2.0
+    assert off_x > -1.0 && off_x < 1.0
+    assert off_y > -1.0 && off_y < 1.0
+}
+
+test "the connect dialog opens centered over the page" {
+    assert_dialog_centered(.Connect, "conn_backdrop", "conn_card")
+}
+
+test "the send dialog opens centered over the page" {
+    assert_dialog_centered(.Send, "send_backdrop", "send_card")
+}
+
+test "the new message ID dialog opens centered over the page" {
+    assert_dialog_centered(.ReplayNewId, "rid_backdrop", "rid_card")
+}

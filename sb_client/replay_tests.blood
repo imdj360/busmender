@@ -1,0 +1,185 @@
+namespace sb_client
+
+fn broker_config(b: sb_testbroker.Broker) -> sb_core.ConnectionConfig {
+    sb_core.ConnectionConfig {
+        mode: .Emulator
+        endpoint_host: "127.0.0.1"
+        port: b.port
+        use_tls: false
+    }
+}
+
+test "replay removes the original from the dead-letter queue" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        amqp_replay_dlq(broker_config(b), "orders", "orders", 1, .None, "", "", 3_000u32)?
+        b.wait_idle()
+        assert b.copies() == 1
+        assert b.dlq_remaining() == 0
+    }
+}
+
+test "replay keeps message metadata and drops broker-assigned fields" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        amqp_replay_dlq(broker_config(b), "orders", "orders", 1, .None, "", "", 3_000u32)?
+        b.wait_idle()
+        let copy = b.copied_message()
+        assert copy.contains("id=msg-1\n")
+        assert copy.contains("correlation=corr-1\n")
+        assert copy.contains("session=session-7\n")
+        assert copy.contains("subject=OrderCreated\n")
+        assert copy.contains("reply_to=replies\n")
+        assert copy.contains("to=order-service\n")
+        assert copy.contains("content_type=application/json\n")
+        assert copy.contains("ttl=60000\n")
+        assert copy.contains("annotation:x-opt-partition-key=string:session-7\n")
+        assert copy.contains("property:tenant=string:acme\n")
+        assert copy.contains("property:isVip=bool:1\n")
+        assert copy.contains("property:retries=uint:7\n")
+        assert copy.contains("body={\"n\":1}\n")
+        assert copy.contains("delivery_count=0\n")
+        assert copy.contains("expiry=0\n")
+        assert !copy.contains("DeadLetter")
+        assert !copy.contains("x-opt-sequence-number")
+        assert !copy.contains("x-opt-enqueued-time")
+    }
+}
+
+test "edited replay changes the edited fields and keeps the rest" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let edited = sb_core.MessageDraft {
+            message_id: "edited-id"
+            content_type: "text/plain"
+            body: "fixed"
+        }
+        amqp_replay_dlq(broker_config(b), "orders", "orders", 1, .Some(edited), "", "", 3_000u32)?
+        b.wait_idle()
+        let copy = b.copied_message()
+        assert copy.contains("id=edited-id\n")
+        assert copy.contains("content_type=text/plain\n")
+        assert copy.contains("body=fixed\n")
+        assert copy.contains("correlation=corr-1\n")
+        assert copy.contains("session=session-7\n")
+        assert copy.contains("subject=OrderCreated\n")
+        assert copy.contains("property:tenant=string:acme\n")
+    }
+}
+
+test "replay finds a message behind others and releases them" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+        defer b.stop()
+        amqp_replay_dlq(broker_config(b), "orders", "orders", 3, .None, "", "", 3_000u32)?
+        b.wait_idle()
+        assert b.copied_message().contains("id=msg-3\n")
+        assert b.dlq_remaining() == 2
+        assert b.dlq_locked() == 0
+    }
+}
+
+test "replay finds a message beyond the first credit window" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 120 })
+        defer b.stop()
+        amqp_replay_dlq(broker_config(b), "orders", "orders", 115, .None, "", "", 3_000u32)?
+        b.wait_idle()
+        assert b.copied_message().contains("id=msg-115\n")
+        assert b.dlq_remaining() == 119
+        assert b.dlq_locked() == 0
+    }
+}
+
+test "replay waits for sender credit without losing the message" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ sender_credit_delay_ms: 200 })
+        defer b.stop()
+        amqp_replay_dlq(broker_config(b), "orders", "orders", 1, .None, "", "", 3_000u32)?
+        b.wait_idle()
+        assert b.copies() == 1
+        assert b.dlq_remaining() == 0
+    }
+}
+
+test "replay of a missing message says so and leaves the queue unlocked" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+        defer b.stop()
+        let res = try amqp_replay_dlq(broker_config(b), "orders", "orders", 99, .None, "", "", 2_000u32)
+        b.wait_idle()
+        assert "$res".contains("not found")
+        assert b.copies() == 0
+        assert b.dlq_remaining() == 3
+        assert b.dlq_locked() == 0
+    }
+}
+
+test "rejected replay keeps the original available" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ reject_sends: true })
+        defer b.stop()
+        let res = try amqp_replay_dlq(broker_config(b), "orders", "orders", 1, .None, "", "", 3_000u32)
+        b.wait_idle()
+        assert res.is_err()
+        assert b.dlq_remaining() == 1
+        assert b.dlq_locked() == 0
+    }
+}
+
+test "replay reports when the original could not be removed" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ ignore_completion: true })
+        defer b.stop()
+        let res = try amqp_replay_dlq(broker_config(b), "orders", "orders", 1, .None, "", "", 1_000u32)
+        b.wait_idle()
+        assert b.copies() == 1
+        assert "$res".contains("may still be in the dead-letter queue")
+    }
+}
+
+test "replay reports when delivery of the copy is unconfirmed" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ ignore_sends: true })
+        defer b.stop()
+        let res = try amqp_replay_dlq(broker_config(b), "orders", "orders", 1, .None, "", "", 1_000u32)
+        b.wait_idle()
+        assert "$res".contains("did not confirm the copy")
+        assert b.dlq_remaining() == 1
+        assert b.dlq_locked() == 0
+    }
+}
+
+test "replay sends to a different target, authorised separately" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed } {
+        let b = sb_testbroker.Broker.start(.{ require_tokens: true })
+        defer b.stop()
+        let cfg = broker_config(b)
+        cfg.shared_access_key_name = "Root"
+        cfg.shared_access_key = "secret"
+        live_replay_dlq(cfg, "order-events/Subscriptions/billing-sub", "order-events", 1, .None)?
+        b.wait_idle()
+        assert b.copied_message().contains("target=order-events\n")
+        assert b.dlq_remaining() == 0
+    }
+}
+
+test "replay can change only the message ID" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ detect_duplicates: true })
+        defer b.stop()
+        let change = sb_core.MessageDraft { message_id: "new-id", content_type: "", keep_body: true }
+        amqp_replay_dlq(broker_config(b), "orders", "orders", 1, .Some(change), "", "", 3_000u32)?
+        b.wait_idle()
+        let copy = b.copied_message()
+        assert copy.contains("id=new-id\n")
+        assert copy.contains("body={\"n\":1}\n")
+        assert copy.contains("content_type=application/json\n")
+        assert copy.contains("property:tenant=string:acme\n")
+        assert b.discarded() == 0
+        assert b.dlq_remaining() == 0
+    }
+}

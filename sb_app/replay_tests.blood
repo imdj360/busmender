@@ -1,0 +1,157 @@
+namespace sb_app
+
+const BILLING_SUB: str = "order-events/Subscriptions/billing-sub"
+
+fn live_state(port: u16, entity: str) -> AppState {
+    let cfg = sb_core.ConnectionConfig {
+        mode: .Emulator
+        endpoint_host: "127.0.0.1"
+        port
+        use_tls: false
+    }
+    let s = AppState.initial(cfg, false, "test")
+    s.pending_op = .None
+    s.selected_entity = entity.clone()
+    s.sub_queue = .DeadLetter
+    s.messages = [sb_core.ServiceBusMessage { sequence_number: 1, message_id: "msg-1", body: "original" }]
+    s.entities = [
+        sb_core.EntityInfo { kind: .Queue, name: "orders", path: "orders", duplicate_detection: .Off },
+        sb_core.EntityInfo { kind: .Queue, name: "orders-retry", path: "orders-retry", duplicate_detection: .Off },
+        sb_core.EntityInfo { kind: .Queue, name: "dedup", path: "dedup", duplicate_detection: .On },
+        sb_core.EntityInfo { kind: .Topic, name: "order-events", path: "order-events", duplicate_detection: .Off },
+    ]
+    s.selected_seq = 1
+    s
+}
+
+fn send_msg(mut s: AppState, move msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    apply_msg(mut s, move msg, mut cmds)
+}
+
+test "selecting another live entity clears the previous messages" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .SelectEntity { path: "payments" })
+    assert s.messages.len() == 0
+}
+
+test "switching the live sub-queue clears the previous messages" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .SelectSubQueue { sq: .Active })
+    assert s.messages.len() == 0
+}
+
+test "connecting to another namespace clears its predecessor" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), true, "test")
+    assert s.messages.len() > 0
+    s.conn_input = "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=k"
+    send_msg(mut s, .ConnectCloud)
+    assert s.messages.len() == 0
+    assert s.entities.len() == 0
+    assert s.selected_seq == 0
+
+    let e = AppState.initial(sb_core.ConnectionConfig.demo(), true, "test")
+    send_msg(mut e, .ConnectEmulator)
+    assert e.messages.len() == 0
+    assert e.entities.len() == 0
+}
+
+test "send and edit dialogs target the topic of a subscription" {
+    let s = live_state(1u16, BILLING_SUB)
+    send_msg(mut s, .OpenSendModal)
+    assert s.send_entity == "order-events"
+    send_msg(mut s, .OpenEditResend)
+    assert s.send_entity == "order-events"
+}
+
+test "demo edited replay takes from the source and delivers to the typed target" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), false, "test")
+    send_msg(mut s, .SelectMessage { seq: 981 })
+    send_msg(mut s, .OpenEditResend)
+    send_msg(mut s, .SetSendEntity { text: "inventory-sync" })
+    send_msg(mut s, .SubmitSend)
+    assert !s.status_is_error
+    assert s.mem_store.peek("inventory-sync", .Active, 0, 50)?.len() == 2
+    assert s.mem_store.peek("orders", .DeadLetter, 0, 50)?.len() == 2
+}
+
+test "replay keeps the ID when the target allows repeats" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .ReplaySelected)
+    assert s.modal == .None
+    assert s.pending_op == .ReplaySelected
+}
+
+test "replay asks for a new ID when the target detects duplicates" {
+    let s = live_state(1u16, "dedup")
+    send_msg(mut s, .ReplaySelected)
+    assert s.modal == .ReplayNewId
+    assert s.pending_op == .None
+    send_msg(mut s, .ConfirmReplayNewId)
+    assert s.modal == .None
+    assert s.pending_op == .ReplaySelected
+}
+
+test "replay asks for a new ID when the target could not be checked" {
+    let s = live_state(1u16, "not-listed")
+    send_msg(mut s, .ReplaySelected)
+    assert s.modal == .ReplayNewId
+    assert s.pending_op == .None
+}
+
+test "cancelling the new ID prompt replays nothing" {
+    let s = live_state(1u16, "dedup")
+    send_msg(mut s, .ReplaySelected)
+    assert s.modal == .ReplayNewId
+    send_msg(mut s, .CloseModal)
+    assert s.modal == .None
+    assert s.pending_op == .None
+}
+
+test "read-only mode blocks the new ID prompt" {
+    let s = live_state(1u16, "dedup")
+    send_msg(mut s, .ReplaySelected)
+    assert s.modal == .ReplayNewId
+    s.read_only = true
+    send_msg(mut s, .ConfirmReplayNewId)
+    assert s.pending_op == .None
+}
+
+test "edited replay must not repeat the original ID" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .OpenEditResend)
+    send_msg(mut s, .SetSendEntity { text: "dedup" })
+    send_msg(mut s, .SubmitSend)
+    assert s.pending_op == .None
+    assert s.modal == .Send
+    assert s.status_is_error
+
+    send_msg(mut s, .SetSendMsgId { text: "" })
+    send_msg(mut s, .SubmitSend)
+    assert s.pending_op == .None
+
+    send_msg(mut s, .GenerateReplayId)
+    assert !s.send_msg_id.is_empty() && s.send_msg_id != "msg-1"
+    send_msg(mut s, .SubmitSend)
+    assert s.pending_op == .ReplaySelected
+}
+
+test "entity names are matched like Service Bus does, ignoring case" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .OpenEditResend)
+    send_msg(mut s, .SetSendEntity { text: "Orders-Retry" })
+    send_msg(mut s, .SubmitSend)
+    assert s.pending_op == .ReplaySelected
+}
+
+test "demo replay to a duplicate-detecting queue needs a new ID" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), false, "test")
+    send_msg(mut s, .SelectEntity { path: "payments" })
+    send_msg(mut s, .ReplaySelected)
+    assert s.modal == .ReplayNewId
+    send_msg(mut s, .ConfirmReplayNewId)
+    let active = s.mem_store.peek("payments", .Active, 0, 50)?
+    assert active.len() == 2
+    assert active[1].message_id != "pay-87904"
+    assert active[1].body.contains("PAY-87904")
+}

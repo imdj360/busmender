@@ -1,0 +1,23 @@
+Package {
+    name: "sb_testbroker"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "sb_mock_start",
+            "sb_mock_wait_idle",
+            "sb_mock_stat",
+            "sb_mock_copied_message",
+            "sb_mock_stop",
+        ]
+        common: Link {
+            c_sources: ["csrc/mock_broker.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["qpid-proton-core"]
+        }
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+    }
+}

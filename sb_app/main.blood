@@ -76,7 +76,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run_live_op(
+pub fn run_live_op(
     mut s: AppState,
     op: PendingOp,
 ) needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock } {
@@ -122,14 +122,8 @@ priv fn run_live_op(
             s.status_is_error = false
         }
         .SendDraft => {
-            let draft = sb_core.MessageDraft {
-                message_id: s.send_msg_id.clone()
-                correlation_id: s.send_corr_id.clone()
-                content_type: s.send_content_type.clone()
-                body: s.send_body.clone()
-            }
             let ok = try {
-                sb_client.live_send(s.config, s.send_entity, draft)?
+                sb_client.live_send(s.config, s.send_entity, s.edited_draft())?
                 true
             } catch {
                 e => {
@@ -144,19 +138,26 @@ priv fn run_live_op(
                 s.pending_op = .PeekSelected
             }
         }
-        .ReplaySelected => {
-            let mod_opt: Option<sb_core.MessageDraft> = if s.send_is_replay_edit {
-                .Some(sb_core.MessageDraft {
-                    message_id: s.send_msg_id.clone()
-                    correlation_id: s.send_corr_id.clone()
-                    content_type: s.send_content_type.clone()
-                    body: s.send_body.clone()
-                })
-            } else {
-                .None
-            }
+        .ResendCopy => {
             let ok = try {
-                sb_client.live_replay_dlq(s.config, s.selected_entity, s.replay_source_seq, mod_opt)?
+                sb_client.live_resend(s.config, s.replay_source_entity, s.send_entity, s.replay_source_seq, s.edited_draft())?
+                true
+            } catch {
+                e => {
+                    s.status_text = "Resend failed: $e"
+                    s.status_is_error = true
+                    false
+                }
+            }
+            if ok {
+                s.status_text = "Sent a copy of #${s.replay_source_seq} to ${s.send_entity}"
+                s.status_is_error = false
+                s.pending_op = .PeekSelected
+            }
+        }
+        .ReplaySelected => {
+            let ok = try {
+                sb_client.live_replay_dlq(s.config, s.replay_source_entity, s.send_entity, s.replay_source_seq, s.replay_change())?
                 true
             } catch {
                 e => {
@@ -166,7 +167,7 @@ priv fn run_live_op(
                 }
             }
             if ok {
-                s.status_text = "Replayed DLQ #${s.replay_source_seq} to ${s.selected_entity}"
+                s.status_text = "Replayed DLQ #${s.replay_source_seq} to ${s.send_entity}"
                 s.status_is_error = false
                 s.pending_op = .PeekSelected
             }

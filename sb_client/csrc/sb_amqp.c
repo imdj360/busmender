@@ -1,4 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE  // SO_NOSIGPIPE is hidden by _POSIX_C_SOURCE
+#endif
 
 #include "sb_amqp.h"
 
@@ -31,6 +34,12 @@
 #include <time.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#ifdef MSG_NOSIGNAL
+#define SB_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define SB_SEND_FLAGS 0
+#endif
 
 // ── Minimal growable byte buffer for JSON serialization ───────────────────────
 
@@ -88,10 +97,44 @@ static void sb_sb_append_char(sb_strbuf *b, char c) {
     sb_sb_append_len(b, &c, 1);
 }
 
+// Length of the UTF-8 sequence at `s`, or 0 when it is not valid.
+static size_t sb_utf8_len(const char *s, size_t avail) {
+    const unsigned char *u = (const unsigned char *)s;
+    if (u[0] < 0x80) return 1;
+    size_t n = u[0] >= 0xF0 ? 4 : u[0] >= 0xE0 ? 3 : 2;
+    if (u[0] < 0xC2 || u[0] > 0xF4 || n > avail) return 0;
+    for (size_t i = 1; i < n; i++) {
+        if ((u[i] & 0xC0) != 0x80) return 0;
+    }
+    if ((u[0] == 0xE0 && u[1] < 0xA0) || (u[0] == 0xED && u[1] > 0x9F) ||
+        (u[0] == 0xF0 && u[1] < 0x90) || (u[0] == 0xF4 && u[1] > 0x8F)) return 0;
+    return n;
+}
+
+static bool sb_is_text(pn_bytes_t b) {
+    for (size_t i = 0; i < b.size;) {
+        size_t n = b.start[i] == '\0' ? 0 : sb_utf8_len(b.start + i, b.size - i);
+        if (n == 0) return false;
+        i += n;
+    }
+    return true;
+}
+
+// Invalid UTF-8 becomes U+FFFD: one bad byte would make the reader reject the whole document.
 static void sb_sb_append_json_str_len(sb_strbuf *b, const char *s, size_t n) {
     sb_sb_append_char(b, '"');
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
+        if (c >= 0x80) {
+            size_t len = sb_utf8_len(s + i, n - i);
+            if (len == 0) {
+                sb_sb_append(b, "\\ufffd");
+            } else {
+                sb_sb_append_len(b, s + i, len);
+                i += len - 1;
+            }
+            continue;
+        }
         switch (c) {
             case '"':  sb_sb_append(b, "\\\""); break;
             case '\\': sb_sb_append(b, "\\\\"); break;
@@ -120,6 +163,20 @@ static void sb_sb_append_json_str(sb_strbuf *b, const char *s) {
         return;
     }
     sb_sb_append_json_str_len(b, s, strlen(s));
+}
+
+static void sb_sb_append_json_base64(sb_strbuf *b, pn_bytes_t bytes) {
+    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const unsigned char *u = (const unsigned char *)bytes.start;
+    sb_sb_append_char(b, '"');
+    for (size_t i = 0; i < bytes.size; i += 3) {
+        size_t have = bytes.size - i;
+        uint32_t v = (uint32_t)u[i] << 16 | (have > 1 ? (uint32_t)u[i + 1] << 8 : 0) | (have > 2 ? u[i + 2] : 0);
+        char quad[4] = {digits[v >> 18], digits[v >> 12 & 63],
+                        have > 1 ? digits[v >> 6 & 63] : '=', have > 2 ? digits[v & 63] : '='};
+        sb_sb_append_len(b, quad, sizeof(quad));
+    }
+    sb_sb_append_char(b, '"');
 }
 
 static int32_t write_buf_len(uint8_t *buf, size_t cap, uint32_t *out_len, const char *s, size_t n) {
@@ -170,6 +227,10 @@ static int connect_tcp_timeout(const char *host, uint16_t port, uint32_t timeout
             last_errno = errno;
             continue;
         }
+#ifdef SO_NOSIGPIPE
+        int no_sigpipe = 1;
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+#endif
         int flags = fcntl(s, F_GETFL, 0);
         if (flags >= 0) fcntl(s, F_SETFL, flags | O_NONBLOCK);
 
@@ -295,14 +356,31 @@ static int sb_ctx_open(
     return 0;
 }
 
+// Best-effort write of everything the driver has queued, independent of the operation deadline.
+static void sb_ctx_flush(sb_amqp_ctx *ctx, int budget_ms) {
+    int64_t end = now_ms() + budget_ms;
+    for (;;) {
+        while (pn_connection_driver_next_event(&ctx->driver) != NULL) {}
+        pn_bytes_t wb = pn_connection_driver_write_buffer(&ctx->driver);
+        if (wb.size == 0) return;
+        ssize_t n = send(ctx->fd, wb.start, wb.size, SB_SEND_FLAGS);
+        if (n > 0) {
+            pn_connection_driver_write_done(&ctx->driver, (size_t)n);
+            continue;
+        }
+        int64_t rem = end - now_ms();
+        if ((n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) || rem <= 0) return;
+        struct pollfd pfd = { .fd = ctx->fd, .events = POLLOUT, .revents = 0 };
+        if (poll(&pfd, 1, (int)rem) <= 0) return;
+    }
+}
+
 static void sb_ctx_close(sb_amqp_ctx *ctx) {
     if (ctx->fd >= 0) {
+        // pn_connection_driver_close discards queued output, so dispositions must be written first.
+        pn_connection_close(ctx->driver.connection);
+        sb_ctx_flush(ctx, 500);
         pn_connection_driver_close(&ctx->driver);
-        // Best-effort flush of close frame.
-        pn_bytes_t wb = pn_connection_driver_write_buffer(&ctx->driver);
-        if (wb.size > 0) {
-            (void)send(ctx->fd, wb.start, wb.size, 0);
-        }
         pn_connection_driver_destroy(&ctx->driver);
         close(ctx->fd);
         ctx->fd = -1;
@@ -328,7 +406,7 @@ static int sb_ctx_pump(sb_amqp_ctx *ctx) {
 
     // Flush anything buffered immediately if possible.
     if (wb.size > 0) {
-        ssize_t n = send(ctx->fd, wb.start, wb.size, 0);
+        ssize_t n = send(ctx->fd, wb.start, wb.size, SB_SEND_FLAGS);
         if (n > 0) {
             pn_connection_driver_write_done(&ctx->driver, (size_t)n);
             wb = pn_connection_driver_write_buffer(&ctx->driver);
@@ -377,7 +455,7 @@ static int sb_ctx_pump(sb_amqp_ctx *ctx) {
     if (pfd.revents & POLLOUT) {
         wb = pn_connection_driver_write_buffer(&ctx->driver);
         if (wb.size > 0) {
-            ssize_t n = send(ctx->fd, wb.start, wb.size, 0);
+            ssize_t n = send(ctx->fd, wb.start, wb.size, SB_SEND_FLAGS);
             if (n > 0) {
                 pn_connection_driver_write_done(&ctx->driver, (size_t)n);
             } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -472,18 +550,22 @@ static pn_bytes_t sb_recv_delivery_bytes(pn_delivery_t *dlv, size_t *out_len) {
 }
 
 // Performs CBS put-token on an already-open session (if sas_token is non-empty).
-static int sb_cbs_auth(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *host, const char *entity_path, const char *sas_token) {
+// `label` keeps link names unique when one session authorises several entities.
+static int sb_cbs_auth(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *label, const char *host, const char *entity_path, const char *sas_token) {
     if (!sas_token || sas_token[0] == '\0') return 0;
 
     char reply_addr[128];
-    snprintf(reply_addr, sizeof(reply_addr), "cbs-reply-%ld", (long)getpid());
+    snprintf(reply_addr, sizeof(reply_addr), "cbs-reply-%s-%ld", label, (long)getpid());
+    char tx_name[64], rx_name[64];
+    snprintf(tx_name, sizeof(tx_name), "cbs-sender-%s", label);
+    snprintf(rx_name, sizeof(rx_name), "cbs-receiver-%s", label);
 
-    pn_link_t *cbs_tx = pn_sender(ssn, "cbs-sender");
+    pn_link_t *cbs_tx = pn_sender(ssn, tx_name);
     pn_terminus_set_address(pn_link_target(cbs_tx), "$cbs");
     pn_terminus_set_address(pn_link_source(cbs_tx), reply_addr);
     pn_link_open(cbs_tx);
 
-    pn_link_t *cbs_rx = pn_receiver(ssn, "cbs-receiver");
+    pn_link_t *cbs_rx = pn_receiver(ssn, rx_name);
     pn_terminus_set_address(pn_link_source(cbs_rx), "$cbs");
     pn_terminus_set_address(pn_link_target(cbs_rx), reply_addr);
     pn_link_flow(cbs_rx, 1);
@@ -577,70 +659,114 @@ static int sb_cbs_auth(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *host, co
 
 // ── Serialize a decoded pn_message_t to a JSON object ─────────────────────────
 
-static void sb_append_pn_atom_as_json(sb_strbuf *out, pn_data_t *d) {
-    switch (pn_data_type(d)) {
-        case PN_STRING: {
-            pn_bytes_t b = pn_data_get_string(d);
-            sb_sb_append_json_str_len(out, b.start, b.size);
-            break;
-        }
-        case PN_SYMBOL: {
-            pn_bytes_t b = pn_data_get_symbol(d);
-            sb_sb_append_json_str_len(out, b.start, b.size);
-            break;
-        }
-        case PN_BINARY: {
-            pn_bytes_t b = pn_data_get_binary(d);
-            sb_sb_append_json_str_len(out, b.start, b.size);
-            break;
-        }
-        case PN_BOOL:
-            sb_sb_append(out, pn_data_get_bool(d) ? "true" : "false");
-            break;
-        case PN_INT: {
-            char num[32];
-            snprintf(num, sizeof(num), "%d", pn_data_get_int(d));
-            sb_sb_append_json_str(out, num);
-            break;
-        }
-        case PN_LONG: {
-            char num[32];
-            snprintf(num, sizeof(num), "%lld", (long long)pn_data_get_long(d));
-            sb_sb_append_json_str(out, num);
-            break;
-        }
-        case PN_ULONG: {
-            char num[32];
-            snprintf(num, sizeof(num), "%llu", (unsigned long long)pn_data_get_ulong(d));
-            sb_sb_append_json_str(out, num);
-            break;
-        }
-        case PN_DOUBLE: {
-            char num[64];
-            snprintf(num, sizeof(num), "%.6g", pn_data_get_double(d));
-            sb_sb_append_json_str(out, num);
-            break;
-        }
-        default:
-            sb_sb_append(out, "\"\"");
-            break;
+static bool sb_bytes_eq(pn_bytes_t b, const char *s) {
+    return b.size == strlen(s) && memcmp(b.start, s, b.size) == 0;
+}
+
+static void sb_format_utc(char *out, size_t cap, int64_t ms) {
+    time_t secs = (time_t)(ms / 1000);
+    struct tm tm_utc;
+    out[0] = '\0';
+    if (gmtime_r(&secs, &tm_utc)) strftime(out, cap, "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+}
+
+// Shortest decimal text that reads back as the same number.
+static void sb_format_real(char *out, size_t cap, double v, bool single) {
+    int max = single ? 9 : 17;
+    for (int digits = single ? 6 : 15; digits <= max; digits++) {
+        snprintf(out, cap, "%.*g", digits, v);
+        if (single ? strtof(out, NULL) == (float)v : strtod(out, NULL) == v) return;
     }
 }
 
-static void sb_append_id_atom(sb_strbuf *out, pn_atom_t a) {
+static size_t sb_encode_utf8(uint32_t c, char out[4]) {
+    if (c < 0x80) { out[0] = (char)c; return 1; }
+    if (c < 0x800) {
+        out[0] = (char)(0xC0 | c >> 6);
+        out[1] = (char)(0x80 | (c & 63));
+        return 2;
+    }
+    if (c < 0x10000) {
+        out[0] = (char)(0xE0 | c >> 12);
+        out[1] = (char)(0x80 | (c >> 6 & 63));
+        out[2] = (char)(0x80 | (c & 63));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | c >> 18);
+    out[1] = (char)(0x80 | (c >> 12 & 63));
+    out[2] = (char)(0x80 | (c >> 6 & 63));
+    out[3] = (char)(0x80 | (c & 63));
+    return 4;
+}
+
+// Writes any scalar as a JSON string, which is the only value type the reader accepts.
+static void sb_append_atom(sb_strbuf *out, pn_atom_t a) {
+    char text[64] = "";
     switch (a.type) {
         case PN_STRING:
+        case PN_SYMBOL:
             sb_sb_append_json_str_len(out, a.u.as_bytes.start, a.u.as_bytes.size);
-            break;
-        case PN_ULONG: {
-            char num[32];
-            snprintf(num, sizeof(num), "%llu", (unsigned long long)a.u.as_ulong);
-            sb_sb_append_json_str(out, num);
+            return;
+        case PN_BINARY:
+            if (sb_is_text(a.u.as_bytes)) sb_sb_append_json_str_len(out, a.u.as_bytes.start, a.u.as_bytes.size);
+            else sb_sb_append_json_base64(out, a.u.as_bytes);
+            return;
+        case PN_CHAR:
+            sb_sb_append_json_str_len(out, text, sb_encode_utf8(a.u.as_char, text));
+            return;
+        case PN_NULL: break;
+        case PN_BOOL: snprintf(text, sizeof(text), "%s", a.u.as_bool ? "true" : "false"); break;
+        case PN_UBYTE: snprintf(text, sizeof(text), "%u", (unsigned)a.u.as_ubyte); break;
+        case PN_BYTE: snprintf(text, sizeof(text), "%d", (int)a.u.as_byte); break;
+        case PN_USHORT: snprintf(text, sizeof(text), "%u", (unsigned)a.u.as_ushort); break;
+        case PN_SHORT: snprintf(text, sizeof(text), "%d", (int)a.u.as_short); break;
+        case PN_UINT: snprintf(text, sizeof(text), "%u", (unsigned)a.u.as_uint); break;
+        case PN_INT: snprintf(text, sizeof(text), "%d", (int)a.u.as_int); break;
+        case PN_ULONG: snprintf(text, sizeof(text), "%llu", (unsigned long long)a.u.as_ulong); break;
+        case PN_LONG: snprintf(text, sizeof(text), "%lld", (long long)a.u.as_long); break;
+        case PN_FLOAT: sb_format_real(text, sizeof(text), a.u.as_float, true); break;
+        case PN_DOUBLE: sb_format_real(text, sizeof(text), a.u.as_double, false); break;
+        case PN_TIMESTAMP: sb_format_utc(text, sizeof(text), a.u.as_timestamp); break;
+        case PN_UUID: {
+            char *w = text;
+            for (int i = 0; i < 16; i++) {
+                if (i == 4 || i == 6 || i == 8 || i == 10) *w++ = '-';
+                w += snprintf(w, 3, "%02x", (unsigned)(unsigned char)a.u.as_uuid.bytes[i]);
+            }
             break;
         }
-        default:
-            sb_sb_append(out, "\"\"");
-            break;
+        default: snprintf(text, sizeof(text), "(%s)", pn_type_name(a.type)); break;
+    }
+    sb_sb_append_json_str(out, text);
+}
+
+static void sb_append_amqp_value(sb_strbuf *out, pn_data_t *d) {
+    for (size_t cap = 1024; cap <= 1024 * 1024; cap *= 4) {
+        char *text = (char *)malloc(cap);
+        if (!text) break;
+        size_t n = cap;
+        int rc = pn_data_format(d, text, &n);
+        if (rc == 0) sb_sb_append_json_str_len(out, text, n);
+        free(text);
+        if (rc == 0) return;
+        if (rc != PN_OVERFLOW) break;
+    }
+    sb_sb_append_json_str(out, "(AMQP value too large to show)");
+}
+
+static void sb_append_body(sb_strbuf *out, pn_data_t *body) {
+    pn_data_rewind(body);
+    bool present = pn_data_next(body);
+    pn_type_t type = present ? pn_data_type(body) : PN_NULL;
+    if (type == PN_BINARY && !sb_is_text(pn_data_get_binary(body))) {
+        sb_sb_append(out, ",\"body_format\":\"binary\",\"body\":");
+        sb_sb_append_json_base64(out, pn_data_get_binary(body));
+    } else if (!present || type == PN_NULL || type == PN_BINARY || type == PN_STRING) {
+        sb_sb_append(out, ",\"body\":");
+        sb_append_atom(out, present ? pn_data_get_atom(body) : (pn_atom_t){.type = PN_NULL});
+    } else {
+        sb_sb_append(out, ",\"body_format\":\"amqp-value\",\"body\":");
+        sb_append_amqp_value(out, body);
     }
 }
 
@@ -673,16 +799,11 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
     snprintf(seq_buf, sizeof(seq_buf), "%llu", (unsigned long long)seq);
 
     char enq_buf[64] = "";
-    if (enqueued_ms > 0) {
-        time_t secs = (time_t)(enqueued_ms / 1000);
-        struct tm tm_utc;
-        gmtime_r(&secs, &tm_utc);
-        strftime(enq_buf, sizeof(enq_buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
-    }
+    if (enqueued_ms > 0) sb_format_utc(enq_buf, sizeof(enq_buf), enqueued_ms);
 
     // Extract DLQ reason/desc and custom application properties.
-    char dlq_reason[256] = "";
-    char dlq_desc[1024] = "";
+    pn_atom_t dlq_reason = {.type = PN_NULL};
+    pn_atom_t dlq_desc = {.type = PN_NULL};
     sb_strbuf props_json;
     sb_sb_init(&props_json, 256);
     sb_sb_append_char(&props_json, '[');
@@ -696,23 +817,17 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
             if (pn_data_type(props) == PN_STRING) {
                 pn_bytes_t k = pn_data_get_string(props);
                 if (pn_data_next(props)) {
-                    if (k.size == 16 && strncmp(k.start, "DeadLetterReason", 16) == 0 && pn_data_type(props) == PN_STRING) {
-                        pn_bytes_t v = pn_data_get_string(props);
-                        size_t n = v.size < sizeof(dlq_reason) - 1 ? v.size : sizeof(dlq_reason) - 1;
-                        memcpy(dlq_reason, v.start, n);
-                        dlq_reason[n] = '\0';
-                    } else if (k.size == 26 && strncmp(k.start, "DeadLetterErrorDescription", 26) == 0 && pn_data_type(props) == PN_STRING) {
-                        pn_bytes_t v = pn_data_get_string(props);
-                        size_t n = v.size < sizeof(dlq_desc) - 1 ? v.size : sizeof(dlq_desc) - 1;
-                        memcpy(dlq_desc, v.start, n);
-                        dlq_desc[n] = '\0';
+                    if (sb_bytes_eq(k, "DeadLetterReason")) {
+                        dlq_reason = pn_data_get_atom(props);
+                    } else if (sb_bytes_eq(k, "DeadLetterErrorDescription")) {
+                        dlq_desc = pn_data_get_atom(props);
                     } else {
                         if (!first_prop) sb_sb_append_char(&props_json, ',');
                         first_prop = false;
                         sb_sb_append(&props_json, "{\"key\":");
                         sb_sb_append_json_str_len(&props_json, k.start, k.size);
                         sb_sb_append(&props_json, ",\"value\":");
-                        sb_append_pn_atom_as_json(&props_json, props);
+                        sb_append_atom(&props_json, pn_data_get_atom(props));
                         sb_sb_append_char(&props_json, '}');
                     }
                 }
@@ -728,9 +843,9 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
     sb_sb_append(out, "{\"sequence_number\":");
     sb_sb_append(out, seq_buf);
     sb_sb_append(out, ",\"message_id\":");
-    sb_append_id_atom(out, pn_message_get_id(msg));
+    sb_append_atom(out, pn_message_get_id(msg));
     sb_sb_append(out, ",\"correlation_id\":");
-    sb_append_id_atom(out, pn_message_get_correlation_id(msg));
+    sb_append_atom(out, pn_message_get_correlation_id(msg));
     sb_sb_append(out, ",\"session_id\":");
     sb_sb_append_json_str(out, pn_message_get_group_id(msg));
     sb_sb_append(out, ",\"content_type\":");
@@ -738,27 +853,404 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
     sb_sb_append(out, ",\"subject\":");
     sb_sb_append_json_str(out, pn_message_get_subject(msg));
     char dc_buf[16];
-    snprintf(dc_buf, sizeof(dc_buf), "%u", (unsigned)(pn_message_get_delivery_count(msg) + 1));
+    snprintf(dc_buf, sizeof(dc_buf), "%u", (unsigned)pn_message_get_delivery_count(msg));
     sb_sb_append(out, ",\"delivery_count\":");
     sb_sb_append(out, dc_buf);
     sb_sb_append(out, ",\"enqueued_time_utc\":");
     sb_sb_append_json_str(out, enq_buf);
     sb_sb_append(out, ",\"dead_letter_reason\":");
-    sb_sb_append_json_str(out, dlq_reason);
+    sb_append_atom(out, dlq_reason);
     sb_sb_append(out, ",\"dead_letter_error_description\":");
-    sb_sb_append_json_str(out, dlq_desc);
-    sb_sb_append(out, ",\"body\":");
-    pn_data_t *body = pn_message_body(msg);
-    pn_data_rewind(body);
-    if (pn_data_next(body)) {
-        sb_append_pn_atom_as_json(out, body);
-    } else {
-        sb_sb_append(out, "\"\"");
-    }
+    sb_append_atom(out, dlq_desc);
+    sb_append_body(out, pn_message_body(msg));
     sb_sb_append(out, ",\"props\":");
     sb_sb_append_len(out, props_json.data, props_json.len);
     sb_sb_append_char(out, '}');
     sb_sb_free(&props_json);
+}
+
+// ── Dead-letter replay ────────────────────────────────────────────────────────
+
+static bool sb_next_map_entry(pn_data_t *d, pn_bytes_t *key) {
+    while (pn_data_next(d)) {
+        pn_type_t t = pn_data_type(d);
+        bool named = t == PN_SYMBOL || t == PN_STRING;
+        if (named) *key = (t == PN_SYMBOL) ? pn_data_get_symbol(d) : pn_data_get_string(d);
+        if (!pn_data_next(d)) return false;
+        if (named) return true;
+    }
+    return false;
+}
+
+static uint64_t sb_message_sequence(pn_message_t *msg) {
+    uint64_t seq = 0;
+    pn_data_t *ann = pn_message_annotations(msg);
+    pn_data_rewind(ann);
+    if (pn_data_next(ann) && pn_data_type(ann) == PN_MAP) {
+        pn_bytes_t key;
+        pn_data_enter(ann);
+        while (sb_next_map_entry(ann, &key)) {
+            if (sb_bytes_eq(key, "x-opt-sequence-number")) seq = (uint64_t)pn_data_get_long(ann);
+        }
+        pn_data_exit(ann);
+    }
+    return seq;
+}
+
+static bool sb_keep_annotation(pn_bytes_t key) {
+    return sb_bytes_eq(key, "x-opt-partition-key");
+}
+
+static bool sb_keep_property(pn_bytes_t key) {
+    return !sb_bytes_eq(key, "DeadLetterReason") && !sb_bytes_eq(key, "DeadLetterErrorDescription");
+}
+
+// Rewrites a flat map in place, keeping only the entries whose key passes `keep`.
+static int sb_map_retain(pn_data_t *d, bool (*keep)(pn_bytes_t key)) {
+    pn_data_rewind(d);
+    if (!pn_data_next(d) || pn_data_type(d) != PN_MAP) return 0;
+    pn_data_t *kept = pn_data(0);
+    if (!kept) return -1;
+    int rc = pn_data_put_map(kept);
+    pn_data_enter(kept);
+    pn_data_enter(d);
+    size_t count = 0;
+    while (rc == 0 && pn_data_next(d)) {
+        pn_atom_t key = pn_data_get_atom(d);
+        if (!pn_data_next(d)) break;
+        if ((key.type != PN_STRING && key.type != PN_SYMBOL) || !keep(key.u.as_bytes)) continue;
+        rc = pn_data_put_atom(kept, key);
+        if (rc == 0) rc = pn_data_put_atom(kept, pn_data_get_atom(d));
+        count++;
+    }
+    pn_data_exit(kept);
+    if (rc == 0) {
+        if (count > 0) rc = pn_data_copy(d, kept);
+        else pn_data_clear(d);
+    }
+    pn_data_free(kept);
+    return rc;
+}
+
+typedef struct {
+    const char *message_id;
+    const char *correlation_id;
+    const char *session_id;
+    const char *content_type;
+    const char *body;
+    size_t body_len;
+    bool keep_body;
+} sb_override;
+
+// Turns a received or peeked message into one that can be sent again. Everything the
+// original sender set is kept; broker-assigned fields are cleared. The absolute expiry is one
+// of those: carried over, it could expire the copy on arrival.
+static int sb_prepare_replay(pn_message_t *msg, const sb_override *ovr) {
+    pn_data_clear(pn_message_instructions(msg));
+    pn_message_set_delivery_count(msg, 0);
+    pn_message_set_first_acquirer(msg, false);
+    pn_message_set_creation_time(msg, 0);
+    pn_message_set_expiry_time(msg, 0);
+    if (sb_map_retain(pn_message_annotations(msg), sb_keep_annotation) != 0) return -1;
+    if (sb_map_retain(pn_message_properties(msg), sb_keep_property) != 0) return -1;
+    if (!ovr) return 0;
+
+    if (ovr->message_id && ovr->message_id[0]) {
+        pn_atom_t id = { .type = PN_STRING, .u.as_bytes = pn_bytes(strlen(ovr->message_id), ovr->message_id) };
+        pn_message_set_id(msg, id);
+    }
+    if (ovr->correlation_id && ovr->correlation_id[0]) {
+        pn_atom_t cid = { .type = PN_STRING, .u.as_bytes = pn_bytes(strlen(ovr->correlation_id), ovr->correlation_id) };
+        pn_message_set_correlation_id(msg, cid);
+    }
+    if (ovr->session_id && ovr->session_id[0]) {
+        // Service Bus requires the partition key to equal the session ID when both are set.
+        pn_data_clear(pn_message_annotations(msg));
+        pn_message_set_group_id(msg, ovr->session_id);
+    }
+    if (ovr->content_type && ovr->content_type[0]) pn_message_set_content_type(msg, ovr->content_type);
+    if (ovr->keep_body) return 0;
+    pn_message_set_inferred(msg, true);
+    pn_data_clear(pn_message_body(msg));
+    return pn_data_put_binary(pn_message_body(msg), pn_bytes(ovr->body_len, ovr->body ? ovr->body : ""));
+}
+
+enum { SB_REPLAY_CREDIT = 50 };
+
+typedef struct {
+    pn_link_t *rx;
+    pn_link_t *tx;
+    uint64_t target_seq;
+    const sb_override *ovr;
+    pn_delivery_t *original;
+    pn_message_t *copy;
+    uint32_t scanned;
+    int64_t last_arrival_ms;
+    bool copy_sent;
+    bool copy_accepted;
+    bool done;
+} sb_replay;
+
+static void sb_replay_fail(sb_amqp_ctx *ctx, const char *msg) {
+    snprintf(ctx->err, sizeof(ctx->err), "%s", msg);
+    ctx->failed = true;
+}
+
+// Non-matching messages stay locked while scanning: releasing one straight away makes the
+// broker redeliver it, and the scan never gets past the head of the queue.
+static void sb_replay_scan(sb_amqp_ctx *ctx, sb_replay *r, pn_delivery_t *dlv) {
+    if (pn_delivery_partial(dlv) || !pn_delivery_readable(dlv)) return;
+    size_t len = 0;
+    pn_bytes_t raw = sb_recv_delivery_bytes(dlv, &len);
+    pn_link_advance(r->rx);
+    pn_link_flow(r->rx, 1);
+    r->scanned++;
+    r->last_arrival_ms = now_ms();
+    if (!raw.start) return;
+
+    pn_message_t *msg = pn_message();
+    bool match = pn_message_decode(msg, raw.start, len) == 0 && sb_message_sequence(msg) == r->target_seq;
+    free((void *)raw.start);
+    if (!match) {
+        pn_message_free(msg);
+        return;
+    }
+    r->original = dlv;
+    r->copy = msg;
+    if (sb_prepare_replay(msg, r->ovr) != 0) sb_replay_fail(ctx, "failed to prepare replayed message");
+}
+
+static void sb_replay_on_event(sb_amqp_ctx *ctx, sb_replay *r, pn_event_t *ev) {
+    pn_event_type_t et = pn_event_type(ev);
+    if (et == PN_LINK_REMOTE_OPEN && pn_event_link(ev) == r->rx) {
+        r->last_arrival_ms = now_ms();
+        return;
+    }
+    if (et != PN_DELIVERY) return;
+
+    pn_delivery_t *dlv = pn_event_delivery(ev);
+    if (pn_event_link(ev) == r->rx) {
+        if (!r->original) {
+            sb_replay_scan(ctx, r, dlv);
+        } else if (dlv == r->original && r->copy_accepted && pn_delivery_updated(dlv)) {
+            uint64_t state = pn_delivery_remote_state(dlv);
+            if (state == PN_ACCEPTED || (state == 0 && pn_delivery_settled(dlv))) r->done = true;
+            else sb_replay_fail(ctx, "broker refused to complete the original");
+        }
+    } else if (pn_event_link(ev) == r->tx && r->copy_sent && pn_delivery_updated(dlv)) {
+        bool accepted = pn_delivery_remote_state(dlv) == PN_ACCEPTED;
+        pn_delivery_settle(dlv);
+        if (accepted) {
+            r->copy_accepted = true;
+            pn_delivery_update(r->original, PN_ACCEPTED);
+        } else {
+            r->copy_sent = false;
+            sb_replay_fail(ctx, "replayed message rejected by broker");
+        }
+    }
+}
+
+static void sb_replay_release_locks(sb_replay *r) {
+    pn_delivery_t *next = NULL;
+    for (pn_delivery_t *d = pn_unsettled_head(r->rx); d != NULL; d = next) {
+        next = pn_unsettled_next(d);
+        if (d != r->original || !r->copy_accepted) pn_delivery_update(d, PN_RELEASED);
+        pn_delivery_settle(d);
+    }
+}
+
+// ── Peek and send building blocks ─────────────────────────────────────────────
+
+// Returns true to take ownership of `msg`.
+typedef bool (*sb_message_fn)(void *user, pn_message_t *msg);
+
+static int sb_send_peek_request(pn_link_t *tx, const char *reply_addr, uint64_t from_seq, uint32_t max_count) {
+    pn_message_t *req = pn_message();
+    pn_message_set_reply_to(req, reply_addr);
+    pn_data_t *props = pn_message_properties(req);
+    pn_data_put_map(props);
+    pn_data_enter(props);
+    pn_data_put_string(props, pn_bytes(9, "operation"));
+    pn_data_put_string(props, pn_bytes(26, "com.microsoft:peek-message"));
+    pn_data_exit(props);
+
+    pn_data_t *body = pn_message_body(req);
+    pn_data_put_map(body);
+    pn_data_enter(body);
+    pn_data_put_string(body, pn_bytes(20, "from-sequence-number"));
+    pn_data_put_long(body, (int64_t)from_seq);
+    pn_data_put_string(body, pn_bytes(13, "message-count"));
+    pn_data_put_int(body, (int32_t)max_count);
+    pn_data_exit(body);
+
+    int rc = sb_send_message_on_link(tx, req, "pk1");
+    pn_message_free(req);
+    return rc;
+}
+
+static int32_t sb_mgmt_status(pn_message_t *resp) {
+    int32_t status = 0;
+    pn_data_t *p = pn_message_properties(resp);
+    pn_data_rewind(p);
+    if (pn_data_next(p) && pn_data_type(p) == PN_MAP) {
+        pn_bytes_t key;
+        pn_data_enter(p);
+        while (sb_next_map_entry(p, &key)) {
+            if (sb_bytes_eq(key, "statusCode")) status = pn_data_get_int(p);
+        }
+        pn_data_exit(p);
+    }
+    return status;
+}
+
+static void sb_each_peeked_message(pn_data_t *d, sb_message_fn on_message, void *user) {
+    pn_bytes_t key;
+    pn_data_rewind(d);
+    if (!pn_data_next(d) || pn_data_type(d) != PN_MAP) return;
+    pn_data_enter(d);
+    while (sb_next_map_entry(d, &key)) {
+        if (!sb_bytes_eq(key, "messages") || pn_data_type(d) != PN_LIST) continue;
+        pn_data_enter(d);
+        while (pn_data_next(d)) {
+            if (pn_data_type(d) != PN_MAP) continue;
+            pn_data_enter(d);
+            while (sb_next_map_entry(d, &key)) {
+                if (!sb_bytes_eq(key, "message") || pn_data_type(d) != PN_BINARY) continue;
+                pn_bytes_t raw = pn_data_get_binary(d);
+                pn_message_t *msg = pn_message();
+                bool taken = pn_message_decode(msg, raw.start, raw.size) == 0 && on_message(user, msg);
+                if (!taken) pn_message_free(msg);
+            }
+            pn_data_exit(d);
+        }
+        pn_data_exit(d);
+    }
+    pn_data_exit(d);
+}
+
+// Peeks messages from `from_seq` on, calling `on_message` for each. On failure ctx->err says why.
+static int sb_peek_messages(
+    sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, bool is_dlq,
+    uint64_t from_seq, uint32_t max_count, sb_message_fn on_message, void *user
+) {
+    char mgmt_addr[512];
+    snprintf(mgmt_addr, sizeof(mgmt_addr), "%s%s/$management", entity_path, is_dlq ? "/$DeadLetterQueue" : "");
+    char reply_addr[128];
+    snprintf(reply_addr, sizeof(reply_addr), "mgmt-reply-%ld", (long)getpid());
+
+    pn_link_t *tx = pn_sender(ssn, "mgmt-tx");
+    pn_terminus_set_address(pn_link_target(tx), mgmt_addr);
+    pn_terminus_set_address(pn_link_source(tx), reply_addr);
+    pn_link_open(tx);
+
+    pn_link_t *rx = pn_receiver(ssn, "mgmt-rx");
+    pn_terminus_set_address(pn_link_source(rx), mgmt_addr);
+    pn_terminus_set_address(pn_link_target(rx), reply_addr);
+    pn_link_flow(rx, 1);
+    pn_link_open(rx);
+
+    bool sent = false;
+    for (;;) {
+        pn_event_t *ev;
+        while ((ev = pn_connection_driver_next_event(&ctx->driver)) != NULL) {
+            if (sb_check_remote_error(ctx, ev)) return -1;
+            pn_event_type_t et = pn_event_type(ev);
+            if (!sent && et == PN_LINK_FLOW && pn_event_link(ev) == tx && pn_link_credit(tx) > 0) {
+                if (sb_send_peek_request(tx, reply_addr, from_seq, max_count) != 0) {
+                    snprintf(ctx->err, sizeof(ctx->err), "failed to encode peek request");
+                    return -1;
+                }
+                sent = true;
+                continue;
+            }
+            if (et != PN_DELIVERY || pn_event_link(ev) != rx) continue;
+            pn_delivery_t *dlv = pn_event_delivery(ev);
+            if (pn_delivery_partial(dlv) || !pn_delivery_readable(dlv)) continue;
+
+            size_t len = 0;
+            pn_bytes_t raw = sb_recv_delivery_bytes(dlv, &len);
+            pn_delivery_update(dlv, PN_ACCEPTED);
+            pn_delivery_settle(dlv);
+            pn_message_t *resp = pn_message();
+            int rc = -1;
+            if (!raw.start || pn_message_decode(resp, raw.start, len) != 0) {
+                snprintf(ctx->err, sizeof(ctx->err), "failed to decode peek response");
+            } else {
+                int32_t status = sb_mgmt_status(resp);
+                if (status >= 200 && status < 300) {
+                    if (status != 204) sb_each_peeked_message(pn_message_body(resp), on_message, user);
+                    rc = 0;
+                } else {
+                    snprintf(ctx->err, sizeof(ctx->err), "peek management call returned status %d", status);
+                }
+            }
+            pn_message_free(resp);
+            free((void *)raw.start);
+            pn_link_close(tx);
+            pn_link_close(rx);
+            return rc;
+        }
+        if (sb_ctx_pump(ctx) != 0) return -1;
+    }
+}
+
+// Sends `msg` to `target_path` and waits for the broker's verdict. On failure ctx->err says why.
+static int sb_send_and_confirm(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *target_path, pn_message_t *msg) {
+    pn_link_t *tx = pn_sender(ssn, "sb-tx");
+    pn_terminus_set_address(pn_link_target(tx), target_path);
+    pn_link_open(tx);
+
+    bool sent = false;
+    for (;;) {
+        pn_event_t *ev;
+        while ((ev = pn_connection_driver_next_event(&ctx->driver)) != NULL) {
+            if (sb_check_remote_error(ctx, ev)) return -1;
+            pn_event_type_t et = pn_event_type(ev);
+            if (!sent && et == PN_LINK_FLOW && pn_event_link(ev) == tx && pn_link_credit(tx) > 0) {
+                if (sb_send_message_on_link(tx, msg, "snd1") != 0) {
+                    snprintf(ctx->err, sizeof(ctx->err), "failed to encode AMQP send message");
+                    return -1;
+                }
+                sent = true;
+            } else if (sent && et == PN_DELIVERY && pn_event_link(ev) == tx) {
+                pn_delivery_t *dlv = pn_event_delivery(ev);
+                if (!pn_delivery_updated(dlv)) continue;
+                uint64_t state = pn_delivery_remote_state(dlv);
+                pn_delivery_settle(dlv);
+                if (state == PN_ACCEPTED) return 0;
+                snprintf(ctx->err, sizeof(ctx->err), "message rejected by broker (state=%llu)", (unsigned long long)state);
+                return -1;
+            }
+        }
+        if (sb_ctx_pump(ctx) != 0) return -1;
+    }
+}
+
+typedef struct {
+    sb_strbuf out;
+    bool any;
+} sb_peek_json;
+
+static bool sb_collect_json(void *user, pn_message_t *msg) {
+    sb_peek_json *json = user;
+    if (json->any) sb_sb_append_char(&json->out, ',');
+    json->any = true;
+    sb_append_message_json(&json->out, msg);
+    return false;
+}
+
+typedef struct {
+    uint64_t seq;
+    pn_message_t *found;
+} sb_peek_one;
+
+// Peeking starts at the first message at or after the requested number, so a missing message
+// shows up as a later one.
+static bool sb_keep_exact(void *user, pn_message_t *msg) {
+    sb_peek_one *one = user;
+    if (one->found || sb_message_sequence(msg) != one->seq) return false;
+    one->found = msg;
+    return true;
 }
 
 // ── Public FFI functions ──────────────────────────────────────────────────────
@@ -790,168 +1282,33 @@ int32_t sb_amqp_peek(
     pn_session_t *ssn = pn_session(ctx.driver.connection);
     pn_session_open(ssn);
 
-    if (sb_cbs_auth(&ctx, ssn, host, entity_path, sas_token) != 0) {
+    if (sb_cbs_auth(&ctx, ssn, "entity", host, entity_path, sas_token) != 0) {
         int32_t rc = write_err(out_buf, out_cap, out_len, ctx.err);
         sb_ctx_close(&ctx);
         return rc;
     }
 
-    char mgmt_addr[512];
-    if (is_dlq) {
-        snprintf(mgmt_addr, sizeof(mgmt_addr), "%s/$DeadLetterQueue/$management", entity_path);
-    } else {
-        snprintf(mgmt_addr, sizeof(mgmt_addr), "%s/$management", entity_path);
-    }
-    char reply_addr[128];
-    snprintf(reply_addr, sizeof(reply_addr), "mgmt-reply-%ld", (long)getpid());
-
-    pn_link_t *tx = pn_sender(ssn, "mgmt-tx");
-    pn_terminus_set_address(pn_link_target(tx), mgmt_addr);
-    pn_terminus_set_address(pn_link_source(tx), reply_addr);
-    pn_link_open(tx);
-
-    pn_link_t *rx = pn_receiver(ssn, "mgmt-rx");
-    pn_terminus_set_address(pn_link_source(rx), mgmt_addr);
-    pn_terminus_set_address(pn_link_target(rx), reply_addr);
-    pn_link_flow(rx, 1);
-    pn_link_open(rx);
-
-    sb_strbuf out;
-    sb_sb_init(&out, 4096);
-    sb_sb_append_char(&out, '[');
-    bool sent = false;
-    bool done = false;
-    int32_t ret = -1;
-
-    while (!done && !ctx.failed) {
-        pn_event_t *ev;
-        while ((ev = pn_connection_driver_next_event(&ctx.driver)) != NULL) {
-            if (sb_check_remote_error(&ctx, ev)) break;
-            pn_event_type_t et = pn_event_type(ev);
-            if (!sent && et == PN_LINK_FLOW && pn_event_link(ev) == tx && pn_link_credit(tx) > 0) {
-                pn_message_t *req = pn_message();
-                pn_message_set_reply_to(req, reply_addr);
-                pn_data_t *props = pn_message_properties(req);
-                pn_data_put_map(props);
-                pn_data_enter(props);
-                pn_data_put_string(props, pn_bytes(9, "operation"));
-                pn_data_put_string(props, pn_bytes(26, "com.microsoft:peek-message"));
-                pn_data_exit(props);
-
-                pn_data_t *body = pn_message_body(req);
-                pn_data_put_map(body);
-                pn_data_enter(body);
-                pn_data_put_string(body, pn_bytes(20, "from-sequence-number"));
-                pn_data_put_long(body, (int64_t)(from_seq == 0 ? 1 : from_seq));
-                pn_data_put_string(body, pn_bytes(13, "message-count"));
-                pn_data_put_int(body, (int32_t)(max_count == 0 ? 50 : max_count));
-                pn_data_exit(body);
-
-                if (sb_send_message_on_link(tx, req, "pk1") != 0) {
-                    snprintf(ctx.err, sizeof(ctx.err), "failed to encode peek request");
-                    ctx.failed = true;
-                }
-                pn_message_free(req);
-                sent = true;
-            } else if (et == PN_DELIVERY && pn_event_link(ev) == rx) {
-                pn_delivery_t *dlv = pn_event_delivery(ev);
-                if (!pn_delivery_partial(dlv) && pn_delivery_readable(dlv)) {
-                    size_t blen = 0;
-                    pn_bytes_t raw = sb_recv_delivery_bytes(dlv, &blen);
-                    pn_delivery_update(dlv, PN_ACCEPTED);
-                    pn_delivery_settle(dlv);
-                    if (raw.start) {
-                        pn_message_t *resp = pn_message();
-                        if (pn_message_decode(resp, raw.start, blen) == 0) {
-                            int32_t status_code = 0;
-                            pn_data_t *rprops = pn_message_properties(resp);
-                            pn_data_rewind(rprops);
-                            if (pn_data_next(rprops) && pn_data_type(rprops) == PN_MAP) {
-                                pn_data_enter(rprops);
-                                while (pn_data_next(rprops)) {
-                                    if (pn_data_type(rprops) == PN_STRING) {
-                                        pn_bytes_t k = pn_data_get_string(rprops);
-                                        if (pn_data_next(rprops) && k.size == 10 && strncmp(k.start, "statusCode", 10) == 0) {
-                                            status_code = pn_data_get_int(rprops);
-                                        }
-                                    } else {
-                                        pn_data_next(rprops);
-                                    }
-                                }
-                                pn_data_exit(rprops);
-                            }
-
-                            if (status_code == 204) {
-                                ret = 0;
-                            } else if (status_code >= 200 && status_code < 300) {
-                                pn_data_t *rb = pn_message_body(resp);
-                                pn_data_rewind(rb);
-                                bool first_msg = true;
-                                if (pn_data_next(rb) && pn_data_type(rb) == PN_MAP) {
-                                    pn_data_enter(rb);
-                                    while (pn_data_next(rb)) {
-                                        if (pn_data_type(rb) == PN_STRING) {
-                                            pn_bytes_t k = pn_data_get_string(rb);
-                                            if (pn_data_next(rb) && k.size == 8 && strncmp(k.start, "messages", 8) == 0 && pn_data_type(rb) == PN_LIST) {
-                                                pn_data_enter(rb);
-                                                while (pn_data_next(rb)) {
-                                                    if (pn_data_type(rb) == PN_MAP) {
-                                                        pn_data_enter(rb);
-                                                        while (pn_data_next(rb)) {
-                                                            if (pn_data_type(rb) == PN_STRING) {
-                                                                pn_bytes_t mk = pn_data_get_string(rb);
-                                                                if (pn_data_next(rb) && mk.size == 7 && strncmp(mk.start, "message", 7) == 0 && pn_data_type(rb) == PN_BINARY) {
-                                                                    pn_bytes_t mb = pn_data_get_binary(rb);
-                                                                    pn_message_t *inner = pn_message();
-                                                                    if (pn_message_decode(inner, mb.start, mb.size) == 0) {
-                                                                        if (!first_msg) sb_sb_append_char(&out, ',');
-                                                                        first_msg = false;
-                                                                        sb_append_message_json(&out, inner);
-                                                                    }
-                                                                    pn_message_free(inner);
-                                                                }
-                                                            } else {
-                                                                pn_data_next(rb);
-                                                            }
-                                                        }
-                                                        pn_data_exit(rb);
-                                                    }
-                                                }
-                                                pn_data_exit(rb);
-                                            }
-                                        } else {
-                                            pn_data_next(rb);
-                                        }
-                                    }
-                                    pn_data_exit(rb);
-                                }
-                                ret = 0;
-                            } else {
-                                snprintf(ctx.err, sizeof(ctx.err), "peek management call returned status %d", status_code);
-                            }
-                        } else {
-                            snprintf(ctx.err, sizeof(ctx.err), "failed to decode peek response");
-                        }
-                        pn_message_free(resp);
-                        free((void *)raw.start);
-                    }
-                    done = true;
-                }
-            }
-        }
-        if (!done && sb_ctx_pump(&ctx) != 0) break;
-    }
-
-    sb_sb_append_char(&out, ']');
+    sb_peek_json json = {.any = false};
+    sb_sb_init(&json.out, 4096);
+    sb_sb_append_char(&json.out, '[');
+    int peeked = sb_peek_messages(&ctx, ssn, entity_path, is_dlq != 0, from_seq == 0 ? 1 : from_seq,
+                                  max_count == 0 ? 50 : max_count, sb_collect_json, &json);
+    sb_sb_append_char(&json.out, ']');
     sb_ctx_close(&ctx);
 
-    if (ret == 0 && !out.oom) {
-        int32_t rc = write_buf_len(out_buf, out_cap, out_len, out.data, out.len);
-        sb_sb_free(&out);
-        return rc;
+    int32_t rc;
+    if (peeked != 0) {
+        rc = write_err(out_buf, out_cap, out_len, ctx.err[0] ? ctx.err : "AMQP peek failed");
+    } else if (json.out.oom || json.out.len >= UINT32_MAX) {
+        rc = write_err(out_buf, out_cap, out_len, "peeked messages do not fit in memory");
+    } else if (json.out.len >= out_cap) {
+        *out_len = (uint32_t)json.out.len + 1;
+        rc = SB_AMQP_BUFFER_TOO_SMALL;
+    } else {
+        rc = write_buf_len(out_buf, out_cap, out_len, json.out.data, json.out.len);
     }
-    sb_sb_free(&out);
-    return write_err(out_buf, out_cap, out_len, ctx.err[0] ? ctx.err : "AMQP peek failed");
+    sb_sb_free(&json.out);
+    return rc;
 }
 
 int32_t sb_amqp_send(
@@ -976,84 +1333,97 @@ int32_t sb_amqp_send(
     pn_session_t *ssn = pn_session(ctx.driver.connection);
     pn_session_open(ssn);
 
-    if (sb_cbs_auth(&ctx, ssn, host, entity_path, sas_token) != 0) {
+    if (sb_cbs_auth(&ctx, ssn, "entity", host, entity_path, sas_token) != 0) {
         int32_t rc = write_err(err_buf, err_cap, err_len, ctx.err);
         sb_ctx_close(&ctx);
         return rc;
     }
 
-    pn_link_t *tx = pn_sender(ssn, "sb-tx");
-    pn_terminus_set_address(pn_link_target(tx), entity_path);
-    pn_link_open(tx);
-
-    bool sent = false;
-    bool settled = false;
-    int32_t ret = -1;
-
-    while (!settled && !ctx.failed) {
-        pn_event_t *ev;
-        while ((ev = pn_connection_driver_next_event(&ctx.driver)) != NULL) {
-            if (sb_check_remote_error(&ctx, ev)) break;
-            pn_event_type_t et = pn_event_type(ev);
-            if (!sent && et == PN_LINK_FLOW && pn_event_link(ev) == tx && pn_link_credit(tx) > 0) {
-                pn_message_t *m = pn_message();
-                if (message_id && message_id[0]) {
-                    pn_atom_t id = { .type = PN_STRING, .u.as_bytes = pn_bytes(strlen(message_id), message_id) };
-                    pn_message_set_id(m, id);
-                }
-                if (correlation_id && correlation_id[0]) {
-                    pn_atom_t cid = { .type = PN_STRING, .u.as_bytes = pn_bytes(strlen(correlation_id), correlation_id) };
-                    pn_message_set_correlation_id(m, cid);
-                }
-                if (session_id && session_id[0]) pn_message_set_group_id(m, session_id);
-                if (content_type && content_type[0]) pn_message_set_content_type(m, content_type);
-                pn_message_set_inferred(m, true);
-                pn_data_t *b = pn_message_body(m);
-                pn_data_put_binary(b, pn_bytes(body_len, body ? body : ""));
-                if (sb_send_message_on_link(tx, m, "snd1") != 0) {
-                    snprintf(ctx.err, sizeof(ctx.err), "failed to encode AMQP send message");
-                    ctx.failed = true;
-                }
-                pn_message_free(m);
-                sent = true;
-            } else if (sent && et == PN_DELIVERY && pn_event_link(ev) == tx) {
-                pn_delivery_t *dlv = pn_event_delivery(ev);
-                if (pn_delivery_updated(dlv)) {
-                    uint64_t rs = pn_delivery_remote_state(dlv);
-                    if (rs == PN_ACCEPTED) {
-                        ret = 0;
-                    } else {
-                        snprintf(ctx.err, sizeof(ctx.err), "message rejected by broker (state=%llu)", (unsigned long long)rs);
-                    }
-                    pn_delivery_settle(dlv);
-                    settled = true;
-                }
-            }
-        }
-        if (!settled && sb_ctx_pump(&ctx) != 0) break;
+    pn_message_t *m = pn_message();
+    if (message_id && message_id[0]) {
+        pn_atom_t id = { .type = PN_STRING, .u.as_bytes = pn_bytes(strlen(message_id), message_id) };
+        pn_message_set_id(m, id);
     }
+    if (correlation_id && correlation_id[0]) {
+        pn_atom_t cid = { .type = PN_STRING, .u.as_bytes = pn_bytes(strlen(correlation_id), correlation_id) };
+        pn_message_set_correlation_id(m, cid);
+    }
+    if (session_id && session_id[0]) pn_message_set_group_id(m, session_id);
+    if (content_type && content_type[0]) pn_message_set_content_type(m, content_type);
+    pn_message_set_inferred(m, true);
+    pn_data_put_binary(pn_message_body(m), pn_bytes(body_len, body ? body : ""));
 
+    int sent = sb_send_and_confirm(&ctx, ssn, entity_path, m);
+    pn_message_free(m);
     sb_ctx_close(&ctx);
-    if (ret == 0) {
-        *err_len = 0;
-        err_buf[0] = '\0';
-        return 0;
+    if (sent != 0) return write_err(err_buf, err_cap, err_len, ctx.err[0] ? ctx.err : "AMQP send failed");
+    *err_len = 0;
+    err_buf[0] = '\0';
+    return 0;
+}
+
+int32_t sb_amqp_resend(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token,
+    const char *entity_path, const char *target_path, const char *target_sas_token, uint64_t seq,
+    const char *message_id, const char *correlation_id, const char *session_id, const char *content_type,
+    const char *body, size_t body_len, int32_t keep_body, uint32_t timeout_ms,
+    uint8_t *err_buf, size_t err_cap, uint32_t *err_len
+) {
+    if (!host || !entity_path || !target_path || !err_buf || !err_len) {
+        return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_resend");
     }
-    return write_err(err_buf, err_cap, err_len, ctx.err[0] ? ctx.err : "AMQP send failed");
+
+    sb_amqp_ctx ctx;
+    char err[512] = "";
+    if (sb_ctx_open(&ctx, host, port, use_tls, timeout_ms, err, sizeof(err)) != 0) {
+        return write_err(err_buf, err_cap, err_len, err);
+    }
+    pn_session_t *ssn = pn_session(ctx.driver.connection);
+    pn_session_open(ssn);
+
+    sb_override change = {
+        .message_id = message_id,
+        .correlation_id = correlation_id,
+        .session_id = session_id,
+        .content_type = content_type,
+        .body = body,
+        .body_len = body_len,
+        .keep_body = keep_body != 0,
+    };
+    sb_peek_one one = {.seq = seq, .found = NULL};
+    bool done = false;
+    if (sb_cbs_auth(&ctx, ssn, "entity", host, entity_path, sas_token) == 0 &&
+        sb_cbs_auth(&ctx, ssn, "target", host, target_path, target_sas_token) == 0 &&
+        sb_peek_messages(&ctx, ssn, entity_path, false, seq, 1, sb_keep_exact, &one) == 0) {
+        if (!one.found) {
+            snprintf(ctx.err, sizeof(ctx.err), "message #%llu is no longer in the queue; nothing was sent", (unsigned long long)seq);
+        } else if (sb_prepare_replay(one.found, &change) != 0) {
+            snprintf(ctx.err, sizeof(ctx.err), "failed to prepare the copy");
+        } else {
+            done = sb_send_and_confirm(&ctx, ssn, target_path, one.found) == 0;
+        }
+    }
+    if (one.found) pn_message_free(one.found);
+    sb_ctx_close(&ctx);
+    if (!done) return write_err(err_buf, err_cap, err_len, ctx.err[0] ? ctx.err : "resend failed");
+    *err_len = 0;
+    err_buf[0] = '\0';
+    return 0;
 }
 
 int32_t sb_amqp_replay_dlq(
     const char *host, uint16_t port, int32_t use_tls,
     const char *sas_token, const char *sas_key_name, const char *sas_key_value,
-    const char *entity_path, uint64_t target_seq, int32_t has_override,
+    const char *entity_path, const char *target_path, const char *target_sas_token,
+    uint64_t target_seq, int32_t has_override,
     const char *override_message_id, const char *override_correlation_id,
     const char *override_session_id, const char *override_content_type,
-    const char *override_body, size_t override_body_len,
+    const char *override_body, size_t override_body_len, int32_t override_keep_body,
     const char *override_props_json, uint32_t timeout_ms,
     uint8_t *err_buf, size_t err_cap, uint32_t *err_len
 ) {
     (void)sas_key_name; (void)sas_key_value; (void)override_props_json;
-    if (!host || !entity_path || !err_buf || !err_len) {
+    if (!host || !entity_path || !target_path || !err_buf || !err_len) {
         return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_replay_dlq");
     }
 
@@ -1066,7 +1436,8 @@ int32_t sb_amqp_replay_dlq(
     pn_session_t *ssn = pn_session(ctx.driver.connection);
     pn_session_open(ssn);
 
-    if (sb_cbs_auth(&ctx, ssn, host, entity_path, sas_token) != 0) {
+    if (sb_cbs_auth(&ctx, ssn, "entity", host, entity_path, sas_token) != 0 ||
+        sb_cbs_auth(&ctx, ssn, "target", host, target_path, target_sas_token) != 0) {
         int32_t rc = write_err(err_buf, err_cap, err_len, ctx.err);
         sb_ctx_close(&ctx);
         return rc;
@@ -1075,121 +1446,72 @@ int32_t sb_amqp_replay_dlq(
     char dlq_addr[512];
     snprintf(dlq_addr, sizeof(dlq_addr), "%s/$DeadLetterQueue", entity_path);
 
-    pn_link_t *rx = pn_receiver(ssn, "dlq-rx");
-    pn_terminus_set_address(pn_link_source(rx), dlq_addr);
-    pn_link_flow(rx, 50);
-    pn_link_open(rx);
+    sb_override ovr = {
+        .message_id = override_message_id,
+        .correlation_id = override_correlation_id,
+        .session_id = override_session_id,
+        .content_type = override_content_type,
+        .body = override_body,
+        .body_len = override_body_len,
+        .keep_body = override_keep_body != 0,
+    };
+    sb_replay r = { .target_seq = target_seq, .ovr = has_override ? &ovr : NULL };
 
-    pn_link_t *tx = pn_sender(ssn, "replay-tx");
-    pn_terminus_set_address(pn_link_target(tx), entity_path);
-    pn_link_open(tx);
+    r.rx = pn_receiver(ssn, "dlq-rx");
+    pn_terminus_set_address(pn_link_source(r.rx), dlq_addr);
+    // With settle-mode "second" the broker confirms the removal of the original.
+    pn_link_set_rcv_settle_mode(r.rx, PN_RCV_SECOND);
+    pn_link_flow(r.rx, SB_REPLAY_CREDIT);
+    pn_link_open(r.rx);
 
-    pn_delivery_t *matched_dlv = NULL;
-    bool replayed_sent = false;
-    bool done = false;
-    int32_t ret = -1;
+    r.tx = pn_sender(ssn, "replay-tx");
+    pn_terminus_set_address(pn_link_target(r.tx), target_path);
+    pn_link_open(r.tx);
 
-    while (!done && !ctx.failed) {
+    int64_t quiet_ms = (int64_t)(timeout_ms > 0 ? timeout_ms : 10000) / 4;
+    while (!r.done && !ctx.failed) {
         pn_event_t *ev;
-        while ((ev = pn_connection_driver_next_event(&ctx.driver)) != NULL) {
-            if (sb_check_remote_error(&ctx, ev)) break;
-            pn_event_type_t et = pn_event_type(ev);
-            if (!replayed_sent && et == PN_DELIVERY && pn_event_link(ev) == rx) {
-                pn_delivery_t *dlv = pn_event_delivery(ev);
-                if (!pn_delivery_partial(dlv) && pn_delivery_readable(dlv)) {
-                    size_t blen = 0;
-                    pn_bytes_t raw = sb_recv_delivery_bytes(dlv, &blen);
-                    if (raw.start) {
-                        pn_message_t *msg = pn_message();
-                        if (pn_message_decode(msg, raw.start, blen) == 0) {
-                            uint64_t seq = 0;
-                            pn_data_t *ann = pn_message_annotations(msg);
-                            pn_data_rewind(ann);
-                            if (pn_data_next(ann) && pn_data_type(ann) == PN_MAP) {
-                                pn_data_enter(ann);
-                                while (pn_data_next(ann)) {
-                                    if (pn_data_type(ann) == PN_SYMBOL || pn_data_type(ann) == PN_STRING) {
-                                        pn_bytes_t k = (pn_data_type(ann) == PN_SYMBOL) ? pn_data_get_symbol(ann) : pn_data_get_string(ann);
-                                        if (pn_data_next(ann) && k.size == 21 && strncmp(k.start, "x-opt-sequence-number", 21) == 0) {
-                                            seq = (uint64_t)pn_data_get_long(ann);
-                                        }
-                                    } else {
-                                        pn_data_next(ann);
-                                    }
-                                }
-                                pn_data_exit(ann);
-                            }
-
-                            if (seq == target_seq && pn_link_credit(tx) > 0) {
-                                matched_dlv = dlv;
-                                pn_message_t *out_m = pn_message();
-                                pn_message_set_inferred(out_m, true);
-                                if (has_override) {
-                                    if (override_message_id && override_message_id[0]) {
-                                        pn_atom_t id = { .type = PN_STRING, .u.as_bytes = pn_bytes(strlen(override_message_id), override_message_id) };
-                                        pn_message_set_id(out_m, id);
-                                    }
-                                    if (override_correlation_id && override_correlation_id[0]) {
-                                        pn_atom_t cid = { .type = PN_STRING, .u.as_bytes = pn_bytes(strlen(override_correlation_id), override_correlation_id) };
-                                        pn_message_set_correlation_id(out_m, cid);
-                                    }
-                                    if (override_session_id && override_session_id[0]) pn_message_set_group_id(out_m, override_session_id);
-                                    if (override_content_type && override_content_type[0]) pn_message_set_content_type(out_m, override_content_type);
-                                    pn_data_put_binary(pn_message_body(out_m), pn_bytes(override_body_len, override_body ? override_body : ""));
-                                } else {
-                                    pn_message_set_id(out_m, pn_message_get_id(msg));
-                                    pn_message_set_correlation_id(out_m, pn_message_get_correlation_id(msg));
-                                    const char *gid = pn_message_get_group_id(msg);
-                                    if (gid) pn_message_set_group_id(out_m, gid);
-                                    const char *ct = pn_message_get_content_type(msg);
-                                    if (ct) pn_message_set_content_type(out_m, ct);
-                                    pn_data_copy(pn_message_body(out_m), pn_message_body(msg));
-                                }
-                                if (sb_send_message_on_link(tx, out_m, "rpl1") == 0) {
-                                    replayed_sent = true;
-                                } else {
-                                    snprintf(ctx.err, sizeof(ctx.err), "failed to encode replayed message");
-                                    ctx.failed = true;
-                                }
-                                pn_message_free(out_m);
-                            } else {
-                                pn_delivery_update(dlv, PN_RELEASED);
-                                pn_delivery_settle(dlv);
-                            }
-                        }
-                        pn_message_free(msg);
-                        free((void *)raw.start);
-                    }
-                }
-            } else if (replayed_sent && et == PN_DELIVERY && pn_event_link(ev) == tx) {
-                pn_delivery_t *dlv = pn_event_delivery(ev);
-                if (pn_delivery_updated(dlv)) {
-                    if (pn_delivery_remote_state(dlv) == PN_ACCEPTED) {
-                        if (matched_dlv) {
-                            pn_delivery_update(matched_dlv, PN_ACCEPTED);
-                            pn_delivery_settle(matched_dlv);
-                        }
-                        ret = 0;
-                    } else {
-                        if (matched_dlv) {
-                            pn_delivery_update(matched_dlv, PN_RELEASED);
-                            pn_delivery_settle(matched_dlv);
-                        }
-                        snprintf(ctx.err, sizeof(ctx.err), "replayed message rejected by broker");
-                    }
-                    pn_delivery_settle(dlv);
-                    done = true;
-                }
-            }
+        while (!r.done && !ctx.failed && (ev = pn_connection_driver_next_event(&ctx.driver)) != NULL) {
+            if (!sb_check_remote_error(&ctx, ev)) sb_replay_on_event(&ctx, &r, ev);
         }
-        if (!done && sb_ctx_pump(&ctx) != 0) break;
+        if (r.done || ctx.failed) break;
+        if (r.copy && !r.copy_sent && pn_link_credit(r.tx) > 0) {
+            if (sb_send_message_on_link(r.tx, r.copy, "rpl1") != 0) {
+                sb_replay_fail(&ctx, "failed to encode replayed message");
+                break;
+            }
+            r.copy_sent = true;
+        }
+        if (!r.original && r.last_arrival_ms > 0 && now_ms() - r.last_arrival_ms > quiet_ms) {
+            snprintf(ctx.err, sizeof(ctx.err),
+                     "message #%llu not found among %u available dead-letter messages; it may be locked by another receiver",
+                     (unsigned long long)target_seq, r.scanned);
+            ctx.failed = true;
+            break;
+        }
+        sb_ctx_pump(&ctx);
     }
 
+    sb_replay_release_locks(&r);
+    pn_message_free(r.copy);
     sb_ctx_close(&ctx);
-    if (ret == 0) {
+    if (r.done) {
         *err_len = 0;
         err_buf[0] = '\0';
         return 0;
     }
-    return write_err(err_buf, err_cap, err_len, ctx.err[0] ? ctx.err : "DLQ message not found or replay failed");
+
+    const char *cause = ctx.err[0] ? ctx.err : "replay failed";
+    char detail[900];
+    if (r.copy_accepted) {
+        snprintf(detail, sizeof(detail),
+                 "the copy was delivered, but the original may still be in the dead-letter queue (%s); replaying again would duplicate it",
+                 cause);
+    } else if (r.copy_sent) {
+        snprintf(detail, sizeof(detail),
+                 "the broker did not confirm the copy (%s); check the target before replaying again", cause);
+    } else {
+        snprintf(detail, sizeof(detail), "%s", cause);
+    }
+    return write_err(err_buf, err_cap, err_len, detail);
 }

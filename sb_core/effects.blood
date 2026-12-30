@@ -12,7 +12,7 @@ pub service ServiceBusRead {
 /// Mutating Service Bus capability, deliberately separated from `ServiceBusRead`.
 pub service ServiceBusWrite {
     fn send(entity_path: str, draft: MessageDraft) -> u64 fails { SbError }
-    fn replay_dlq(entity_path: str, seq: u64, modified: Option<MessageDraft>) -> u64 fails { SbError }
+    fn replay_dlq(entity_path: str, target_path: str, seq: u64, modified: Option<MessageDraft>) -> u64 fails { SbError }
     fn purge_dlq(entity_path: str, max_count: u32) -> u32 fails { SbError }
 }
 
@@ -148,6 +148,7 @@ pub fn MemStore.seeded() -> MemStore {
             kind: .Queue
             name: "orders"
             path: "orders"
+            duplicate_detection: .Off
             active_count: orders_active.len()
             dlq_count: orders_dlq.len()
             scheduled_count: 1
@@ -199,6 +200,7 @@ pub fn MemStore.seeded() -> MemStore {
             kind: .Queue
             name: "payments"
             path: "payments"
+            duplicate_detection: .On
             active_count: payments_active.len()
             dlq_count: payments_dlq.len()
             requires_session: true
@@ -227,6 +229,7 @@ pub fn MemStore.seeded() -> MemStore {
             kind: .Queue
             name: "inventory-sync"
             path: "inventory-sync"
+            duplicate_detection: .Off
             active_count: inv_active.len()
             dlq_count: 0
             max_size_mb: 1024
@@ -242,6 +245,7 @@ pub fn MemStore.seeded() -> MemStore {
             kind: .Topic
             name: "order-events"
             path: "order-events"
+            duplicate_detection: .Off
             active_count: 0
             dlq_count: 0
             max_size_mb: 2048
@@ -348,87 +352,109 @@ pub fn MemStore.peek(
 }
 
 pub fn MemStore.send(mut s: MemStore, entity_path: str, draft: MessageDraft) -> u64 fails { SbError } {
+    s.deliver(entity_path, ServiceBusMessage {
+        sequence_number: 0
+        message_id: draft.message_id.clone()
+        correlation_id: draft.correlation_id.clone()
+        session_id: draft.session_id.clone()
+        content_type: if draft.content_type.is_empty() { "application/json" } else { draft.content_type.clone() }
+        subject: draft.subject.clone()
+        body: draft.body.clone()
+        props: draft.props.clone()
+    })?
+}
+
+/// Enqueues `msg` on a queue, or on every subscription of a topic, like the real service.
+priv fn MemStore.deliver(mut s: MemStore, target_path: str, msg: ServiceBusMessage) -> u64 fails { SbError } {
+    let last_seq: u64 = 0
+    let known = false
     for b in mut s.buckets {
-        if b.entity.path == entity_path {
-            let seq = b.next_seq
-            b.next_seq += 1
-            let mid = if draft.message_id.is_empty() {
-                "msg-$seq"
-            } else {
-                draft.message_id.clone()
-            }
-            b.active.push(ServiceBusMessage {
-                sequence_number: seq
-                message_id: mid
-                correlation_id: draft.correlation_id.clone()
-                session_id: draft.session_id.clone()
-                content_type: if draft.content_type.is_empty() { "application/json" } else { draft.content_type.clone() }
-                subject: draft.subject.clone()
-                delivery_count: 1
-                enqueued_time_utc: "2026-12-30T16:00:00Z"
-                body: draft.body.clone()
-                props: draft.props.clone()
-            })
-            b.entity.active_count = b.active.len()
-            return seq
+        let is_target = b.entity.path == target_path
+        if is_target && b.entity.kind == .Subscription {
+            fail SbError.Protocol { detail: "cannot send to a subscription; send to its topic instead" }
         }
+        if is_target { known = true }
+        let receives = (is_target && b.entity.kind == .Queue)
+            || (b.entity.kind == .Subscription && b.entity.parent_topic == target_path)
+        if !receives { continue }
+        let copy = msg.clone()
+        copy.sequence_number = b.next_seq
+        copy.delivery_count = 0
+        copy.enqueued_time_utc = "2026-12-30T16:00:00Z"
+        copy.dead_letter_reason = ""
+        copy.dead_letter_error_description = ""
+        if copy.message_id.is_empty() { copy.message_id = "msg-${b.next_seq}" }
+        last_seq = b.next_seq
+        b.next_seq += 1
+        b.active.push(copy)
+        b.entity.active_count = b.active.len()
     }
-    fail SbError.EntityNotFound { path: entity_path.clone() }
+    if !known {
+        fail SbError.EntityNotFound { path: target_path.clone() }
+    }
+    last_seq
+}
+
+/// Sends a changed copy of an active message and leaves the original in place.
+pub fn MemStore.resend(
+    mut s: MemStore,
+    entity_path: str,
+    target_path: str,
+    seq: u64,
+    change: MessageDraft,
+) -> u64 fails { SbError } {
+    let copy = s.stored(entity_path, .Active, seq)?
+    apply_change(mut copy, change)
+    s.deliver(target_path, copy)?
+}
+
+priv fn apply_change(mut copy: ServiceBusMessage, d: MessageDraft) {
+    if !d.message_id.is_empty() { copy.message_id = d.message_id.clone() }
+    if !d.correlation_id.is_empty() { copy.correlation_id = d.correlation_id.clone() }
+    if !d.session_id.is_empty() { copy.session_id = d.session_id.clone() }
+    if !d.content_type.is_empty() { copy.content_type = d.content_type.clone() }
+    if !d.subject.is_empty() { copy.subject = d.subject.clone() }
+    if d.props.len() > 0 { copy.props = d.props.clone() }
+    if !d.keep_body {
+        copy.body = d.body.clone()
+        copy.body_format = .Text
+    }
 }
 
 pub fn MemStore.replay_dlq(
     mut s: MemStore,
     entity_path: str,
+    target_path: str,
     seq: u64,
     modified: Option<MessageDraft>,
 ) -> u64 fails { SbError } {
+    let copy = s.stored(entity_path, .DeadLetter, seq)?
+    if modified is .Some(d) { apply_change(mut copy, d) }
+    let new_seq = s.deliver(target_path, copy)?
     for b in mut s.buckets {
-        if b.entity.path == entity_path {
-            let found_idx: Option<u64> = .None
-            for i in 0..b.dlq.len() {
-                if b.dlq[i].sequence_number == seq {
-                    found_idx = .Some(i)
-                    break
-                }
+        if b.entity.path != entity_path { continue }
+        for i in 0..b.dlq.len() {
+            if b.dlq[i].sequence_number == seq {
+                let _ = try b.dlq.remove(i)
+                break
             }
-            let .Some(idx) = found_idx else {
-                fail SbError.MessageNotFound { seq }
-            }
-            let orig = b.dlq[idx].clone()
-            let _ = try b.dlq.remove(idx)
-            let new_seq = b.next_seq
-            b.next_seq += 1
-            let replayed = match modified {
-                .Some(d) => ServiceBusMessage {
-                    sequence_number: new_seq
-                    message_id: if d.message_id.is_empty() { orig.message_id.clone() } else { d.message_id.clone() }
-                    correlation_id: if d.correlation_id.is_empty() { orig.correlation_id.clone() } else { d.correlation_id.clone() }
-                    session_id: d.session_id.clone()
-                    content_type: if d.content_type.is_empty() { orig.content_type.clone() } else { d.content_type.clone() }
-                    subject: if d.subject.is_empty() { orig.subject.clone() } else { d.subject.clone() }
-                    delivery_count: 1
-                    enqueued_time_utc: "2026-12-30T16:00:00Z"
-                    body: d.body.clone()
-                    props: d.props.clone()
-                }
-                .None => ServiceBusMessage {
-                    sequence_number: new_seq
-                    message_id: orig.message_id.clone()
-                    correlation_id: orig.correlation_id.clone()
-                    session_id: orig.session_id.clone()
-                    content_type: orig.content_type.clone()
-                    subject: orig.subject.clone()
-                    delivery_count: 1
-                    enqueued_time_utc: "2026-12-30T16:00:00Z"
-                    body: orig.body.clone()
-                    props: orig.props.clone()
-                }
-            }
-            b.active.push(replayed)
-            b.entity.active_count = b.active.len()
-            b.entity.dlq_count = b.dlq.len()
-            return new_seq
         }
+        b.entity.dlq_count = b.dlq.len()
+    }
+    new_seq
+}
+
+priv fn MemStore.stored(s: MemStore, entity_path: str, sub_queue: SubQueue, seq: u64) -> ServiceBusMessage fails { SbError } {
+    for b in s.buckets {
+        if b.entity.path != entity_path { continue }
+        let src = match sub_queue {
+            .Active => b.active
+            .DeadLetter => b.dlq
+        }
+        for m in src {
+            if m.sequence_number == seq { return m.clone() }
+        }
+        fail SbError.MessageNotFound { seq }
     }
     fail SbError.EntityNotFound { path: entity_path.clone() }
 }

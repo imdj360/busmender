@@ -88,12 +88,85 @@ test "mem store send and replay dlq update counts" {
     let store = MemStore.seeded()
     let before = store.peek("orders", .DeadLetter, 0, 50)?
     let target_seq = before[0].sequence_number
-    let new_seq = store.replay_dlq("orders", target_seq, .None)?
+    let new_seq = store.replay_dlq("orders", "orders", target_seq, .None)?
     assert new_seq > target_seq
     let after_dlq = store.peek("orders", .DeadLetter, 0, 50)?
     assert after_dlq.len() == before.len() - 1
     let sent_seq = store.send("orders", MessageDraft { message_id: "new-1", body: r#"{"ok":true}"# })?
     assert sent_seq > new_seq
+}
+
+test "subscriptions are sent to through their topic" {
+    assert send_target("order-events/Subscriptions/billing-sub") == "order-events"
+    assert send_target("orders") == "orders"
+}
+
+test "mem store edited replay keeps fields the draft leaves empty" {
+    let store = MemStore.seeded()
+    let _ = store.replay_dlq("payments", "payments", 398, .Some(MessageDraft { body: "fixed" }))?
+    let active = store.peek("payments", .Active, 0, 50)?
+    let copy = active[active.len() - 1]
+    assert copy.body == "fixed"
+    assert copy.session_id == "acct-891"
+    assert copy.props.len() == 1
+}
+
+test "mem store replay delivers to the chosen queue" {
+    let store = MemStore.seeded()
+    let _ = store.replay_dlq("orders", "inventory-sync", 981, .None)?
+    assert store.peek("inventory-sync", .Active, 0, 50)?.len() == 2
+    assert store.peek("orders", .Active, 0, 50)?.len() == 3
+    assert store.peek("orders", .DeadLetter, 0, 50)?.len() == 2
+}
+
+test "mem store replay to a topic reaches every subscription" {
+    let store = MemStore.seeded()
+    let _ = store.replay_dlq("order-events/Subscriptions/shipping-sub", "order-events", 4990, .None)?
+    assert store.peek("order-events/Subscriptions/shipping-sub", .Active, 0, 50)?.len() == 1
+    assert store.peek("order-events/Subscriptions/billing-sub", .Active, 0, 50)?.len() == 2
+}
+
+test "mem store replay to an invalid target keeps the original" {
+    let store = MemStore.seeded()
+    let missing = try store.replay_dlq("orders", "nope", 981, .None)
+    let subscription = try store.replay_dlq("orders", "order-events/Subscriptions/billing-sub", 981, .None)
+    assert missing.is_err()
+    assert subscription.is_err()
+    assert store.peek("orders", .DeadLetter, 0, 50)?.len() == 3
+}
+
+test "reads duplicate detection from the Atom feed" {
+    let feed = r#"<feed>
+<entry><title>on</title><content><QueueDescription><RequiresDuplicateDetection>true</RequiresDuplicateDetection></QueueDescription></content></entry>
+<entry><title>off</title><content><QueueDescription><RequiresDuplicateDetection>false</RequiresDuplicateDetection></QueueDescription></content></entry>
+<entry><title>absent</title><content><QueueDescription></QueueDescription></content></entry>
+</feed>"#
+    let entities = parse_atom_entities(feed, .Queue, "")?
+    assert entities[0].duplicate_detection == .On
+    assert entities[1].duplicate_detection == .Off
+    assert entities[2].duplicate_detection == .Unknown
+}
+
+test "replay IDs are new, repeatable and specific to one dead letter" {
+    let msg = ServiceBusMessage { sequence_number: 7, message_id: "m-1", enqueued_time_utc: "2026-12-30T10:00:00Z" }
+    let other = ServiceBusMessage { sequence_number: 8, message_id: "m-1", enqueued_time_utc: "2026-12-30T10:00:00Z" }
+    let id = replay_message_id("orders", msg, 0)
+    assert id != "m-1"
+    assert !id.is_empty() && id.len() <= 128
+    assert replay_message_id("orders", msg, 0) == id
+    assert replay_message_id("payments", msg, 0) != id
+    assert replay_message_id("orders", other, 0) != id
+    assert replay_message_id("orders", msg, 1) != id
+}
+
+test "mem store replay can change only the message ID" {
+    let store = MemStore.seeded()
+    let original = store.peek("orders", .DeadLetter, 0, 50)?[0].clone()
+    let _ = store.replay_dlq("orders", "orders", 981, .Some(MessageDraft { message_id: "new-id", keep_body: true }))?
+    let active = store.peek("orders", .Active, 0, 50)?
+    let copy = active[active.len() - 1]
+    assert copy.message_id == "new-id"
+    assert copy.body == original.body
 }
 
 test "property: connection string parser never traps on arbitrary input" (seed: u64, mut random: std.Tape) {
@@ -108,4 +181,28 @@ test "property: connection string parser never traps on arbitrary input" (seed: 
     }
     let _ = try parse_connection_string(s)
     assert true
+}
+
+test "resend copies an active message, keeps unedited fields and leaves the original" {
+    let store = MemStore.seeded()
+    let new_seq = store.resend("payments", "payments", 410, MessageDraft { message_id: "new", content_type: "", body: "fixed" })?
+    let active = store.peek("payments", .Active, 0, 50)?
+    assert active.len() == 2
+    let copy = active[1]
+    assert copy.sequence_number == new_seq
+    assert copy.message_id == "new"
+    assert copy.body == "fixed"
+    assert copy.subject == active[0].subject
+    assert copy.session_id == active[0].session_id
+    assert copy.correlation_id == active[0].correlation_id
+    assert copy.props == active[0].props
+    assert copy.delivery_count == 0
+}
+
+test "a body that is not text is described" {
+    assert ServiceBusMessage { sequence_number: 1, body: "hi" }.body_note() == ""
+    assert ServiceBusMessage { sequence_number: 1, body: "//4AASE=", body_format: .Binary }.body_note().contains("5 bytes")
+    assert ServiceBusMessage { sequence_number: 1, body: "//4=", body_format: .Binary }.body_note().contains("2 bytes")
+    assert ServiceBusMessage { sequence_number: 1, body: "//4A", body_format: .Binary }.body_note().contains("3 bytes")
+    assert ServiceBusMessage { sequence_number: 1, body: "[42]", body_format: .AmqpValue }.body_note().contains("AMQP value")
 }

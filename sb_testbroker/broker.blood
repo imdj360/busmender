@@ -1,0 +1,96 @@
+namespace sb_testbroker
+
+extern service MockBrokerNative {
+    fn start(dlq_messages: u32, active_messages: u32, body_size: u32, sender_credit_delay_ms: u32, flags: u32, mut out_port: u16) -> u64 = "sb_mock_start"
+    fn wait_idle(handle: u64) -> i32 = "sb_mock_wait_idle"
+    fn stat(handle: u64, which: i32) -> u32 = "sb_mock_stat"
+    fn copied_message(handle: u64, mut out_buf: [u8], mut out_len: u32) -> i32 = "sb_mock_copied_message"
+    fn stop(handle: u64) = "sb_mock_stop"
+}
+
+/// Behaviour of a loopback AMQP broker. Its queue holds messages `1..=active_messages` and its
+/// dead-letter queue holds messages `1..=dlq_messages`.
+pub struct BrokerOptions {
+    dlq_messages: u32 = 1
+    active_messages: u32 = 0
+    /// Pads JSON bodies with spaces up to this many bytes.
+    body_size: u32 = 0
+    /// How long the broker waits before granting credit to a sender.
+    sender_credit_delay_ms: u32 = 0
+    /// Refuse links whose entity was not authorised by a matching CBS token.
+    require_tokens: bool = false
+    /// Answer every sent message with a `rejected` outcome.
+    reject_sends: bool = false
+    /// Never confirm removal of a dead-letter message.
+    ignore_completion: bool = false
+    /// Never answer a sent message.
+    ignore_sends: bool = false
+    /// Accept but discard any message whose ID was already used, by a dead-letter message or a copy.
+    detect_duplicates: bool = false
+    /// Give messages a five-byte body that is not text.
+    binary_bodies: bool = false
+    /// Give messages an AMQP list as body.
+    list_bodies: bool = false
+    /// Give dead letters a 1200-byte description made of two-byte characters.
+    long_descriptions: bool = false
+}
+
+pub struct Broker {
+    handle: u64
+    port: u16
+}
+
+pub fn Broker.start(o: BrokerOptions) -> Broker needs { MockBrokerNative } {
+    let flags: u32 = 0
+    if o.require_tokens { flags += 1 }
+    if o.reject_sends { flags += 2 }
+    if o.ignore_completion { flags += 4 }
+    if o.ignore_sends { flags += 8 }
+    if o.detect_duplicates { flags += 16 }
+    if o.binary_bodies { flags += 32 }
+    if o.list_bodies { flags += 64 }
+    if o.long_descriptions { flags += 128 }
+    let port: u16 = 0
+    let handle = MockBrokerNative.start(o.dlq_messages, o.active_messages, o.body_size, o.sender_credit_delay_ms, flags, mut port)
+    assert handle != 0
+    Broker { handle, port }
+}
+
+/// Blocks until the client's connection has ended and every frame it sent was handled.
+pub fn Broker.wait_idle(b: Broker) needs { MockBrokerNative } {
+    let rc = MockBrokerNative.wait_idle(b.handle)
+    assert rc == 0
+}
+
+/// Dead-letter messages still stored, whether available or locked.
+pub fn Broker.dlq_remaining(b: Broker) -> u32 needs { MockBrokerNative } {
+    MockBrokerNative.stat(b.handle, 0)
+}
+
+/// Dead-letter messages still locked by a receiver that has gone away.
+pub fn Broker.dlq_locked(b: Broker) -> u32 needs { MockBrokerNative } {
+    MockBrokerNative.stat(b.handle, 1)
+}
+
+/// Messages accepted from the client.
+pub fn Broker.copies(b: Broker) -> u32 needs { MockBrokerNative } {
+    MockBrokerNative.stat(b.handle, 2)
+}
+
+/// Messages accepted from the client but dropped as duplicates.
+pub fn Broker.discarded(b: Broker) -> u32 needs { MockBrokerNative } {
+    MockBrokerNative.stat(b.handle, 3)
+}
+
+/// `key=value` lines describing the last message the client sent.
+pub fn Broker.copied_message(b: Broker) -> str needs { MockBrokerNative } {
+    let buf: Vec<u8> = Vec.filled(8192, 0u8)
+    let len: u32 = 0
+    let rc = MockBrokerNative.copied_message(b.handle, mut buf.items.slice_mut(0, buf.len()), mut len)
+    assert rc == 0
+    std.text.from_utf8_slice(buf.view_of()[0..len.to_u64()]) ?? ""
+}
+
+pub fn Broker.stop(b: Broker) needs { MockBrokerNative } {
+    MockBrokerNative.stop(b.handle)
+}

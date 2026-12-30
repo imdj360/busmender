@@ -63,13 +63,28 @@ pub fn live_send(
     amqp_send(cfg, entity_path, draft, sas, 10_000u32)?
 }
 
-/// Replays a dead-letter message to the active entity over AMQP 1.0.
+/// Sends a changed copy of active message `seq` to `target_path` and leaves the original in place.
+pub fn live_resend(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    target_path: str,
+    seq: u64,
+    change: sb_core.MessageDraft,
+) needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
+    let sas = sas_for(cfg, entity_path)
+    let target_sas = if target_path == entity_path { "" } else { sas_for(cfg, target_path) }
+    amqp_resend(cfg, entity_path, target_path, seq, change, sas, target_sas, 10_000u32)?
+}
+
+/// Replays a dead-letter message of `entity_path` to `target_path` over AMQP 1.0.
 pub fn live_replay_dlq(
     cfg: sb_core.ConnectionConfig,
     entity_path: str,
+    target_path: str,
     target_seq: u64,
     modified: Option<sb_core.MessageDraft>,
 ) needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
     let sas = sas_for(cfg, entity_path)
-    amqp_replay_dlq(cfg, entity_path, target_seq, modified, sas, 10_000u32)?
+    let target_sas = if target_path == entity_path { "" } else { sas_for(cfg, target_path) }
+    amqp_replay_dlq(cfg, entity_path, target_path, target_seq, modified, sas, target_sas, 10_000u32)?
 }

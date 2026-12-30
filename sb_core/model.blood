@@ -26,6 +26,14 @@ pub fn SubQueue.is_dlq(sq: SubQueue) -> bool {
     sq is .DeadLetter
 }
 
+/// Whether an entity silently discards messages whose ID it has already seen.
+@derive(Copy, Eq, Hash, Show)
+pub enum DuplicateDetection {
+    Unknown
+    Off
+    On
+}
+
 /// Entity metadata shown in the sidebar and toolbar.
 @derive(Eq)
 pub struct EntityInfo {
@@ -39,7 +47,32 @@ pub struct EntityInfo {
     dlq_count: u64 = 0
     scheduled_count: u64 = 0
     requires_session: bool = false
+    duplicate_detection: DuplicateDetection = .Unknown
     max_size_mb: u64 = 1024
+}
+
+/// Entity that accepts sends on behalf of `entity_path`: the parent topic for a
+/// subscription, which cannot be sent to directly, and the entity itself otherwise.
+pub fn send_target(entity_path: str) -> str {
+    let end = entity_path.find("/Subscriptions/") catch { NotFound => return entity_path.clone() }
+    let topic: view str = entity_path[0..end]
+    topic.to_owned()
+}
+
+/// New ID for a replayed copy of `msg`, a dead letter of `source_path`. The same inputs give the
+/// same ID, so retrying an unconfirmed replay cannot deliver a second copy to an entity with
+/// duplicate detection. Pass a varying `salt` when the content may differ between attempts.
+pub fn replay_message_id(source_path: str, msg: ServiceBusMessage, salt: u64) -> str {
+    let input = std.bytes.of_str("$source_path\n${msg.sequence_number}\n${msg.enqueued_time_utc}\n${msg.message_id}\n$salt")
+    let key = std.bytes.of_str("replay-message-id")
+    let digest = std.crypto.hmac_sha256(key.view_of(), input.view_of())
+    let out: str = "replay-"
+    for i in 0..16u64 {
+        let b = digest[i].to_u64()
+        out.push_byte(std.enc.hex_digit_lower(b / 16))
+        out.push_byte(std.enc.hex_digit_lower(b % 16))
+    }
+    out
 }
 
 /// Key/value application property on a Service Bus message.
@@ -47,6 +80,16 @@ pub struct EntityInfo {
 pub struct MessageProp {
     key: str
     value: str
+}
+
+/// How `ServiceBusMessage.body` represents the message body.
+@derive(Copy, Eq, Hash, Show)
+pub enum BodyFormat {
+    Text
+    /// Bytes that are not readable text; `body` holds them as Base64.
+    Binary
+    /// An AMQP value such as a list or number; `body` only describes it.
+    AmqpValue
 }
 
 /// A peeked or stored Azure Service Bus message.
@@ -58,15 +101,31 @@ pub struct ServiceBusMessage {
     session_id: str = ""
     content_type: str = "application/json"
     subject: str = ""
-    delivery_count: u32 = 1
+    /// Failed deliveries so far, so a new message has none.
+    delivery_count: u32 = 0
     enqueued_time_utc: str = ""
     dead_letter_reason: str = ""
     dead_letter_error_description: str = ""
     body: str = ""
+    body_format: BodyFormat = .Text
     props: Vec<MessageProp> = []
 }
 
-/// Draft payload for sending or replaying a message.
+/// Says what `body` holds when it is not the message's own text; empty otherwise.
+pub fn ServiceBusMessage.body_note(m: ServiceBusMessage) -> str {
+    match m.body_format {
+        .Text => ""
+        .Binary => {
+            let size = m.body.len() / 4 * 3
+            if m.body.ends_with("==") { size -= 2 } else if m.body.ends_with("=") { size -= 1 }
+            "Binary body, $size bytes, shown as Base64"
+        }
+        .AmqpValue => "AMQP value, not plain text"
+    }
+}
+
+/// Draft payload for sending a message. When it changes an existing message (replay or resend),
+/// empty fields keep their original values.
 @derive(Eq)
 pub struct MessageDraft {
     message_id: str = ""
@@ -75,6 +134,8 @@ pub struct MessageDraft {
     content_type: str = "application/json"
     subject: str = ""
     body: str = ""
+    /// Changes only: keep the original body instead of `body`.
+    keep_body: bool = false
     props: Vec<MessageProp> = []
 }
 

@@ -83,12 +83,17 @@ blood-servicebus-explorer/
 │   ├── mgmt_http.blood      # Azure Cloud HTTPS Atom management client (pkg/http)
 │   ├── emulator_config.blood# Local Service Bus Emulator Config.json parser
 │   ├── live.blood           # Live dispatch helpers
-│   └── client_tests.blood   # FFI, JSON, emulator config & http.Client.Stub tests
+│   ├── client_tests.blood   # FFI, JSON, emulator config & http.Client.Stub tests
+│   ├── peek_tests.blood     # Peek against the loopback broker (binary bodies, large lists)
+│   ├── resend_tests.blood   # Edit & Resend of active messages against the loopback broker
+│   └── replay_tests.blood   # Dead-letter replay against the loopback broker
 ├── sb_app/                  # Native GPU desktop app (pkg/ui + ui.app)
 │   ├── theme.blood          # Dark Azure palette & style helpers
 │   ├── state.blood          # AppState, Msg, update logic & Demo Mode store
 │   ├── views.blood          # 3-pane layout, inspector, Connect & Send modals
 │   └── main.blood           # CLI flags + Runner loop + live op dispatch
+├── sb_testbroker/           # Test-only loopback AMQP broker (C, not linked into the app)
+├── sb_e2e/                  # Test-only: app state -> live operation -> loopback broker
 └── emulator/                # Local Docker Service Bus Emulator setup
     ├── docker-compose.yml
     └── Config.json
@@ -100,3 +105,7 @@ blood-servicebus-explorer/
 - **Unaudited TLS for Cloud HTTP:** Blood's built-in `tls` package is unaudited; `sb_app/main.blood` explicitly opts into `tls.Unaudited` for HTTPS Atom XML entity discovery. Do not use with production secrets without your own security review.
 - **AMQP FFI boundary:** `sb_client/csrc/sb_amqp.c` links Homebrew `libqpid-proton-core` via Blood's FFI system and verifies TLS certificates against `/etc/ssl/cert.pem` for Azure Cloud connections.
 - **Platform support:** Built and tested on macOS arm64. Linux/Windows builds will need matching `qpid-proton` include/lib flags in `sb_client/package.blood`.
+
+## License
+
+[MIT](LICENSE)

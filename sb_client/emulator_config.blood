@@ -40,6 +40,7 @@ pub fn parse_emulator_config(json_text: str) -> Vec<sb_core.EntityInfo> fails { 
                         name: name.clone()
                         path: name
                         requires_session
+                        duplicate_detection: duplicate_detection(q)
                     })
                 }
             }
@@ -58,6 +59,7 @@ pub fn parse_emulator_config(json_text: str) -> Vec<sb_core.EntityInfo> fails { 
                         kind: .Topic
                         name: topic_name.clone()
                         path: topic_name.clone()
+                        duplicate_detection: duplicate_detection(t)
                     })
                     let subs_opt = t.opt_field("Subscriptions") catch { _ => .None }
                     if subs_opt is .Some(s_arr) {
@@ -82,4 +84,12 @@ pub fn parse_emulator_config(json_text: str) -> Vec<sb_core.EntityInfo> fails { 
     }
 
     out
+}
+
+/// An absent setting means off, which is the service default.
+priv fn duplicate_detection(entity: std.json.Cursor) -> sb_core.DuplicateDetection {
+    let props = entity.opt_field("Properties") catch { _ => return .Unknown }
+    let .Some(p) = props else { return .Off }
+    let on = p.bool_or("RequiresDuplicateDetection", false) catch { _ => return .Unknown }
+    if on { .On } else { .Off }
 }

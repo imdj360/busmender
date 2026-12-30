@@ -1,0 +1,110 @@
+namespace sb_e2e
+
+fn live_state(port: u16, entity: str) -> sb_app.AppState {
+    let cfg = sb_core.ConnectionConfig {
+        mode: .Emulator
+        endpoint_host: "127.0.0.1"
+        port
+        use_tls: false
+    }
+    let s = sb_app.AppState.initial(cfg, false, "test")
+    s.pending_op = .None
+    s.selected_entity = entity.clone()
+    s.sub_queue = .DeadLetter
+    s.messages = [sb_core.ServiceBusMessage { sequence_number: 1, message_id: "msg-1", body: "original" }]
+    s.entities = [
+        sb_core.EntityInfo { kind: .Queue, name: "orders", path: "orders", duplicate_detection: .Off },
+        sb_core.EntityInfo { kind: .Queue, name: "orders-retry", path: "orders-retry", duplicate_detection: .Off },
+        sb_core.EntityInfo { kind: .Queue, name: "dedup", path: "dedup", duplicate_detection: .On },
+        sb_core.EntityInfo { kind: .Topic, name: "order-events", path: "order-events", duplicate_detection: .Off },
+    ]
+    s.selected_seq = 1
+    s
+}
+
+fn send_msg(mut s: sb_app.AppState, move msg: sb_app.Msg) {
+    let cmds = ui.Cmds.new<sb_app.Msg>()
+    sb_app.apply_msg(mut s, move msg, mut cmds)
+}
+
+fn run_pending(mut s: sb_app.AppState) needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock } {
+    let op = s.pending_op
+    s.pending_op = .None
+    sb_app.run_live_op(mut s, op)
+}
+
+test "edited live replay goes to the typed target and removes the original" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let s = live_state(b.port, "orders")
+        send_msg(mut s, .OpenEditResend)
+        send_msg(mut s, .SetSendEntity { text: "orders-retry" })
+        send_msg(mut s, .SetSendBody { text: "fixed" })
+        send_msg(mut s, .SubmitSend)
+        run_pending(mut s)
+        assert !s.status_is_error
+        b.wait_idle()
+        let copy = b.copied_message()
+        assert copy.contains("target=orders-retry\n")
+        assert copy.contains("body=fixed\n")
+        assert b.dlq_remaining() == 0
+    }
+}
+
+test "live subscription replay goes to the topic" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let s = live_state(b.port, "order-events/Subscriptions/billing-sub")
+        send_msg(mut s, .ReplaySelected)
+        run_pending(mut s)
+        assert !s.status_is_error
+        b.wait_idle()
+        assert b.copied_message().contains("target=order-events\n")
+        assert b.dlq_remaining() == 0
+    }
+}
+
+test "replay never loses a message to duplicate detection" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed } {
+        let b = sb_testbroker.Broker.start(.{ detect_duplicates: true })
+        defer b.stop()
+        let s = live_state(b.port, "dedup")
+        send_msg(mut s, .ReplaySelected)
+        if s.pending_op == .None { send_msg(mut s, .ConfirmReplayNewId) }
+        assert s.pending_op == .ReplaySelected
+        run_pending(mut s)
+        assert !s.status_is_error
+        b.wait_idle()
+        assert b.discarded() == 0
+        assert b.copies() == 1
+        assert b.dlq_remaining() == 0
+        assert b.copied_message().contains("body={\"n\":1}\n")
+    }
+}
+
+test "live edit of an active message keeps what was not edited and leaves the original" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 1 })
+        defer b.stop()
+        let s = live_state(b.port, "orders")
+        s.sub_queue = .Active
+        send_msg(mut s, .OpenEditResend)
+        send_msg(mut s, .SetSendBody { text: "fixed" })
+        send_msg(mut s, .SubmitSend)
+        run_pending(mut s)
+        assert !s.status_is_error
+        b.wait_idle()
+        let copy = b.copied_message()
+        assert copy.contains("body=fixed\n")
+        assert copy.contains("subject=OrderCreated\n")
+        assert copy.contains("session=session-7\n")
+        assert copy.contains("property:retries=uint:7\n")
+        assert s.pending_op == .PeekSelected
+        run_pending(mut s)
+        assert !s.status_is_error
+        assert s.messages.len() == 1
+        assert s.messages[0].body_format == .Text
+    }
+}

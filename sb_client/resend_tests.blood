@@ -1,0 +1,80 @@
+namespace sb_client
+
+fn resend(b: sb_testbroker.Broker, seq: u64, change: sb_core.MessageDraft) needs { AmqpNative } fails { sb_core.SbError } {
+    amqp_resend(broker_config(b), "orders", "orders", seq, change, "", "", 3_000u32)?
+}
+
+test "resend changes the edited fields and keeps everything else" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 3 })
+        defer b.stop()
+        resend(b, 2, sb_core.MessageDraft { message_id: "edited-id", content_type: "text/plain", body: "fixed" })?
+        b.wait_idle()
+        let copy = b.copied_message()
+        assert b.copies() == 1
+        assert copy.contains("target=orders\n")
+        assert copy.contains("id=edited-id\n")
+        assert copy.contains("content_type=text/plain\n")
+        assert copy.contains("body=fixed\n")
+        assert copy.contains("correlation=corr-2\n")
+        assert copy.contains("session=session-7\n")
+        assert copy.contains("subject=OrderCreated\n")
+        assert copy.contains("ttl=60000\n")
+        assert copy.contains("property:tenant=string:acme\n")
+        assert copy.contains("property:isVip=bool:1\n")
+        assert copy.contains("property:retries=uint:7\n")
+        assert !copy.contains("x-opt-sequence-number")
+    }
+}
+
+test "resend keeps a binary body unchanged" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 1, binary_bodies: true })
+        defer b.stop()
+        resend(b, 1, sb_core.MessageDraft { message_id: "new", keep_body: true })?
+        b.wait_idle()
+        assert b.copied_message().contains("body_hex=fffe000121\n")
+    }
+}
+
+test "resend of a message that has gone sends nothing" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 3 })
+        defer b.stop()
+        let past_end = try resend(b, 9, sb_core.MessageDraft { body: "x" })
+        assert "$past_end".contains("no longer in the queue")
+        assert b.copies() == 0
+    }
+}
+
+test "resend never sends a later message in place of a missing one" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 3 })
+        defer b.stop()
+        let res = try resend(b, 0, sb_core.MessageDraft { body: "x" })
+        assert "$res".contains("no longer in the queue")
+        assert b.copies() == 0
+    }
+}
+
+test "resend reports a rejected copy" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 1, reject_sends: true })
+        defer b.stop()
+        let res = try resend(b, 1, sb_core.MessageDraft { body: "x" })
+        assert "$res".contains("rejected by broker")
+    }
+}
+
+test "resend from a subscription goes to its topic, authorised separately" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 1, require_tokens: true })
+        defer b.stop()
+        let cfg = broker_config(b)
+        cfg.shared_access_key_name = "Root"
+        cfg.shared_access_key = "secret"
+        live_resend(cfg, "order-events/Subscriptions/billing-sub", "order-events", 1, sb_core.MessageDraft { body: "x" })?
+        b.wait_idle()
+        assert b.copied_message().contains("target=order-events\n")
+    }
+}

@@ -1,0 +1,86 @@
+namespace sb_client
+
+fn peek_all(b: sb_testbroker.Broker, sq: sb_core.SubQueue) -> Vec<sb_core.ServiceBusMessage> needs { AmqpNative } fails { sb_core.SbError } {
+    amqp_peek(broker_config(b), "orders", sq, 0u64, 50u32, "", 5_000u32)?
+}
+
+fn prop(m: sb_core.ServiceBusMessage, key: str) -> str {
+    for p in m.props {
+        if p.key == key { return p.value.clone() }
+    }
+    "(missing)"
+}
+
+test "peek reads dead letters without removing or locking them" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 2 })
+        defer b.stop()
+        let msgs = peek_all(b, .DeadLetter)?
+        assert msgs.len() == 2
+        assert msgs[0].message_id == "msg-1"
+        assert msgs[0].body == "{\"n\":1}"
+        assert msgs[0].body_format == .Text
+        assert msgs[0].dead_letter_reason == "Boom"
+        assert b.dlq_remaining() == 2
+        assert b.dlq_locked() == 0
+    }
+}
+
+test "peek reports the delivery count the broker stores" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 1 })
+        defer b.stop()
+        assert peek_all(b, .DeadLetter)?[0].delivery_count == 10
+        assert peek_all(b, .Active)?[0].delivery_count == 0
+    }
+}
+
+test "peek shows properties that are not strings" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let m = peek_all(b, .DeadLetter)?[0]
+        assert prop(m, "tenant") == "acme"
+        assert prop(m, "isVip") == "true"
+        assert prop(m, "retries") == "7"
+    }
+}
+
+test "peek shows a binary body as Base64" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ binary_bodies: true })
+        defer b.stop()
+        let m = peek_all(b, .DeadLetter)?[0]
+        assert m.body_format == .Binary
+        assert m.body == "//4AASE="
+    }
+}
+
+test "peek describes a body that is an AMQP value" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ list_bodies: true })
+        defer b.stop()
+        let m = peek_all(b, .DeadLetter)?[0]
+        assert m.body_format == .AmqpValue
+        assert m.body.contains("42")
+    }
+}
+
+test "peek keeps a long dead-letter description whole" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ long_descriptions: true })
+        defer b.stop()
+        let m = peek_all(b, .DeadLetter)?[0]
+        assert m.dead_letter_error_description.len() == 1200
+    }
+}
+
+test "peek reads more than two megabytes" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, body_size: 1_000_000 })
+        defer b.stop()
+        let msgs = peek_all(b, .DeadLetter)?
+        assert msgs.len() == 3
+        assert msgs[2].body.len() == 1_000_000
+    }
+}

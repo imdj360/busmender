@@ -11,6 +11,17 @@ pub enum ModalKind {
     None
     Connect
     Send
+    ReplayNewId
+}
+
+/// What the send dialog does when submitted.
+@derive(Copy, Eq, Hash)
+pub enum SendMode {
+    New
+    /// Send a changed copy of an active message, which stays in the queue.
+    ResendCopy
+    /// Send a changed copy of a dead letter and remove the original.
+    ReplayEdit
 }
 
 /// Deferred live-backend action executed by the Runner loop (which holds `Host` / `AmqpNative`).
@@ -20,6 +31,7 @@ pub enum PendingOp {
     RefreshAll
     PeekSelected
     SendDraft
+    ResendCopy
     ReplaySelected
 }
 
@@ -48,6 +60,8 @@ pub enum Msg {
     SetSendBody { text: str }
     SubmitSend
     ReplaySelected
+    ConfirmReplayNewId
+    GenerateReplayId
     PurgeDlq
     Quit
 }
@@ -72,8 +86,14 @@ pub struct AppState {
     send_corr_id: str = ""
     send_content_type: str = "application/json"
     send_body: str = r#"{"orderId":"ORD-9999","total":149.00}"#
-    send_is_replay_edit: bool = false
+    send_mode: SendMode = .New
+    /// The original body is not text, so the copy keeps it instead of `send_body`.
+    send_keep_body: bool = false
+    replay_source_entity: str = ""
     replay_source_seq: u64 = 0
+    replay_source_msg_id: str = ""
+    /// Message ID for an unedited replay; empty keeps the original.
+    replay_new_id: str = ""
     status_text: str = "Connected to demo namespace — Safe Read-Only Mode active"
     status_is_error: bool = false
     proton_version: str = "qpid-proton"
@@ -116,6 +136,13 @@ pub fn AppState.reload_demo_messages(mut s: AppState) {
     s.ensure_selection_valid()
 }
 
+/// Drops messages that belong to a previous entity or namespace. Sequence numbers are only
+/// unique per entity, so acting on a leftover message could hit an unrelated one.
+fn AppState.clear_messages(mut s: AppState) {
+    s.messages = []
+    s.selected_seq = 0
+}
+
 pub fn AppState.ensure_selection_valid(mut s: AppState) {
     let filtered = sb_core.filter_messages(s.messages, s.message_filter)
     for m in filtered {
@@ -144,6 +171,93 @@ pub fn AppState.selected_message(s: AppState) -> Option<sb_core.ServiceBusMessag
     .None
 }
 
+pub fn AppState.duplicate_detection(s: AppState, path: str) -> sb_core.DuplicateDetection {
+    for e in s.entities {
+        if std.text.eq_ignore_ascii_case(e.path, path) { return e.duplicate_detection }
+    }
+    .Unknown
+}
+
+/// True when the target might accept a replayed copy and then discard it because its ID was
+/// already used. Replay deletes the original once the copy is accepted, so that loses the message.
+pub fn AppState.replay_repeats_id(s: AppState, new_id: str) -> bool {
+    if s.duplicate_detection(s.send_entity) == .Off { return false }
+    new_id.is_empty() || new_id == s.replay_source_msg_id
+}
+
+/// True when the send dialog must not be submitted before its message ID changes. A resend keeps
+/// the original, so it is only pointless, not dangerous, and an unchecked target is allowed.
+pub fn AppState.edit_repeats_id(s: AppState) -> bool {
+    match s.send_mode {
+        .New => false
+        .ResendCopy => s.duplicate_detection(s.send_entity) == .On && s.replay_repeats_id(s.send_msg_id)
+        .ReplayEdit => s.replay_repeats_id(s.send_msg_id)
+    }
+}
+
+pub fn AppState.repeated_id_warning(s: AppState) -> str {
+    if s.send_mode == .ResendCopy {
+        return "${s.send_entity} discards messages whose ID it has already seen. A copy with the original ID would not arrive."
+    }
+    match s.duplicate_detection(s.send_entity) {
+        .On => "${s.send_entity} discards messages whose ID it has already seen. Replaying with the original ID could lose this message."
+        _ => "Could not check whether ${s.send_entity} discards repeated message IDs. Replaying with the original ID could lose this message."
+    }
+}
+
+/// What the send dialog currently holds.
+pub fn AppState.edited_draft(s: AppState) -> sb_core.MessageDraft {
+    sb_core.MessageDraft {
+        message_id: s.send_msg_id.clone()
+        correlation_id: s.send_corr_id.clone()
+        content_type: s.send_content_type.clone()
+        body: s.send_body.clone()
+        keep_body: s.send_keep_body
+    }
+}
+
+/// Changes the pending replay makes to the original, or `.None` to copy it as it is.
+pub fn AppState.replay_change(s: AppState) -> Option<sb_core.MessageDraft> {
+    if s.send_mode == .ReplayEdit { return .Some(s.edited_draft()) }
+    if s.replay_new_id.is_empty() { return .None }
+    .Some(sb_core.MessageDraft { message_id: s.replay_new_id.clone(), content_type: "", keep_body: true })
+}
+
+fn AppState.set_replay_source(mut s: AppState, m: sb_core.ServiceBusMessage) {
+    s.send_entity = sb_core.send_target(s.selected_entity)
+    s.replay_source_entity = s.selected_entity.clone()
+    s.replay_source_seq = m.sequence_number
+    s.replay_source_msg_id = m.message_id.clone()
+}
+
+fn AppState.send_in_demo(mut s: AppState) -> u64 fails { sb_core.SbError } {
+    if s.send_mode == .ResendCopy {
+        return s.mem_store.resend(s.replay_source_entity, s.send_entity, s.replay_source_seq, s.edited_draft())?
+    }
+    s.mem_store.send(s.send_entity, s.edited_draft())?
+}
+
+fn AppState.start_replay(mut s: AppState) {
+    s.modal = .None
+    if s.config.mode != .Demo {
+        s.pending_op = .ReplaySelected
+        s.status_text = "Replaying #${s.replay_source_seq} via AMQP 1.0..."
+        s.status_is_error = false
+        return
+    }
+    let new_seq = s.mem_store.replay_dlq(s.replay_source_entity, s.send_entity, s.replay_source_seq, s.replay_change()) catch {
+        e => {
+            s.status_text = "Replay failed: $e"
+            s.status_is_error = true
+            return
+        }
+    }
+    s.reload_demo_entities()
+    s.reload_demo_messages()
+    s.status_text = "Replayed DLQ #${s.replay_source_seq} -> ${s.send_entity} (#$new_seq)"
+    s.status_is_error = false
+}
+
 pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .SelectEntity { path } => {
@@ -154,6 +268,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.status_text = "Peeked ${s.messages.len()} messages from $path (${s.sub_queue.label()})"
                 s.status_is_error = false
             } else {
+                s.clear_messages()
                 s.pending_op = .PeekSelected
                 s.status_text = "Peeking $path..."
             }
@@ -166,6 +281,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.status_text = "Viewing ${s.selected_entity} — ${sq.label()} (${s.messages.len()})"
                 s.status_is_error = false
             } else {
+                s.clear_messages()
                 s.pending_op = .PeekSelected
                 s.status_text = "Peeking ${s.selected_entity} (${sq.label()})..."
             }
@@ -229,6 +345,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ConnectEmulator => {
             s.config = sb_core.ConnectionConfig.emulator("emulator/Config.json")
             s.read_only = false
+            s.entities = []
+            s.clear_messages()
             s.modal = .None
             s.pending_op = .RefreshAll
             s.status_text = "Connecting to Local Service Bus Emulator (localhost:5672)..."
@@ -248,6 +366,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if !s.config.entity_path.is_empty() {
                 s.selected_entity = s.config.entity_path.clone()
             }
+            s.entities = []
+            s.clear_messages()
             s.modal = .None
             s.pending_op = .RefreshAll
             s.status_text = "Connecting to ${s.config.display_target()}..."
@@ -259,12 +379,13 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.status_is_error = true
                 return
             }
-            s.send_entity = s.selected_entity.clone()
+            s.send_entity = sb_core.send_target(s.selected_entity)
             s.send_msg_id = ""
             s.send_corr_id = ""
             s.send_content_type = "application/json"
             s.send_body = r#"{"orderId":"ORD-9901","total":199.00,"currency":"EUR"}"#
-            s.send_is_replay_edit = false
+            s.send_mode = .New
+            s.send_keep_body = false
             s.replay_source_seq = 0
             s.modal = .Send
         }
@@ -275,13 +396,13 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 return
             }
             let .Some(m) = s.selected_message() else { return }
-            s.send_entity = s.selected_entity.clone()
+            s.set_replay_source(m)
             s.send_msg_id = m.message_id.clone()
             s.send_corr_id = m.correlation_id.clone()
             s.send_content_type = m.content_type.clone()
             s.send_body = m.body.clone()
-            s.send_is_replay_edit = s.sub_queue.is_dlq()
-            s.replay_source_seq = m.sequence_number
+            s.send_mode = if s.sub_queue.is_dlq() { .ReplayEdit } else { .ResendCopy }
+            s.send_keep_body = m.body_format != .Text
             s.modal = .Send
         }
         .SetSendEntity { text } => { s.send_entity = text }
@@ -296,39 +417,31 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.modal = .None
                 return
             }
+            if s.edit_repeats_id() {
+                s.status_text = s.repeated_id_warning()
+                s.status_is_error = true
+                return
+            }
+            if s.send_mode == .ReplayEdit {
+                s.start_replay()
+                return
+            }
             if s.config.mode == .Demo {
-                let draft = sb_core.MessageDraft {
-                    message_id: s.send_msg_id.clone()
-                    correlation_id: s.send_corr_id.clone()
-                    content_type: s.send_content_type.clone()
-                    body: s.send_body.clone()
-                }
-                if s.send_is_replay_edit && s.replay_source_seq > 0 {
-                    let new_seq = s.mem_store.replay_dlq(s.send_entity, s.replay_source_seq, .Some(draft)) catch {
-                        e => {
-                            s.status_text = "Replay failed: $e"
-                            s.status_is_error = true
-                            return
-                        }
+                let seq = s.send_in_demo() catch {
+                    e => {
+                        s.status_text = "Send failed: $e"
+                        s.status_is_error = true
+                        return
                     }
-                    s.status_text = "Edited & replayed DLQ #${s.replay_source_seq} -> active #$new_seq"
-                } else {
-                    let seq = s.mem_store.send(s.send_entity, draft) catch {
-                        e => {
-                            s.status_text = "Send failed: $e"
-                            s.status_is_error = true
-                            return
-                        }
-                    }
-                    s.status_text = "Sent message #$seq to ${s.send_entity}"
                 }
+                s.status_text = "Sent message #$seq to ${s.send_entity}"
                 s.status_is_error = false
                 s.modal = .None
                 s.reload_demo_entities()
                 s.reload_demo_messages()
             } else {
                 s.modal = .None
-                s.pending_op = if s.send_is_replay_edit { .ReplaySelected } else { .SendDraft }
+                s.pending_op = if s.send_mode == .ResendCopy { .ResendCopy } else { .SendDraft }
                 s.status_text = "Sending via AMQP 1.0..."
             }
         }
@@ -338,25 +451,33 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.status_is_error = true
                 return
             }
-            if s.selected_seq == 0 || !s.sub_queue.is_dlq() { return }
-            if s.config.mode == .Demo {
-                let new_seq = s.mem_store.replay_dlq(s.selected_entity, s.selected_seq, .None) catch {
-                    e => {
-                        s.status_text = "Replay failed: $e"
-                        s.status_is_error = true
-                        return
-                    }
-                }
-                s.status_text = "Replayed DLQ #${s.selected_seq} -> ${s.selected_entity} (#$new_seq)"
-                s.status_is_error = false
-                s.reload_demo_entities()
-                s.reload_demo_messages()
-            } else {
-                s.send_is_replay_edit = false
-                s.replay_source_seq = s.selected_seq
-                s.pending_op = .ReplaySelected
-                s.status_text = "Replaying #${s.selected_seq} via AMQP 1.0..."
+            if !s.sub_queue.is_dlq() { return }
+            let .Some(m) = s.selected_message() else { return }
+            s.set_replay_source(m)
+            s.send_mode = .New
+            s.replay_new_id = ""
+            if s.replay_repeats_id("") {
+                s.modal = .ReplayNewId
+                return
             }
+            s.start_replay()
+        }
+        .ConfirmReplayNewId => {
+            if s.read_only {
+                s.status_text = "Blocked by Safe Read-Only Mode"
+                s.status_is_error = true
+                s.modal = .None
+                return
+            }
+            let .Some(m) = s.selected_message() else { return }
+            s.replay_new_id = sb_core.replay_message_id(s.replay_source_entity, m, 0)
+            s.start_replay()
+        }
+        .GenerateReplayId => {
+            let .Some(m) = s.selected_message() else { return }
+            s.send_msg_id = sb_core.replay_message_id(s.replay_source_entity, m, std.perf.now_ns())
+            s.status_is_error = false
+            s.status_text = "Generated a new message ID"
         }
         .PurgeDlq => {
             if s.read_only {

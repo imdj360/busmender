@@ -35,6 +35,25 @@ extern service AmqpNative {
         mut err_buf: [u8],
         mut err_len: u32,
     ) -> i32 = "sb_amqp_send"
+    fn resend(
+        host: std.ffi.CStr,
+        port: u16,
+        use_tls: i32,
+        sas_token: std.ffi.CStr,
+        entity_path: std.ffi.CStr,
+        target_path: std.ffi.CStr,
+        target_sas_token: std.ffi.CStr,
+        seq: u64,
+        message_id: std.ffi.CStr,
+        correlation_id: std.ffi.CStr,
+        session_id: std.ffi.CStr,
+        content_type: std.ffi.CStr,
+        body: [u8],
+        keep_body: i32,
+        timeout_ms: u32,
+        mut err_buf: [u8],
+        mut err_len: u32,
+    ) -> i32 = "sb_amqp_resend"
     fn replay_dlq(
         host: std.ffi.CStr,
         port: u16,
@@ -43,6 +62,8 @@ extern service AmqpNative {
         sas_key_name: std.ffi.CStr,
         sas_key_value: std.ffi.CStr,
         entity_path: std.ffi.CStr,
+        target_path: std.ffi.CStr,
+        target_sas_token: std.ffi.CStr,
         target_seq: u64,
         has_override: i32,
         override_message_id: std.ffi.CStr,
@@ -50,6 +71,7 @@ extern service AmqpNative {
         override_session_id: std.ffi.CStr,
         override_content_type: std.ffi.CStr,
         override_body: [u8],
+        override_keep_body: i32,
         override_props_json: std.ffi.CStr,
         timeout_ms: u32,
         mut err_buf: [u8],
@@ -68,6 +90,10 @@ pub fn probe_proton() -> str needs { AmqpNative } {
     }
 }
 
+const PEEK_BUFFER_START: u64 = 2 * 1024 * 1024
+const PEEK_ATTEMPTS: u64 = 4
+const BUFFER_TOO_SMALL: i32 = -2
+
 /// Non-destructively peeks messages from an Azure Service Bus queue, topic subscription,
 /// or dead-letter queue over AMQP 1.0 (`$management` `com.microsoft:peek-message`).
 pub fn amqp_peek(
@@ -79,30 +105,39 @@ pub fn amqp_peek(
     sas_token: str,
     timeout_ms: u32,
 ) -> Vec<sb_core.ServiceBusMessage> needs { AmqpNative } fails { sb_core.SbError } {
-    let buf: Vec<u8> = Vec.filled(2 * 1024 * 1024, 0u8)
-    let out_len: u32 = 0
     let is_dlq: i32 = if sub_queue.is_dlq() { 1 } else { 0 }
     let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
+    let capacity = PEEK_BUFFER_START
 
-    let rc = provide { std.mem.Arena } {
-        let c_host = cstr(cfg.endpoint_host)?
-        let c_sas = cstr(sas_token)?
-        let c_skn = cstr(cfg.shared_access_key_name)?
-        let c_skv = cstr(cfg.shared_access_key)?
-        let c_ent = cstr(entity_path)?
-        AmqpNative.peek(
-            c_host, cfg.port, use_tls,
-            c_sas, c_skn, c_skv, c_ent,
-            is_dlq, from_seq, max_count, timeout_ms,
-            mut buf.items.slice_mut(0, buf.len()), mut out_len,
-        )
-    }
+    // Messages can arrive between attempts, so the size asked for may be too small again.
+    for _attempt in 0..PEEK_ATTEMPTS {
+        let buf: Vec<u8> = Vec.filled(capacity, 0u8)
+        let out_len: u32 = 0
+        let rc = provide { std.mem.Arena } {
+            let c_host = cstr(cfg.endpoint_host)?
+            let c_sas = cstr(sas_token)?
+            let c_skn = cstr(cfg.shared_access_key_name)?
+            let c_skv = cstr(cfg.shared_access_key)?
+            let c_ent = cstr(entity_path)?
+            AmqpNative.peek(
+                c_host, cfg.port, use_tls,
+                c_sas, c_skn, c_skv, c_ent,
+                is_dlq, from_seq, max_count, timeout_ms,
+                mut buf.items.slice_mut(0, buf.len()), mut out_len,
+            )
+        }
+        if rc == BUFFER_TOO_SMALL {
+            capacity = out_len.to_u64() + PEEK_BUFFER_START
+            continue
+        }
 
-    let text = std.text.from_utf8_slice(buf.view_of()[0..out_len.to_u64()]) ?? "invalid UTF-8 from AMQP layer"
-    if rc != 0 {
-        fail sb_core.SbError.Transport { detail: text }
+        let text = std.text.from_utf8_slice(buf.view_of()[0..out_len.to_u64()]) ?? "invalid UTF-8 from AMQP layer"
+        if rc != 0 {
+            fail sb_core.SbError.Transport { detail: text }
+        }
+        return decode_peek_json(text)?
     }
-    decode_peek_json(text)?
+    fail sb_core.SbError.Transport { detail: "messages kept growing while they were read; try again" }
 }
 
 /// Sends a single AMQP 1.0 message to the target entity path.
@@ -144,14 +179,60 @@ pub fn amqp_send(
     }
 }
 
-/// Receives the matching DLQ message, replays it (optionally modified) to the active entity,
-/// and settles the original DLQ delivery as accepted.
+/// Sends a changed copy of active message `seq` of `entity_path` to `target_path`. The original
+/// stays where it is. `target_sas_token` may be empty when `sas_token` already covers the target.
+pub fn amqp_resend(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    target_path: str,
+    seq: u64,
+    change: sb_core.MessageDraft,
+    sas_token: str,
+    target_sas_token: str,
+    timeout_ms: u32,
+) needs { AmqpNative } fails { sb_core.SbError } {
+    let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let err_len: u32 = 0
+    let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
+    let keep_body: i32 = if change.keep_body { 1 } else { 0 }
+    let body_bytes = std.bytes.of_str(change.body)
+
+    let rc = provide { std.mem.Arena } {
+        let c_host = cstr(cfg.endpoint_host)?
+        let c_sas = cstr(sas_token)?
+        let c_ent = cstr(entity_path)?
+        let c_target = cstr(target_path)?
+        let c_target_sas = cstr(target_sas_token)?
+        let c_mid = cstr(change.message_id)?
+        let c_cid = cstr(change.correlation_id)?
+        let c_sid = cstr(change.session_id)?
+        let c_ct = cstr(change.content_type)?
+        AmqpNative.resend(
+            c_host, cfg.port, use_tls, c_sas, c_ent,
+            c_target, c_target_sas, seq,
+            c_mid, c_cid, c_sid, c_ct,
+            body_bytes.view_of(), keep_body, timeout_ms,
+            mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
+        )
+    }
+
+    if rc != 0 {
+        let msg = std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "AMQP resend failed"
+        fail sb_core.SbError.Transport { detail: msg }
+    }
+}
+
+/// Copies a dead-letter message of `entity_path` to `target_path`, then removes the original.
+/// Fields that `modified` leaves empty keep their original values. `target_sas_token` may be
+/// empty when `sas_token` already covers the target.
 pub fn amqp_replay_dlq(
     cfg: sb_core.ConnectionConfig,
     entity_path: str,
+    target_path: str,
     target_seq: u64,
     modified: Option<sb_core.MessageDraft>,
     sas_token: str,
+    target_sas_token: str,
     timeout_ms: u32,
 ) needs { AmqpNative } fails { sb_core.SbError } {
     let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
@@ -160,6 +241,7 @@ pub fn amqp_replay_dlq(
 
     let has_ovr: i32 = if modified.is_some() { 1 } else { 0 }
     let d = modified ?? sb_core.MessageDraft {}
+    let keep_body: i32 = if d.keep_body { 1 } else { 0 }
     let body_bytes = std.bytes.of_str(d.body)
 
     let rc = provide { std.mem.Arena } {
@@ -168,6 +250,8 @@ pub fn amqp_replay_dlq(
         let c_skn = cstr(cfg.shared_access_key_name)?
         let c_skv = cstr(cfg.shared_access_key)?
         let c_ent = cstr(entity_path)?
+        let c_target = cstr(target_path)?
+        let c_target_sas = cstr(target_sas_token)?
         let c_mid = cstr(d.message_id)?
         let c_cid = cstr(d.correlation_id)?
         let c_sid = cstr(d.session_id)?
@@ -176,9 +260,9 @@ pub fn amqp_replay_dlq(
         AmqpNative.replay_dlq(
             c_host, cfg.port, use_tls,
             c_sas, c_skn, c_skv, c_ent,
-            target_seq, has_ovr,
+            c_target, c_target_sas, target_seq, has_ovr,
             c_mid, c_cid, c_sid, c_ct,
-            body_bytes.view_of(), c_props, timeout_ms,
+            body_bytes.view_of(), keep_body, c_props, timeout_ms,
             mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
         )
     }
@@ -213,11 +297,16 @@ pub fn decode_peek_json(raw: str) -> Vec<sb_core.ServiceBusMessage> fails { sb_c
         let sid = mc.str_or("session_id", "") catch { _ => "" }
         let ct = mc.str_or("content_type", "application/json") catch { _ => "application/json" }
         let subj = mc.str_or("subject", "") catch { _ => "" }
-        let dc = (mc.u64_or("delivery_count", 1) catch { _ => 1 }).to_u32()
+        let dc = (mc.u64_or("delivery_count", 0) catch { _ => 0 }).to_u32()
         let enq = mc.str_or("enqueued_time_utc", "") catch { _ => "" }
         let dlq_r = mc.str_or("dead_letter_reason", "") catch { _ => "" }
         let dlq_d = mc.str_or("dead_letter_error_description", "") catch { _ => "" }
         let body = mc.str_or("body", "") catch { _ => "" }
+        let body_format: sb_core.BodyFormat = match (mc.str_or("body_format", "") catch { _ => "" }) {
+            "binary" => .Binary
+            "amqp-value" => .AmqpValue
+            _ => .Text
+        }
 
         let props: Vec<sb_core.MessageProp> = []
         let props_opt = mc.opt_field("props") catch { _ => .None }
@@ -246,6 +335,7 @@ pub fn decode_peek_json(raw: str) -> Vec<sb_core.ServiceBusMessage> fails { sb_c
             dead_letter_reason: dlq_r
             dead_letter_error_description: dlq_d
             body
+            body_format
             props
         })
     }

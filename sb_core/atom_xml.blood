@@ -22,6 +22,7 @@ pub fn parse_atom_entities(
     let dlq_count: u64 = 0
     let scheduled_count: u64 = 0
     let requires_session: bool = false
+    let duplicate_detection: DuplicateDetection = .Unknown
     let max_size_mb: u64 = 1024
 
     loop {
@@ -43,6 +44,7 @@ pub fn parse_atom_entities(
                             dlq_count = 0
                             scheduled_count = 0
                             requires_session = false
+                            duplicate_detection = .Unknown
                             max_size_mb = 1024
                         } else if in_entry {
                             cur_tag = name
@@ -77,6 +79,7 @@ pub fn parse_atom_entities(
                                     dlq_count
                                     scheduled_count
                                     requires_session
+                                    duplicate_detection
                                     max_size_mb
                                 })
                             }
@@ -91,6 +94,7 @@ pub fn parse_atom_entities(
                                 "DeadLetterMessageCount" => dlq_count = std.num.parse_u64(val) ?? 0
                                 "ScheduledMessageCount" => scheduled_count = std.num.parse_u64(val) ?? 0
                                 "RequiresSession" => requires_session = std.text.eq_ignore_ascii_case(val, "true")
+                                "RequiresDuplicateDetection" => duplicate_detection = parse_duplicate_detection(val)
                                 "MaxSizeInMegabytes" => max_size_mb = std.num.parse_u64(val) ?? 1024
                                 _ => ()
                             }
@@ -105,6 +109,12 @@ pub fn parse_atom_entities(
     }
 
     results
+}
+
+priv fn parse_duplicate_detection(val: str) -> DuplicateDetection {
+    if std.text.eq_ignore_ascii_case(val, "true") { return .On }
+    if std.text.eq_ignore_ascii_case(val, "false") { return .Off }
+    .Unknown
 }
 
 priv fn local_name_str(bytes: [u8]) -> str {

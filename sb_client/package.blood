@@ -5,10 +5,14 @@ Package {
         Dep { name: "sb_core" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
+    test_deps: [
+        Dep { name: "sb_testbroker", allow_ffi: true }
+    ]
     ffi: Ffi {
         symbols: [
             "sb_amqp_peek",
             "sb_amqp_send",
+            "sb_amqp_resend",
             "sb_amqp_replay_dlq",
             "sb_amqp_probe",
         ]

@@ -1,0 +1,80 @@
+namespace sb_app
+
+fn active_state(entity: str, body_format: sb_core.BodyFormat) -> AppState {
+    let s = live_state(1u16, entity)
+    s.sub_queue = .Active
+    s.messages = [sb_core.ServiceBusMessage { sequence_number: 7, message_id: "msg-7", body: "original", body_format }]
+    s.selected_seq = 7
+    s
+}
+
+test "editing an active message sends a copy of the original, not a new message" {
+    let s = active_state("orders", .Text)
+    send_msg(mut s, .OpenEditResend)
+    assert s.send_mode == .ResendCopy
+    send_msg(mut s, .SetSendBody { text: "fixed" })
+    send_msg(mut s, .SubmitSend)
+    assert s.modal == .None
+    assert s.pending_op == .ResendCopy
+    assert s.replay_source_seq == 7
+    assert s.edited_draft().body == "fixed"
+    assert !s.edited_draft().keep_body
+}
+
+test "demo resend keeps subject, session and properties" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), false, "test")
+    send_msg(mut s, .SelectEntity { path: "payments" })
+    send_msg(mut s, .SelectSubQueue { sq: .Active })
+    send_msg(mut s, .OpenEditResend)
+    send_msg(mut s, .SetSendMsgId { text: "new-id" })
+    send_msg(mut s, .SetSendBody { text: "fixed" })
+    send_msg(mut s, .SubmitSend)
+    assert !s.status_is_error
+    let active = s.mem_store.peek("payments", .Active, 0, 50)?
+    assert active.len() == 2
+    assert active[1].body == "fixed"
+    assert active[1].subject == "PaymentCaptured"
+    assert active[1].session_id == "acct-402"
+    assert active[1].props == active[0].props
+}
+
+test "editing a message that is not text keeps its body" {
+    let s = active_state("orders", .Binary)
+    send_msg(mut s, .OpenEditResend)
+    assert s.edited_draft().keep_body
+    s.sub_queue = .DeadLetter
+    s.messages[0].body_format = .AmqpValue
+    send_msg(mut s, .OpenEditResend)
+    let .Some(change) = s.replay_change() else { assert false; return }
+    assert change.keep_body
+
+    send_msg(mut s, .OpenSendModal)
+    assert !s.edited_draft().keep_body
+}
+
+test "resending needs a new ID when the target would discard the copy" {
+    let s = active_state("dedup", .Text)
+    send_msg(mut s, .OpenEditResend)
+    send_msg(mut s, .SubmitSend)
+    assert s.pending_op == .None
+    assert s.modal == .Send
+    assert s.status_is_error
+    send_msg(mut s, .GenerateReplayId)
+    send_msg(mut s, .SubmitSend)
+    assert s.pending_op == .ResendCopy
+}
+
+test "resending keeps the ID when the target could not be checked, since the original stays" {
+    let s = active_state("not-listed", .Text)
+    send_msg(mut s, .OpenEditResend)
+    send_msg(mut s, .SubmitSend)
+    assert s.pending_op == .ResendCopy
+}
+
+test "read-only mode blocks a resend" {
+    let s = active_state("orders", .Text)
+    send_msg(mut s, .OpenEditResend)
+    s.read_only = true
+    send_msg(mut s, .SubmitSend)
+    assert s.pending_op == .None
+}

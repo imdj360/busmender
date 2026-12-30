@@ -64,6 +64,15 @@ test "parses local Service Bus Emulator Config.json" {
     assert entities[3].path == "order-events/Subscriptions/billing-sub"
 }
 
+test "reads duplicate detection from the emulator config" {
+    let entities = parse_emulator_config(r#"{"UserConfig":{"Namespaces":[{
+        "Queues":[{"Name":"on","Properties":{"RequiresDuplicateDetection":true}},{"Name":"default","Properties":{}}],
+        "Topics":[{"Name":"topic-on","Properties":{"RequiresDuplicateDetection":true}}]}]}}"#)?
+    assert entities[0].duplicate_detection == .On
+    assert entities[1].duplicate_detection == .Off
+    assert entities[2].duplicate_detection == .On
+}
+
 test "lists cloud entities via HTTP Atom feed using Client.Stub" {
     let q_xml = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>orders</title><content><QueueDescription><CountDetails><ActiveMessageCount>5</ActiveMessageCount><DeadLetterMessageCount>2</DeadLetterMessageCount></CountDetails></QueueDescription></content></entry></feed>"#
     let t_xml = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>events</title><content><TopicDescription/></content></entry></feed>"#
