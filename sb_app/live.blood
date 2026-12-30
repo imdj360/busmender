@@ -26,6 +26,12 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         s.write_running = true
         return .Some(.Write { write })
     }
+    if s.pending_purge is .Some(p) {
+        let batch = p.clone()
+        s.pending_purge = .None
+        s.write_running = true
+        return .Some(.Purge { batch })
+    }
     if s.pending_read == .None || s.reads_running >= MAX_READS { return .None }
     s.last_read_id += 1
     let more = s.pending_read == .More && !s.messages.is_empty()
@@ -60,6 +66,7 @@ pub fn AppState.is_working(s: AppState) -> bool {
 pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult) {
     match result {
         .Read { result: read } => s.apply_read(read)
+        .Purge { batch, report } => s.apply_purge(batch, report)
         .Write { write, error, report } => s.apply_write(write, error, report)
     }
 }
@@ -180,6 +187,7 @@ pub fn AppState.leave_view(mut s: AppState) {
 
 pub fn AppState.leave_namespace(mut s: AppState) {
     s.stop_group()
+    s.stop_purge()
     s.stop_connecting()
     s.leave_view()
     s.namespace_id += 1

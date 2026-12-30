@@ -227,6 +227,15 @@ pub struct ReplayReport {
     stopped: str = ""
 }
 
+/// How deleting dead letters went.
+@derive(std.Default)
+pub struct PurgeReport {
+    /// Deletions that were confirmed.
+    removed: u32 = 0
+    /// Why it ended early; empty when it did not.
+    stopped: str = ""
+}
+
 /// Structured errors returned by Service Bus operations and parsers.
 @derive(Eq, Show)
 pub enum SbError {

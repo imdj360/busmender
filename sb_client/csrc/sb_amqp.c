@@ -1718,3 +1718,125 @@ int32_t sb_amqp_replay_many(
     if (rc != 0) return write_err(err_buf, err_cap, err_len, detail);
     return write_buf_len(err_buf, err_cap, err_len, detail, strlen(detail));
 }
+
+enum { SB_PURGE_CREDIT = 100 };
+
+typedef struct {
+    pn_link_t *rx;
+    uint32_t max;
+    uint32_t granted;  // Messages the broker may send in all. Never above `max`, so none is locked in vain.
+    uint32_t accepted;
+    uint32_t removed;  // Accepted messages whose deletion the broker confirmed.
+    int64_t item_ms;
+    int64_t last_progress_ms;
+    bool draining;
+} sb_purge;
+
+static void sb_purge_progress(sb_amqp_ctx *ctx, sb_purge *p) {
+    p->last_progress_ms = now_ms();
+    if (!p->draining) ctx->deadline_ms = p->last_progress_ms + p->item_ms;
+}
+
+static void sb_purge_on_event(sb_amqp_ctx *ctx, sb_purge *p, pn_event_t *ev) {
+    pn_event_type_t et = pn_event_type(ev);
+    if (et == PN_LINK_REMOTE_OPEN && pn_event_link(ev) == p->rx) sb_purge_progress(ctx, p);
+    if (et != PN_DELIVERY || pn_event_link(ev) != p->rx) return;
+
+    pn_delivery_t *dlv = pn_event_delivery(ev);
+    if (pn_delivery_updated(dlv)) {
+        uint64_t state = pn_delivery_remote_state(dlv);
+        if (state == PN_ACCEPTED || (state == 0 && pn_delivery_settled(dlv))) {
+            pn_delivery_settle(dlv);
+            p->removed++;
+            sb_purge_progress(ctx, p);
+        } else if (state != 0) {
+            ctx->failed = true;
+            snprintf(ctx->err, sizeof(ctx->err), "the broker refused to delete a message");
+            return;
+        }
+    }
+    pn_delivery_t *d;
+    while ((d = pn_link_current(p->rx)) != NULL && !pn_delivery_partial(d)) {
+        pn_delivery_update(d, PN_ACCEPTED);
+        pn_link_advance(p->rx);
+        p->accepted++;
+        if (!p->draining && p->granted < p->max) {
+            pn_link_flow(p->rx, 1);
+            p->granted++;
+        }
+        sb_purge_progress(ctx, p);
+    }
+}
+
+// Returns false once every message is deleted, or none has arrived for a while and the broker has
+// stopped sending.
+static bool sb_purge_step(sb_amqp_ctx *ctx, sb_purge *p) {
+    if (p->removed == p->max) return false;
+    if (p->accepted > p->removed || p->last_progress_ms == 0) return true;
+    if (p->draining) return pn_link_credit(p->rx) > 0;
+    if (now_ms() - p->last_progress_ms > p->item_ms / 4) {
+        pn_link_drain(p->rx, 0);
+        p->draining = true;
+        ctx->deadline_ms = now_ms() + SB_DRAIN_WAIT_MS;
+    }
+    return true;
+}
+
+int32_t sb_amqp_purge_dlq(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path,
+    uint32_t max_count, uint32_t timeout_ms, uint32_t *removed,
+    uint8_t *err_buf, size_t err_cap, uint32_t *err_len
+) {
+    if (!host || !entity_path || max_count == 0 || !removed || !err_buf || !err_len) {
+        return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_purge_dlq");
+    }
+    *removed = 0;
+    sb_amqp_ctx ctx;
+    char err[900] = "";
+    if (sb_ctx_open(&ctx, host, port, use_tls, timeout_ms, err, sizeof(err)) != 0) {
+        return write_err(err_buf, err_cap, err_len, err);
+    }
+    pn_session_t *ssn = pn_session(ctx.driver.connection);
+    pn_session_open(ssn);
+    if (sb_cbs_auth(&ctx, ssn, "entity", host, entity_path, sas_token) != 0) {
+        int32_t rc = write_err(err_buf, err_cap, err_len, ctx.err);
+        sb_ctx_close(&ctx);
+        return rc;
+    }
+
+    sb_purge p = { .max = max_count, .item_ms = timeout_ms > 0 ? timeout_ms : 10000 };
+    p.granted = max_count < SB_PURGE_CREDIT ? max_count : SB_PURGE_CREDIT;
+    char dlq_addr[512];
+    snprintf(dlq_addr, sizeof(dlq_addr), "%s/$DeadLetterQueue", entity_path);
+    p.rx = pn_receiver(ssn, "purge-rx");
+    pn_terminus_set_address(pn_link_source(p.rx), dlq_addr);
+    // With settle-mode "second" the broker confirms each deletion.
+    pn_link_set_rcv_settle_mode(p.rx, PN_RCV_SECOND);
+    pn_link_flow(p.rx, (int)p.granted);
+    pn_link_open(p.rx);
+
+    while (!ctx.failed) {
+        pn_event_t *ev;
+        while (!ctx.failed && (ev = pn_connection_driver_next_event(&ctx.driver)) != NULL) {
+            if (!sb_check_remote_error(&ctx, ev)) sb_purge_on_event(&ctx, &p, ev);
+        }
+        if (ctx.failed || !sb_purge_step(&ctx, &p)) break;
+        sb_ctx_pump(&ctx);
+    }
+
+    uint32_t unconfirmed = p.accepted - p.removed;
+    // A broker that ignores the request to stop sending has nothing left to send either.
+    bool drained_late = p.draining && unconfirmed == 0 && now_ms() >= ctx.deadline_ms;
+    bool failed = ctx.failed && !drained_late;
+    if (unconfirmed > 0) {
+        snprintf(err, sizeof(err), "the broker did not confirm the deletion of %u more (%s)", (unsigned)unconfirmed, ctx.err);
+    } else if (failed) {
+        snprintf(err, sizeof(err), "%s", ctx.err);
+    }
+    *removed = p.removed;
+    sb_ctx_close(&ctx);
+    if (failed) return write_err(err_buf, err_cap, err_len, err);
+    *err_len = 0;
+    err_buf[0] = '\0';
+    return 0;
+}

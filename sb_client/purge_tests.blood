@@ -1,0 +1,73 @@
+namespace sb_client
+
+fn purge(b: sb_testbroker.Broker, max: u32) -> sb_core.PurgeReport needs { AmqpNative, sb_testbroker.MockBrokerNative } fails { sb_core.SbError } {
+    let report = amqp_purge_dlq(broker_config(b), "orders", max, "", 1_000u32)?
+    b.wait_idle()
+    report
+}
+
+test "a purge deletes every dead letter and sends nothing" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 730, active_messages: 5 })
+        defer b.stop()
+        let r = purge(b, 1000)?
+        assert r.removed == 730
+        assert r.stopped == ""
+        assert b.dlq_remaining() == 0
+        assert b.copies() == 0
+    }
+}
+
+test "a purge stops at its limit and locks nothing else" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 300, slow_releases: true })
+        defer b.stop()
+        let r = purge(b, 130)?
+        assert r.removed == 130
+        assert r.stopped == ""
+        assert b.dlq_remaining() == 170
+        assert b.dlq_locked() == 0
+    }
+}
+
+test "purging an empty queue deletes nothing" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer b.stop()
+        let r = purge(b, 100)?
+        assert r.removed == 0 && r.stopped == ""
+    }
+}
+
+test "a purge counts only confirmed deletions" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, ignore_completion: true })
+        defer b.stop()
+        let r = purge(b, 100)?
+        assert r.removed == 0
+        assert r.stopped.contains("did not confirm")
+    }
+}
+
+test "a purge authorises the entity" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 2, require_tokens: true })
+        defer b.stop()
+        let r = purge(b, 100)?
+        assert r.removed == 0 && r.stopped != ""
+        assert b.dlq_remaining() == 2
+        let cfg = broker_config(b)
+        cfg.shared_access_key_name = "Root"
+        cfg.shared_access_key = "secret"
+        let allowed = live_purge_dlq(cfg, "/orders/", 100)?
+        assert allowed.removed == 2 && allowed.stopped == ""
+    }
+}
+
+test "a purge that cannot connect deletes nothing" {
+    provide { AmqpNative } {
+        let cfg = sb_core.ConnectionConfig { mode: .Emulator, endpoint_host: "127.0.0.1", port: 1u16, use_tls: false }
+        let r = amqp_purge_dlq(cfg, "orders", 100, "", 1_000u32)?
+        assert r.removed == 0 && r.stopped != ""
+    }
+}

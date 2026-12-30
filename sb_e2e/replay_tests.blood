@@ -134,3 +134,21 @@ test "a whole group is replayed to a queue that detects duplicates" {
         assert b.dlq_remaining() == 0
     }
 }
+
+test "a purge empties a large dead-letter queue" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 510 })
+        defer b.stop()
+        let s = live_state(b.port, "orders")
+        send_msg(mut s, .PurgeDlq)
+        send_msg(mut s, .SetPurgeName { text: "orders" })
+        send_msg(mut s, .ConfirmPurge)
+        run_pending(mut s)
+        assert s.purge.running
+        run_pending(mut s)
+        assert s.status_text == "Deleted 510 dead letters from orders"
+        assert b.dlq_remaining() == 0 && b.copies() == 0
+        run_pending(mut s)
+        assert s.messages.is_empty()
+    }
+}

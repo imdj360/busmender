@@ -1,0 +1,119 @@
+namespace sb_app
+
+/// Dead letters deleted over one connection. A batch cannot be interrupted.
+const PURGE_BATCH: u32 = 500
+
+/// Deletes every dead letter of one entity.
+@derive(std.Default)
+pub struct Purge {
+    entity: str = ""
+    /// What the user typed to confirm; must equal `entity`.
+    typed: str = ""
+    removed: u64 = 0
+    running: bool = false
+    stopping: bool = false
+}
+
+pub fn Purge.is_confirmed(p: Purge) -> bool {
+    !p.entity.is_empty() && p.typed.trim() == p.entity
+}
+
+/// Fixes which entity to purge and opens the dialog that asks for its name.
+fn AppState.ask_purge(mut s: AppState) {
+    if s.read_only {
+        s.block_purge("Blocked by Safe Read-Only Mode")
+        return
+    }
+    if !s.sub_queue.is_dlq() || s.selected_entity.is_empty() || s.write_must_wait() { return }
+    if s.selected_entity_info() is .Some(e) && e.kind == .Topic {
+        s.block_purge("A topic holds no messages; purge its subscriptions instead")
+        return
+    }
+    s.purge = Purge { entity: s.selected_entity.clone() }
+    s.modal = .Purge
+}
+
+fn AppState.start_purge(mut s: AppState) {
+    if s.read_only {
+        s.modal = .None
+        s.block_purge("Blocked by Safe Read-Only Mode")
+        return
+    }
+    if !s.purge.is_confirmed() || s.write_must_wait() { return }
+    s.modal = .None
+    s.purge.running = true
+    if s.config.mode != .Demo {
+        s.purge_next_batch()
+        return
+    }
+    let error = try {
+        s.purge.removed = s.mem_store.purge_dlq(s.purge.entity, 0u32)?.to_u64()
+        ""
+    } catch { e => "$e" }
+    s.reload_demo_entities()
+    s.reload_demo_messages()
+    s.end_purge(!error.is_empty(), error)
+}
+
+priv fn AppState.block_purge(mut s: AppState, why: str) {
+    s.status_text = why.clone()
+    s.status_is_error = true
+}
+
+priv fn AppState.purge_next_batch(mut s: AppState) {
+    s.pending_purge = .Some(sb_client.PurgeBatch { config: s.config.clone(), entity: s.purge.entity.clone(), max: PURGE_BATCH })
+    s.status_text = "Deleting dead letters from ${s.purge.entity}, ${s.purge.removed} so far..."
+    s.status_is_error = false
+}
+
+/// Starts no other batch. One that is already running is finished first.
+fn AppState.stop_purge(mut s: AppState) {
+    if !s.purge.running { return }
+    if s.pending_purge is .Some(p) {
+        let batch = p.clone()
+        s.pending_purge = .None
+        s.end_purge(true, "")
+        s.refresh_purged(batch)
+        return
+    }
+    s.purge.stopping = true
+    s.status_text = "Stopping once the current batch is finished..."
+    s.status_is_error = false
+}
+
+fn AppState.apply_purge(mut s: AppState, batch: sb_client.PurgeBatch, report: sb_core.PurgeReport) {
+    s.write_running = false
+    s.purge.removed += report.removed.to_u64()
+    if !report.stopped.is_empty() {
+        s.end_purge(true, report.stopped)
+    } else if report.removed < batch.max {
+        s.end_purge(false, "")
+    } else if s.purge.stopping {
+        s.end_purge(true, "")
+    } else {
+        s.purge_next_batch()
+        return
+    }
+    s.refresh_purged(batch)
+}
+
+/// Reports how the purge went. `error` is why it could not go on, if anything.
+priv fn AppState.end_purge(mut s: AppState, stopped: bool, error: str) {
+    let p = std.mem.take(mut s.purge)
+    let what = if p.removed == 1 { "1 dead letter" } else { "${p.removed} dead letters" }
+    let text = "Deleted $what from ${p.entity}"
+    if stopped {
+        text = "$text, then stopped"
+    } else if p.removed == 0 {
+        text = "${p.entity} has no dead letters to delete"
+    }
+    s.status_text = if error.is_empty() { text } else { "$text: $error" }
+    s.status_is_error = !error.is_empty()
+}
+
+priv fn AppState.refresh_purged(mut s: AppState, batch: sb_client.PurgeBatch) {
+    if batch.config != s.config { return }
+    if s.config.mode == .AzureCloud { s.pending_recount = [batch.entity.clone()] }
+    s.request_read(.Peek)
+    s.read_keeps_status = true
+}

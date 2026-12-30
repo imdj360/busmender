@@ -19,6 +19,9 @@ pub service ServiceBusWrite {
     fn replay_dlq(entity_path: str, target_path: str, seq: u64, change: Option<MessageDraft>) fails { SbError }
     /// Replays several dead letters in the order of the queue, each confirmed before the next.
     fn replay_many(entity_path: str, target_path: str, items: Vec<ReplayItem>) -> ReplayReport fails { SbError }
+    /// Permanently deletes up to `max_count` dead letters. Fewer without a reason in the report
+    /// means that no more were available.
+    fn purge_dlq(entity_path: str, max_count: u32) -> PurgeReport fails { SbError }
 }
 
 /// Pure read-only helper: guaranteed at compile time never to mutate queues.

@@ -13,6 +13,7 @@ pub enum ModalKind {
     Send
     ReplayNewId
     ReplayGroup
+    Purge
 }
 
 /// What the send dialog does when submitted.
@@ -66,7 +67,11 @@ pub enum Msg {
     ExportReason { reason: str }
     ExportSelected
     GenerateReplayId
+    /// Asks whether to delete all dead letters of the selected entity.
     PurgeDlq
+    SetPurgeName { text: str }
+    ConfirmPurge
+    StopPurge
     Quit
 }
 
@@ -85,6 +90,8 @@ pub struct AppState {
     has_more: bool = false
     /// The group being replayed, or shown in the dialog that asks whether to.
     group: GroupReplay = GroupReplay {}
+    /// The purge that is running, or shown in the dialog that asks whether to.
+    purge: Purge = Purge {}
     inspector_tab: InspectorTab = .Body
     pretty_json: bool = true
     read_only: bool = true
@@ -125,6 +132,7 @@ pub struct AppState {
     pending_read: LiveRead = .None
     pending_recount: Vec<str> = []
     pending_write: Option<sb_client.LiveWrite> = .None
+    pending_purge: Option<sb_client.PurgeBatch> = .None
     reads_running: u32 = 0
     write_running: bool = false
     last_read_id: u64 = 0
@@ -270,7 +278,7 @@ pub fn AppState.lacks_session_id(s: AppState) -> bool {
 }
 
 pub fn AppState.can_write(s: AppState) -> bool {
-    !s.read_only && !s.write_running && s.pending_write is .None
+    !s.read_only && !s.write_is_busy()
 }
 
 pub fn AppState.access_label(s: AppState) -> str {
@@ -315,10 +323,14 @@ fn AppState.send_in_demo(mut s: AppState) -> u64 fails { sb_core.SbError } {
     s.mem_store.send(s.send_entity, s.edited_draft())?
 }
 
-/// Reports and returns true while an earlier send or replay is unfinished.
+fn AppState.write_is_busy(s: AppState) -> bool {
+    s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_)
+}
+
+/// Reports and returns true while an earlier send, replay or purge is unfinished.
 fn AppState.write_must_wait(mut s: AppState) -> bool {
-    if s.pending_write is .None && !s.write_running { return false }
-    s.status_text = "The previous send or replay has not finished yet"
+    if !s.write_is_busy() { return false }
+    s.status_text = "The previous send, replay or purge has not finished yet"
     s.status_is_error = true
     true
 }
@@ -413,6 +425,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.read_only = !s.read_only
             if s.read_only {
                 s.stop_group()
+                s.stop_purge()
                 s.status_text = "Safe Read-Only Mode ENABLED — write actions locked"
             } else {
                 s.status_text = "Write Mode unlocked — Send, Replay & Purge enabled"
@@ -603,29 +616,10 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ExportSelected => {
             if s.selected_message() is .Some(m) { s.request_export([m.clone()]) }
         }
-        .PurgeDlq => {
-            if s.read_only {
-                s.status_text = "Blocked by Safe Read-Only Mode"
-                s.status_is_error = true
-                return
-            }
-            if s.config.mode == .Demo {
-                let removed = s.mem_store.purge_dlq(s.selected_entity, 0u32) catch {
-                    e => {
-                        s.status_text = "Purge failed: $e"
-                        s.status_is_error = true
-                        return
-                    }
-                }
-                s.status_text = "Purged $removed dead-letter messages from ${s.selected_entity}"
-                s.status_is_error = false
-                s.reload_demo_entities()
-                s.reload_demo_messages()
-            } else {
-                s.status_text = "Purge DLQ is currently Demo-only; use Replay for live queues"
-                s.status_is_error = false
-            }
-        }
+        .PurgeDlq => { s.ask_purge() }
+        .SetPurgeName { text } => { s.purge.typed = text }
+        .ConfirmPurge => { s.start_purge() }
+        .StopPurge => { s.stop_purge() }
         .Quit => {
             cmds.quit()
         }

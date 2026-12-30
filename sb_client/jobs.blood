@@ -53,12 +53,22 @@ pub struct ReadResult {
     error: str = ""
 }
 
+/// Deletes up to `max` dead letters of `entity`.
+@derive(Eq)
+pub struct PurgeBatch {
+    config: sb_core.ConnectionConfig
+    entity: str
+    max: u32
+}
+
 pub enum LiveJob {
+    Purge { batch: PurgeBatch }
     Read { request: ReadRequest }
     Write { write: LiveWrite }
 }
 
 pub enum LiveResult {
+    Purge { batch: PurgeBatch, report: sb_core.PurgeReport }
     Read { result: ReadResult }
     /// `error` is empty when the write succeeded. `report` is only about `write.items`.
     Write { write: LiveWrite, error: str, report: sb_core.ReplayReport }
@@ -70,6 +80,14 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
         .Read { request } => {
             provide { BrokerRead(request.config.clone()) } {
                 .Read { result: run_read(request) }
+            }
+        }
+        .Purge { batch } => {
+            provide { BrokerWrite(batch.config.clone()) } {
+                let report = sb_core.ServiceBusWrite.purge_dlq(batch.entity, batch.max) catch {
+                    e => sb_core.PurgeReport { stopped: "$e" }
+                }
+                .Purge { batch: batch.clone(), report }
             }
         }
         .Write { write } => {

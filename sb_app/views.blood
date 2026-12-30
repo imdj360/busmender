@@ -22,6 +22,7 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             .Send => draw_send_modal(s, mut v)
             .ReplayNewId => draw_replay_id_modal(s, mut v)
             .ReplayGroup => draw_replay_group_modal(s, mut v)
+            .Purge => draw_purge_modal(s, mut v)
             .None => ()
         }
     }
@@ -520,7 +521,7 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>) {
                 v.button_styled("btn_replay", replay_label, btn_primary_style(mut v, unlocked), .ReplaySelected)
                 v.button_styled("btn_edit_resend", "Edit & Resend", edit_st, .OpenEditResend)
                 v.spacer("ia_sp", .Fill, .Hug)
-                v.button_styled("btn_purge", "Purge DLQ", btn_danger_style(mut v, unlocked), .PurgeDlq)
+                v.button_styled("btn_purge", "Purge DLQ…", btn_danger_style(mut v, unlocked), .PurgeDlq)
             } else {
                 v.button_styled("btn_clone_send", "Edit & Resend", btn_primary_style(mut v, unlocked), .OpenEditResend)
                 v.spacer("ia_sp2", .Fill, .Hug)
@@ -561,6 +562,9 @@ priv fn draw_status_bar(s: AppState, mut v: ui.View<Msg>) {
         v.text("st_msg", s.status_text, status_st)
         if s.group.running {
             v.button_styled("st_stop", if s.group.stopping { "Stopping…" } else { "Stop" }, small_button_style(mut v, !s.group.stopping), .StopGroupReplay)
+        }
+        if s.purge.running {
+            v.button_styled("st_stop_purge", if s.purge.stopping { "Stopping…" } else { "Stop" }, small_button_style(mut v, !s.purge.stopping), .StopPurge)
         }
         v.spacer("st_sp", .Fill, .Hug)
         v.text("st_cap", "${s.access_label()}  •", meta_st)
@@ -741,6 +745,44 @@ priv fn draw_replay_group_modal(s: AppState, mut v: ui.View<Msg>) {
                 v.spacer("rgr_sp", .Fill, .Hug)
                 v.button_styled("rgr_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
                 v.button_styled("rgr_go", "Replay $count", btn_primary_style(mut v, s.can_write()), .ConfirmReplayGroup)
+            }
+        }
+    }
+}
+
+priv fn draw_purge_modal(s: AppState, mut v: ui.View<Msg>) {
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000, 0.65))
+        overlay: true
+        blocks_input: true
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_pane())
+        border: .Some(col_border_strong())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.45
+    })
+    let title_st = text_style(mut v, col_text(), font_bold(15.0))
+    let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
+    let warn_st = text_style(mut v, col_amber(), font_regular(12.0))
+
+    v.col("prg_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("prg_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("prg_title", "Permanently delete all dead letters of ${s.purge.entity}?", title_st)
+            v.col("prg_warn", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>
+                v.text("prg_warn_all", "This includes messages that are not loaded or are hidden by the filter, and any that arrive meanwhile.", warn_st)
+                v.text("prg_warn_undo", "It cannot be undone. Export the messages first if you may need them.", warn_st)
+            }
+            v.text("prg_ask", "Type ${s.purge.entity} to confirm:", sub_st)
+            v.field("prg_name", s.purge.entity, s.purge.typed, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetPurgeName { text } })
+            v.row("prg_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("prg_sp", .Fill, .Hug)
+                v.button_styled("prg_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
+                v.button_styled("prg_go", "Delete All", btn_danger_style(mut v, s.can_write() && s.purge.is_confirmed()), .ConfirmPurge)
             }
         }
     }

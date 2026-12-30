@@ -1,6 +1,6 @@
 # Blood SBX
 
-A native Azure Service Bus explorer for macOS, written in [Blood](https://github.com/anomalyco/blood).
+Find out why your Service Bus messages failed, and replay them safely. Blood SBX is a native Mac app, a command line and an MCP server for AI assistants, built from scratch in [Blood](https://github.com/anomalyco/blood) with a small C layer for AMQP.
 
 ![Blood SBX showing a dead-lettered order and the reason it failed](docs/screenshot.png)
 
@@ -74,12 +74,12 @@ You choose the namespace when you add the server, and the assistant cannot switc
 - **Edit and resend** a copy of an active message. The original stays where it is.
 - **Replay** a dead letter, edited or unchanged. The original is removed only after the broker has accepted the copy.
 - **Replay a group**: all loaded dead letters with the same reason, in batches of 20. You can stop between batches. Refused messages are skipped and listed, and the replay stops if it is unclear whether a copy arrived.
+- **Purge** a dead-letter queue. You type its name to confirm, and it cannot be undone. Messages are deleted in batches of 500 and counted once the broker confirms them, and you can stop between batches.
 
 Replay has one trap that is easy to miss. A queue with duplicate detection accepts a message whose ID it has already seen, then silently drops it. Replaying with the original ID would then delete the dead letter and deliver nothing. Blood SBX asks for a new ID when the target has duplicate detection, or when it cannot tell. A group replay gives every copy a new ID in those cases.
 
 ## What isn't built yet
 
-- Purging a live dead-letter queue (demo mode only)
 - Replaying a message that is not among the first 500 dead letters
 - Microsoft Entra sign-in
 - Windows and Linux builds, and a ready-made download
@@ -104,7 +104,7 @@ Add a call that sends a message to that function, and it no longer compiles. Pac
 
 ## What Blood made harder
 
-**There is no AMQP library.** The AMQP layer is about 1,700 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
+**There is no AMQP library.** The AMQP layer is about 1,800 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
 
 **C calls cannot be interrupted.** Network calls run on worker threads, so a slow broker does not freeze the window. But Blood can only cancel its own code, not a C call that is waiting for the network. If you quit while a send or replay is running, the app finishes it first; a waiting read is simply abandoned.
 

@@ -1,0 +1,159 @@
+namespace sb_app
+
+fn purge_state() -> AppState {
+    let s = live_state(1u16, "orders")
+    s.sub_queue = .DeadLetter
+    s
+}
+
+fn AppState.confirm_purge(mut s: AppState, typed: str) {
+    send_msg(mut s, .PurgeDlq)
+    assert s.modal == .Purge
+    send_msg(mut s, .SetPurgeName { text: typed.clone() })
+    send_msg(mut s, .ConfirmPurge)
+}
+
+fn AppState.take_batch(mut s: AppState) -> sb_client.PurgeBatch {
+    if s.take_live_job() is .Some(.Purge { batch }) { return batch.clone() }
+    assert false
+    sb_client.PurgeBatch { config: s.config.clone(), entity: "", max: 0 }
+}
+
+fn AppState.finish_purge(mut s: AppState, batch: sb_client.PurgeBatch, removed: u32, stopped: str) {
+    s.apply_live_result(.Purge { batch: batch.clone(), report: .{ removed, stopped: stopped.clone() } })
+}
+
+test "a purge starts only once the name is typed" {
+    for typed in ["", "order", "ORDERS", "payments"] {
+        let s = purge_state()
+        s.confirm_purge(typed)
+        assert s.modal == .Purge
+        assert s.take_live_job() is .None
+    }
+    let s = purge_state()
+    s.confirm_purge(" orders ")
+    assert s.modal == .None
+    let batch = s.take_batch()
+    assert batch.entity == "orders" && batch.max == 500
+    assert s.write_running
+}
+
+test "a typed name does not carry over to the next purge" {
+    let s = purge_state()
+    send_msg(mut s, .PurgeDlq)
+    send_msg(mut s, .SetPurgeName { text: "orders" })
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .PurgeDlq)
+    assert !s.purge.is_confirmed()
+}
+
+test "a purge deletes from the entity in the dialog" {
+    let s = purge_state()
+    send_msg(mut s, .PurgeDlq)
+    s.selected_entity = "payments"
+    send_msg(mut s, .SetPurgeName { text: "orders" })
+    send_msg(mut s, .ConfirmPurge)
+    assert s.take_batch().entity == "orders"
+}
+
+test "read-only mode blocks a purge" {
+    let s = purge_state()
+    s.read_only = true
+    send_msg(mut s, .PurgeDlq)
+    assert s.modal == .None && s.status_is_error
+    s.read_only = false
+    send_msg(mut s, .PurgeDlq)
+    send_msg(mut s, .SetPurgeName { text: "orders" })
+    s.read_only = true
+    send_msg(mut s, .ConfirmPurge)
+    assert s.modal == .None && s.status_is_error
+    assert s.take_live_job() is .None
+}
+
+test "a topic and a list of active messages cannot be purged" {
+    let s = purge_state()
+    s.entities.push(sb_core.EntityInfo { kind: .Topic, name: "events", path: "events" })
+    s.selected_entity = "events"
+    send_msg(mut s, .PurgeDlq)
+    assert s.modal == .None && s.status_is_error
+    let active = purge_state()
+    active.sub_queue = .Active
+    send_msg(mut active, .PurgeDlq)
+    assert active.modal == .None
+}
+
+test "a purge goes on until nothing is left" {
+    let s = purge_state()
+    s.confirm_purge("orders")
+    let first = s.take_batch()
+    s.finish_purge(first, 500, "")
+    assert s.purge.running && s.status_text.contains("500")
+    assert !s.can_write()
+    let second = s.take_batch()
+    s.finish_purge(second, 230, "")
+    assert !s.purge.running
+    assert s.status_text == "Deleted 730 dead letters from orders"
+    assert !s.status_is_error
+    assert s.can_write()
+    assert s.take_read().keep_status
+}
+
+test "nothing else is sent while a purge runs" {
+    let s = purge_state()
+    s.confirm_purge("orders")
+    send_msg(mut s, .PurgeDlq)
+    assert s.modal == .None && s.status_text.contains("not finished")
+    let _ = s.take_batch()
+    s.selected_seq = 1
+    send_msg(mut s, .ReplaySelected)
+    assert s.pending_write is .None && s.status_text.contains("not finished")
+}
+
+test "a purge can be stopped between batches" {
+    let s = purge_state()
+    s.confirm_purge("orders")
+    let batch = s.take_batch()
+    send_msg(mut s, .StopPurge)
+    assert s.purge.stopping
+    s.finish_purge(batch, 500, "")
+    assert !s.purge.running
+    assert s.status_text == "Deleted 500 dead letters from orders, then stopped"
+    assert s.pending_purge is .None
+
+    let waiting = purge_state()
+    waiting.confirm_purge("orders")
+    send_msg(mut waiting, .ToggleReadOnly)
+    assert !waiting.purge.running
+    assert waiting.pending_purge is .None
+}
+
+test "a purge that fails says how far it got" {
+    let s = purge_state()
+    s.confirm_purge("orders")
+    let batch = s.take_batch()
+    s.finish_purge(batch, 12, "connection lost")
+    assert s.status_is_error && !s.purge.running
+    assert s.status_text == "Deleted 12 dead letters from orders, then stopped: connection lost"
+    assert s.pending_purge is .None
+    assert s.take_read().keep_status
+}
+
+test "a purge does not touch the namespace opened after it" {
+    let s = purge_state()
+    s.confirm_purge("orders")
+    let batch = s.take_batch()
+    send_msg(mut s, .ConnectDemo)
+    let shown = s.messages.len()
+    s.finish_purge(batch, 500, "")
+    assert s.pending_purge is .None && s.pending_read == .None
+    assert s.messages.len() == shown
+}
+
+test "demo mode asks as well" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), false, "test")
+    s.confirm_purge("orders")
+    assert s.modal == .None && s.messages.is_empty()
+    assert s.status_text == "Deleted 3 dead letters from orders"
+    s.confirm_purge("orders")
+    assert s.status_text == "orders has no dead letters to delete"
+}

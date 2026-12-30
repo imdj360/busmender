@@ -125,6 +125,23 @@ int32_t sb_amqp_replay_many(
     uint32_t *err_len
 );
 
+// Permanently deletes up to `max_count` messages from the dead-letter queue of `entity_path`.
+// *removed counts the deletions the broker confirmed, also on failure. Fewer than `max_count` with
+// return value 0 means that nothing more was available.
+int32_t sb_amqp_purge_dlq(
+    const char *host,
+    uint16_t port,
+    int32_t use_tls,
+    const char *sas_token,
+    const char *entity_path,
+    uint32_t max_count,
+    uint32_t timeout_ms,
+    uint32_t *removed,
+    uint8_t *err_buf,
+    size_t err_cap,
+    uint32_t *err_len
+);
+
 #ifdef __cplusplus
 }
 #endif
