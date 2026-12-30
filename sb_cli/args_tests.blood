@@ -37,6 +37,7 @@ test "asking for help wins" {
     assert parsed("help")?.command == .Help
     assert parsed("peek orders --help")?.command == .Help
     assert parsed("saved")?.command == .Saved
+    assert parsed("mcp --saved prod")? == Invocation { command: .Mcp, source: .Saved { name: "prod" } }
 }
 
 test "a mistake is refused instead of ignored" {
@@ -52,6 +53,7 @@ test "a mistake is refused instead of ignored" {
     assert usage_error("list --dlq") == "--dlq does not apply to 'list'"
     assert usage_error("reasons orders --filter x") == "--filter does not apply to 'reasons'"
     assert usage_error("saved --demo") == "--demo does not apply to 'saved'"
+    assert usage_error("mcp --json") == "--json does not apply to 'mcp'"
     assert usage_error("--json") == "missing command"
 }
 

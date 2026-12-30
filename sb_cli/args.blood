@@ -20,6 +20,8 @@ pub enum Command {
     /// An empty `entity` means the one in the connection string.
     Peek { entity: str, sub_queue: sb_core.SubQueue, from_seq: u64, max: u32, filter: str }
     Reasons { entity: str, max: u32 }
+    /// Serves the read commands to an AI assistant until standard input closes.
+    Mcp
 }
 
 @derive(Eq)
@@ -27,6 +29,8 @@ pub struct Invocation {
     command: Command
     source: Source = .Environment
     json: bool = false
+    /// Longest message body to return, in bytes; 0 for no limit.
+    body_limit: u64 = 0
 }
 
 @derive(Eq)
@@ -102,6 +106,10 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
         "saved" => {
             options = ["--json"]
             Command.Saved
+        }
+        "mcp" => {
+            options = ["--demo", "--emulator", "--saved"]
+            Command.Mcp
         }
         "list" => {
             options.push("--filter")

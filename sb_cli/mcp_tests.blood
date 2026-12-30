@@ -1,0 +1,100 @@
+namespace sb_cli
+
+const HELLO: str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#
+const META: str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
+
+/// The lines the server answers `lines` with.
+priv fn served(lines: Vec<str>, store: sb_core.MemStore, fallback_entity: str) -> Vec<str> fails { mcp.Error, mcp.stdio.Error, std.Malformed } {
+    provide { std.sys.Stdio.Capture, sb_core.MemRead(store.clone()) } {
+        for l in lines { std.sys.Stdio.Capture.feed_text("$l\n") }
+        serve_mcp(fallback_entity, true)?
+        std.sys.Stdio.Capture.stdout_text()?.lines()
+    }
+}
+
+priv fn tool_call(params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{$params,$META}}"
+}
+
+/// The result of one tool call as raw JSON text.
+priv fn call(tool: str, arguments: str, store: sb_core.MemStore, fallback_entity: str) -> str fails { mcp.Error, mcp.stdio.Error, std.Malformed } {
+    let request = tool_call("\"name\":\"$tool\",\"arguments\":$arguments")
+    let answers = served([request], store, fallback_entity)?
+    if answers.len() == 1 { answers[0].clone() } else { "" }
+}
+
+/// The text of a tool result, decoded.
+priv fn text_of(answer: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(answer)
+    let root = std.json.Cursor.new(bytes.view_of())
+    root.field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+}
+
+test "a client from before July 2026 can connect" {
+    let answers = served([
+        HELLO.clone(),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    ], demo_store(), "")?
+    assert answers.len() == 2
+    assert answers[0].contains("\"protocolVersion\":\"2025-11-25\"")
+    assert answers[1].contains("\"list_entities\"")
+}
+
+test "a current client finds three tools, all marked read-only" {
+    let answers = served(["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$META}}"], demo_store(), "")?
+    assert answers.len() == 1
+    for name in ["list_entities", "peek_messages", "count_dead_letter_reasons"] { assert answers[0].contains("\"name\":\"$name\"") }
+    assert answers[0].split("\"inputSchema\"").len() == 4
+    assert answers[0].split("\"readOnlyHint\":true").len() == 4
+}
+
+test "tools answer with JSON" {
+    assert text_of(call("list_entities", "{}", demo_store(), "")?)?.contains("\"path\": \"payments\"")
+    let peeked = text_of(call("peek_messages", r#"{"entity":"orders","dead_letter":true,"filter":"acme-retail"}"#, demo_store(), "")?)?
+    assert peeked.contains("\"sequenceNumber\": 987")
+    assert !peeked.contains("\"sequenceNumber\": 981")
+    let reasons = text_of(call("count_dead_letter_reasons", r#"{"entity":"orders"}"#, demo_store(), "")?)?
+    assert reasons.contains("\"reason\": \"DownstreamTimeout\"")
+}
+
+test "the entity of the connection string is the default" {
+    assert text_of(call("peek_messages", "{}", demo_store(), "orders")?)?.contains("ord-2026-9841")
+    assert call("peek_messages", "{}", demo_store(), "")?.contains("\"isError\":true")
+}
+
+test "a peek that stopped early says where to continue" {
+    let answer = call("peek_messages", r#"{"entity":"orders","dead_letter":true,"max":2}"#, demo_store(), "")?
+    assert answer.contains("from_sequence 988")
+    assert !answer.contains("--from")
+}
+
+test "long bodies are cut unless one message is asked for" {
+    let store = demo_store()
+    let long = "é"
+    while long.len() < 5000 { long = "$long$long" }
+    for b in mut store.buckets { if b.entity.path == "orders" { b.active[0].body = long.clone() } }
+    let many = text_of(call("peek_messages", r#"{"entity":"orders"}"#, store, "")?)?
+    assert many.contains("[cut, ${long.len()} bytes in all]")
+    assert !many.contains(long)
+    let one = text_of(call("peek_messages", r#"{"entity":"orders","max":1}"#, store, "")?)?
+    assert one.contains(long)
+}
+
+test "a bad call is answered, and the server goes on" {
+    let answers = served([
+        "not json",
+        tool_call(r#""name":"peek_messages","arguments":{"entity":"orders","max":51}"#),
+        tool_call(r#""name":"peek_messages","arguments":{"entity":"orders","delete":true}"#),
+        tool_call(r#""name":"peek_messages","arguments":{"entity":"nope"}"#),
+        tool_call(r#""name":"purge","arguments":{}"#),
+        tool_call(r#""name":"list_entities","arguments":{}"#),
+    ], demo_store(), "")?
+    assert answers.len() == 6
+    assert answers[0].contains("\"error\"")
+    assert answers[1].contains("max must be from 1 to 50")
+    assert answers[2].contains("\"isError\":true")
+    assert answers[3].contains("there is no entity 'nope'")
+    assert answers[4].contains("\"error\"")
+    assert text_of(answers[5])?.contains("payments")
+}

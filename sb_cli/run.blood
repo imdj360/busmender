@@ -4,6 +4,8 @@ pub struct Output {
     text: str
     /// Something the user should know that is not part of the answer; empty when there is nothing.
     note: str = ""
+    /// Where to continue when a peek stopped at its limit; 0 otherwise.
+    next_seq: u64 = 0
 }
 
 /// Messages asked for at a time.
@@ -14,21 +16,19 @@ const PAGE: u32 = 100
 pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let json = call.json
     match call.command {
-        .Help | .Saved => Output { text: "" }
+        .Help | .Saved | .Mcp => Output { text: "" }
         .List { filter } => {
             let entities = sb_core.ServiceBusRead.list_entities()?.filter { e => sb_core.entity_matches(e, filter) }
             Output { text: if json { entities_to_json(entities, counts_known) } else { entity_table(entities, counts_known) } }
         }
         .Peek { entity, sub_queue, from_seq, max, filter } => {
             let msgs = peek_up_to(entity, sub_queue, from_seq, max)?
-            let shown = sb_core.filter_messages(msgs, filter)
+            let shown = shorten_bodies(sb_core.filter_messages(msgs, filter), call.body_limit)
+            let next_seq: u64 = if msgs.len() < max.to_u64() { 0 } else { msgs[msgs.len() - 1].sequence_number + 1 }
             Output {
                 text: if json { sb_core.messages_to_json(shown) } else { message_table(shown, sub_queue) }
-                note: if msgs.len() < max.to_u64() {
-                    ""
-                } else {
-                    "Stopped after ${msgs.len()} messages. Use --from ${msgs[msgs.len() - 1].sequence_number + 1} to continue."
-                }
+                note: if next_seq == 0 { "" } else { "Stopped after ${msgs.len()} messages. Use --from $next_seq to continue." }
+                next_seq
             }
         }
         .Reasons { entity, max } => {
@@ -62,6 +62,17 @@ priv fn peek_up_to(
         if page.len() < wanted.to_u64() { break }
         next = page[page.len() - 1].sequence_number + 1
         left -= wanted
+    }
+    out
+}
+
+priv fn shorten_bodies(msgs: Vec<sb_core.ServiceBusMessage>, limit: u64) -> Vec<sb_core.ServiceBusMessage> {
+    let out = msgs.clone()
+    if limit == 0 { return out }
+    for m in mut out {
+        if m.body.len() <= limit { continue }
+        let head: view str = m.body[0..m.body.floor_char_boundary(limit)]
+        m.body = "$head… [cut, ${m.body.len()} bytes in all]"
     }
     out
 }

@@ -10,6 +10,7 @@ const HELP: str = """
       peek [entity]        Messages, without locking them
       reasons [entity]     Dead letters, counted by reason
       saved                Names of the connections saved by the app
+      mcp                  Let an AI assistant use list, peek and reasons (MCP over standard input)
 
     Where to read from (default: the connection string in SBX_CONNECTION_STRING):
       --saved <name>       A connection saved in the macOS Keychain
@@ -50,7 +51,14 @@ pub fn main() -> u8 {
                         }
                     }
                     let read = Invocation { command: with_entity(call.command, cfg.entity_path)?, json: call.json }
-                    if cfg.mode == .Demo {
+                    if call.command == .Mcp {
+                        if cfg.mode == .Demo {
+                            provide { sb_core.MemRead(sb_core.MemStore.seeded()) } { serve_mcp(cfg.entity_path, true)? }
+                        } else {
+                            provide { sb_client.BrokerRead(cfg.clone()) } { serve_mcp(cfg.entity_path, cfg.mode == .AzureCloud)? }
+                        }
+                        Output { text: "" }
+                    } else if cfg.mode == .Demo {
                         provide { sb_core.MemRead(sb_core.MemStore.seeded()) } { run_command(read, true) catch { e => fail failed(e) } }
                     } else {
                         provide { sb_client.BrokerRead(cfg.clone()) } { run_command(read, cfg.mode == .AzureCloud) catch { e => fail failed(e) } }
@@ -74,6 +82,14 @@ pub fn main() -> u8 {
             }
             sb_vault.VaultError { detail } => {
                 std.sys.Stdio.eprintln("sbx: Keychain: ${printable(detail)}")
+                1u8
+            }
+            mcp.Error { message, .. } => {
+                std.sys.Stdio.eprintln("sbx: MCP: ${printable(message)}")
+                1u8
+            }
+            mcp.stdio.Error { message, .. } => {
+                std.sys.Stdio.eprintln("sbx: MCP: ${printable(message)}")
                 1u8
             }
             std.sys.IoError { kind, .. } => {
