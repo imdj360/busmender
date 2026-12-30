@@ -104,6 +104,11 @@ pub fn Broker.dlq_sent(b: Broker) -> u32 needs { MockBrokerNative } {
     MockBrokerNative.stat(b.handle, 4)
 }
 
+/// Peeks asked for, including refused ones.
+pub fn Broker.peeks(b: Broker) -> u32 needs { MockBrokerNative } {
+    MockBrokerNative.stat(b.handle, 5)
+}
+
 /// `key=value` lines describing the last message the client sent.
 pub fn Broker.copied_message(b: Broker) -> str needs { MockBrokerNative } {
     let buf: Vec<u8> = Vec.filled(8192, 0u8)

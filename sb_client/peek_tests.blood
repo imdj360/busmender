@@ -110,8 +110,12 @@ test "a leading slash in a path does not break authorisation" {
 }
 
 test "peeked messages that would take too much memory are refused" {
-    assert peek_capacity(5_000_000) is .Some(_)
-    assert peek_capacity(500_000_000) is .None
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 180, body_size: 400_000, short_peeks: true })
+        defer b.stop()
+        let r = try amqp_peek(broker_config(b), "orders", .DeadLetter, 0, 180, "", 10_000u32)
+        assert r is .Err(.TooLarge { mebibytes: 68 })
+    }
 }
 
 test "peek keeps asking when the broker answers with fewer messages" {
@@ -145,5 +149,27 @@ test "peek gives up when the broker stays busy" {
         defer b.stop()
         let r = try amqp_peek(broker_config(b), "orders", .DeadLetter, 0, 50, "", 1_000u32)
         assert r is .Err(.Refused { .. })
+    }
+}
+
+test "peek reads large messages only once" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, body_size: 700_000 })
+        defer b.stop()
+        let msgs = amqp_peek(broker_config(b), "orders", .DeadLetter, 0, 3, "", 5_000u32)?
+        assert msgs.len() == 3
+        assert msgs[2].body.len() == 700_000
+        assert b.peeks() == 1
+    }
+}
+
+test "peek reads an answer larger than the AMQP library buffers" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 12, body_size: 1_000_000 })
+        defer b.stop()
+        let msgs = amqp_peek(broker_config(b), "orders", .DeadLetter, 0, 12, "", 10_000u32)?
+        assert msgs.len() == 12
+        assert msgs[11].body.len() == 1_000_000
+        assert b.peeks() == 1
     }
 }

@@ -16,7 +16,8 @@ int32_t sb_amqp_probe(uint8_t *out_buf, size_t out_cap, uint32_t *out_len);
 #define SB_AMQP_BUSY (-3)
 
 // Writes a JSON array of messages into out_buf. When it does not fit, returns
-// SB_AMQP_BUFFER_TOO_SMALL and sets *out_len to the capacity needed.
+// SB_AMQP_BUFFER_TOO_SMALL and sets *out_len to its length. *kept then holds the array until
+// sb_amqp_take_kept is called.
 int32_t sb_amqp_peek(
     const char *host,
     uint16_t port,
@@ -29,8 +30,13 @@ int32_t sb_amqp_peek(
     uint32_t timeout_ms,
     uint8_t *out_buf,
     size_t out_cap,
-    uint32_t *out_len
+    uint32_t *out_len,
+    uint64_t *kept
 );
+
+// Copies the first out_cap bytes of what sb_amqp_peek kept, then frees it. out_cap may be 0, and
+// must not be more than the length that sb_amqp_peek gave.
+void sb_amqp_take_kept(uint64_t kept, uint8_t *out_buf, size_t out_cap);
 
 int32_t sb_amqp_send(
     const char *host,

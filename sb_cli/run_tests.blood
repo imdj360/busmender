@@ -123,3 +123,48 @@ test "peek reads a real AMQP connection" {
         }
     }
 }
+
+/// Refuses to read more than `most` messages at once.
+layer LimitedRead(store: sb_core.MemStore, most: u32): sb_core.ServiceBusRead {
+    fn list_entities() -> Vec<sb_core.EntityInfo> fails { sb_core.SbError } { store.list_entities() }
+    fn entity_counts(path: str) -> sb_core.EntityCounts fails { sb_core.SbError } { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
+    fn entity_settings(path: str) -> Vec<sb_core.EntitySetting> fails { sb_core.SbError } { store.entity_settings(path)? }
+    fn peek(entity_path: str, sub_queue: sb_core.SubQueue, from_seq: u64, max_count: u32) -> Vec<sb_core.ServiceBusMessage> fails { sb_core.SbError } {
+        if max_count > most { fail sb_core.SbError.TooLarge { mebibytes: 100 } }
+        store.peek(entity_path, sub_queue, from_seq, max_count)?
+    }
+}
+
+test "messages too large to read at once are read in smaller parts" {
+    let store = demo_store()
+    for b in mut store.buckets {
+        if b.entity.path != "orders" { continue }
+        b.active.clear()
+        for i in 0..230 { b.active.push(sb_core.ServiceBusMessage { sequence_number: i + 1, message_id: "m-${i + 1}" }) }
+    }
+    provide { LimitedRead(store.clone(), 30) } {
+        let out = run_with(peek_command("orders", .Active, 0, 220, ""), false, true)?
+        assert out.text.contains("m-1 ") && out.text.contains("m-220 ")
+        assert out.note == "Stopped after 220 messages. Use --from 221 to continue."
+    }
+    provide { LimitedRead(store, 0) } {
+        assert (try run_with(peek_command("orders", .Active, 0, 220, ""), false, true)) is .Err(.TooLarge { .. })
+    }
+}
+
+test "many messages are read over one connection" {
+    provide {
+        std.tasks.PoolTasks, sb_client.AmqpNative, sb_testbroker.MockBrokerNative,
+        http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused"),
+    } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 600 })
+        defer b.stop()
+        let cfg = sb_core.ConnectionConfig.emulator("")
+        cfg.port = b.port
+        provide { sb_client.BrokerRead(cfg) } {
+            let out = run_with(peek_command("orders", .DeadLetter, 0, 500, ""), false, true)?
+            assert out.note.contains("Stopped after 500 messages")
+            assert b.peeks() == 1
+        }
+    }
+}

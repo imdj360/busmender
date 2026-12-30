@@ -615,95 +615,103 @@ static const char *sb_token_type(const char *token) {
     return strncmp(token, "SharedAccessSignature ", 22) == 0 ? "servicebus.windows.net:sastoken" : "jwt";
 }
 
-// Performs CBS put-token on an already-open session (if sas_token is non-empty).
-// `label` keeps link names unique when one session authorises several entities.
-static int sb_cbs_auth(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *label, const char *host, const char *entity_path, const char *sas_token) {
-    if (!sas_token || sas_token[0] == '\0') return 0;
+typedef struct {
+    const char *entity_path;
+    const char *token;  // Empty when none is needed.
+} sb_grant;
+
+static int sb_send_token(sb_amqp_ctx *ctx, pn_link_t *tx, const char *reply_addr, const char *host, const sb_grant *g, size_t index) {
+    pn_message_t *m = pn_message();
+    pn_message_set_reply_to(m, reply_addr);
+    char audience[512];
+    snprintf(audience, sizeof(audience), "https://%s/%s", host, g->entity_path ? g->entity_path : "");
+    pn_data_t *props = pn_message_properties(m);
+    pn_data_put_map(props);
+    pn_data_enter(props);
+    pn_data_put_string(props, pn_bytes(9, "operation"));
+    pn_data_put_string(props, pn_bytes(9, "put-token"));
+    pn_data_put_string(props, pn_bytes(4, "type"));
+    const char *type = sb_token_type(g->token);
+    pn_data_put_string(props, pn_bytes(strlen(type), type));
+    pn_data_put_string(props, pn_bytes(4, "name"));
+    pn_data_put_string(props, pn_bytes(strlen(audience), audience));
+    pn_data_exit(props);
+    pn_data_put_string(pn_message_body(m), pn_bytes(strlen(g->token), g->token));
+    char tag[24];
+    snprintf(tag, sizeof(tag), "cbs%zu", index);
+    int rc = sb_send_message_on_link(tx, m, tag);
+    pn_message_free(m);
+    if (rc != 0) snprintf(ctx->err, sizeof(ctx->err), "failed to encode CBS put-token");
+    return rc;
+}
+
+static int sb_check_token_answer(sb_amqp_ctx *ctx, pn_delivery_t *dlv, const sb_grant *g) {
+    size_t len = 0;
+    pn_bytes_t raw = sb_recv_delivery_bytes(dlv, &len);
+    pn_delivery_update(dlv, PN_ACCEPTED);
+    pn_delivery_settle(dlv);
+    pn_message_t *resp = pn_message();
+    int rc = -1;
+    if (!raw.start || pn_message_decode(resp, raw.start, len) != 0) {
+        snprintf(ctx->err, sizeof(ctx->err), "CBS response decode failed");
+    } else {
+        int64_t status = sb_response_status(resp);
+        if (status >= 200 && status < 300) {
+            rc = 0;
+        } else if (status == 404) {
+            snprintf(ctx->err, sizeof(ctx->err), "there is no '%s' in this namespace", g->entity_path);
+        } else {
+            snprintf(ctx->err, sizeof(ctx->err), "CBS auth rejected with status %lld", (long long)status);
+        }
+    }
+    pn_message_free(resp);
+    free((void *)raw.start);
+    return rc;
+}
+
+// Performs CBS put-token for each grant that has a token. All of them share one pair of links, as
+// Service Bus allows only one per connection.
+static int sb_cbs_auth(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *host, const sb_grant *grants, size_t count) {
+    size_t at = 0;
+    while (at < count && (!grants[at].token || !grants[at].token[0])) at++;
+    if (at == count) return 0;
 
     char reply_addr[128];
     sb_reply_address(reply_addr, sizeof(reply_addr), "cbs");
-    char tx_name[64], rx_name[64];
-    snprintf(tx_name, sizeof(tx_name), "cbs-sender-%s", label);
-    snprintf(rx_name, sizeof(rx_name), "cbs-receiver-%s", label);
+    pn_link_t *tx = pn_sender(ssn, "cbs-sender");
+    pn_terminus_set_address(pn_link_target(tx), "$cbs");
+    pn_terminus_set_address(pn_link_source(tx), reply_addr);
+    pn_link_open(tx);
 
-    pn_link_t *cbs_tx = pn_sender(ssn, tx_name);
-    pn_terminus_set_address(pn_link_target(cbs_tx), "$cbs");
-    pn_terminus_set_address(pn_link_source(cbs_tx), reply_addr);
-    pn_link_open(cbs_tx);
-
-    pn_link_t *cbs_rx = pn_receiver(ssn, rx_name);
-    pn_terminus_set_address(pn_link_source(cbs_rx), "$cbs");
-    pn_terminus_set_address(pn_link_target(cbs_rx), reply_addr);
-    pn_link_flow(cbs_rx, 1);
-    pn_link_open(cbs_rx);
+    pn_link_t *rx = pn_receiver(ssn, "cbs-receiver");
+    pn_terminus_set_address(pn_link_source(rx), "$cbs");
+    pn_terminus_set_address(pn_link_target(rx), reply_addr);
+    pn_link_flow(rx, 1);
+    pn_link_open(rx);
 
     bool sent = false;
-    bool authed = false;
-    while (!authed && !ctx->failed) {
+    while (at < count) {
         pn_event_t *ev;
-        while ((ev = pn_connection_driver_next_event(&ctx->driver)) != NULL) {
+        while (at < count && (ev = pn_connection_driver_next_event(&ctx->driver)) != NULL) {
             if (sb_check_remote_error(ctx, ev)) return -1;
-            pn_event_type_t et = pn_event_type(ev);
-            if (!sent && et == PN_LINK_FLOW && pn_event_link(ev) == cbs_tx && pn_link_credit(cbs_tx) > 0) {
-                pn_message_t *m = pn_message();
-                pn_message_set_reply_to(m, reply_addr);
-                char audience[512];
-                snprintf(audience, sizeof(audience), "https://%s/%s", host, entity_path ? entity_path : "");
-                pn_data_t *props = pn_message_properties(m);
-                pn_data_put_map(props);
-                pn_data_enter(props);
-                pn_data_put_string(props, pn_bytes(9, "operation"));
-                pn_data_put_string(props, pn_bytes(9, "put-token"));
-                pn_data_put_string(props, pn_bytes(4, "type"));
-                const char *type = sb_token_type(sas_token);
-                pn_data_put_string(props, pn_bytes(strlen(type), type));
-                pn_data_put_string(props, pn_bytes(4, "name"));
-                pn_data_put_string(props, pn_bytes(strlen(audience), audience));
-                pn_data_exit(props);
-                pn_data_t *body = pn_message_body(m);
-                pn_data_put_string(body, pn_bytes(strlen(sas_token), sas_token));
-                if (sb_send_message_on_link(cbs_tx, m, "cbs1") != 0) {
-                    pn_message_free(m);
-                    snprintf(ctx->err, sizeof(ctx->err), "failed to encode CBS put-token");
-                    return -1;
-                }
-                pn_message_free(m);
-                sent = true;
-            } else if (et == PN_DELIVERY && pn_event_link(ev) == cbs_rx) {
-                pn_delivery_t *dlv = pn_event_delivery(ev);
-                if (!pn_delivery_partial(dlv) && pn_delivery_readable(dlv)) {
-                    size_t blen = 0;
-                    pn_bytes_t raw = sb_recv_delivery_bytes(dlv, &blen);
-                    pn_delivery_update(dlv, PN_ACCEPTED);
-                    pn_delivery_settle(dlv);
-                    if (raw.start) {
-                        pn_message_t *resp = pn_message();
-                        int rc = pn_message_decode(resp, raw.start, blen);
-                        free((void *)raw.start);
-                        if (rc == 0) {
-                            int64_t status_code = sb_response_status(resp);
-                            pn_message_free(resp);
-                            if (status_code >= 200 && status_code < 300) {
-                                authed = true;
-                            } else {
-                                snprintf(ctx->err, sizeof(ctx->err), "CBS auth rejected with status %lld", (long long)status_code);
-                                return -1;
-                            }
-                        } else {
-                            pn_message_free(resp);
-                            snprintf(ctx->err, sizeof(ctx->err), "CBS response decode failed");
-                            return -1;
-                        }
-                    }
-                }
-            }
+            if (pn_event_type(ev) != PN_DELIVERY || pn_event_link(ev) != rx) continue;
+            pn_delivery_t *dlv = pn_event_delivery(ev);
+            if (pn_delivery_partial(dlv) || !pn_delivery_readable(dlv)) continue;
+            if (sb_check_token_answer(ctx, dlv, &grants[at]) != 0) return -1;
+            do at++; while (at < count && (!grants[at].token || !grants[at].token[0]));
+            sent = false;
+            if (at < count) pn_link_flow(rx, 1);
         }
-        if (!authed && sb_ctx_pump(ctx) != 0) return -1;
+        if (at < count && !sent && pn_link_credit(tx) > 0) {
+            if (sb_send_token(ctx, tx, reply_addr, host, &grants[at], at) != 0) return -1;
+            sent = true;
+        }
+        if (at < count && sb_ctx_pump(ctx) != 0) return -1;
     }
 
-    pn_link_close(cbs_tx);
-    pn_link_close(cbs_rx);
-    return authed ? 0 : -1;
+    pn_link_close(tx);
+    pn_link_close(rx);
+    return 0;
 }
 
 // ── Serialize a decoded pn_message_t to a JSON object ─────────────────────────
@@ -1006,6 +1014,8 @@ static int sb_prepare_replay(pn_message_t *msg, const sb_override *ovr) {
     if (ovr->keep_body) return 0;
     pn_message_set_inferred(msg, true);
     pn_data_clear(pn_message_body(msg));
+    // A decoded message has room for its original body only.
+    pn_data_set_decode_limits(pn_message_body(msg), 0, 0);
     return pn_data_put_binary(pn_message_body(msg), pn_bytes(ovr->body_len, ovr->body ? ovr->body : ""));
 }
 
@@ -1314,13 +1324,10 @@ static void sb_each_peeked_message(pn_data_t *d, sb_message_fn on_message, void 
 // of the operation's timeout, so 1 + 2 + 4 + 8 seconds by default.
 enum { SB_STATUS_BUSY = 503, SB_BUSY_RETRIES = 4 };
 
-// Peeks up to `max_count` messages from `from_seq` on, calling `on_message` for each. On failure
-// ctx->err says why. The service may answer with fewer messages than asked for, so only an empty
-// answer marks the end of the queue. A busy service is asked again, which is safe as peeking changes
-// nothing, up to `retries` times; ctx->busy tells that it stayed busy.
-static int sb_peek_messages(
+// `answer` holds the bytes of an answer that has not arrived completely.
+static int sb_peek_pages(
     sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, bool is_dlq,
-    uint64_t from_seq, uint32_t max_count, uint32_t retries, sb_message_fn on_message, void *user
+    uint64_t from_seq, uint32_t max_count, uint32_t retries, sb_message_fn on_message, void *user, sb_strbuf *answer
 ) {
     char mgmt_addr[512];
     snprintf(mgmt_addr, sizeof(mgmt_addr), "%s%s/$management", entity_path, is_dlq ? "/$DeadLetterQueue" : "");
@@ -1353,16 +1360,22 @@ static int sb_peek_messages(
             pn_event_type_t et = pn_event_type(ev);
             if (et != PN_DELIVERY || pn_event_link(ev) != rx) continue;
             pn_delivery_t *dlv = pn_event_delivery(ev);
-            if (pn_delivery_partial(dlv) || !pn_delivery_readable(dlv)) continue;
+            if (!pn_delivery_readable(dlv)) continue;
 
+            // Proton ends the connection when it has to hold more than 4 MiB, so take what is there.
             size_t len = 0;
             pn_bytes_t raw = sb_recv_delivery_bytes(dlv, &len);
+            sb_sb_append_len(answer, raw.start, len);
+            free((void *)raw.start);
+            ctx->deadline_ms = now_ms() + page_ms;
+            if (pn_delivery_partial(dlv)) continue;
+
             pn_delivery_update(dlv, PN_ACCEPTED);
             pn_delivery_settle(dlv);
             pn_message_t *resp = pn_message();
             int rc = -1;
             sb_peek_page page = {0, 0};
-            if (!raw.start || pn_message_decode(resp, raw.start, len) != 0) {
+            if (answer->oom || answer->len == 0 || pn_message_decode(resp, answer->data, answer->len) != 0) {
                 snprintf(ctx->err, sizeof(ctx->err), "failed to decode peek response");
             } else {
                 int64_t status = sb_response_status(resp);
@@ -1383,7 +1396,7 @@ static int sb_peek_messages(
                 }
             }
             pn_message_free(resp);
-            free((void *)raw.start);
+            answer->len = 0;
             if (rc != 0 && request_due) {
                 pn_link_flow(rx, 1);
                 continue;
@@ -1409,6 +1422,20 @@ static int sb_peek_messages(
         }
         if (sb_ctx_pump(ctx) != 0) return -1;
     }
+}
+
+// Peeks up to `max_count` messages from `from_seq` on, calling `on_message` for each. On failure
+// ctx->err says why. The service may answer with fewer messages than asked for, so only an empty
+// answer marks the end of the queue. A busy service is asked again, which is safe as peeking changes
+// nothing, up to `retries` times; ctx->busy tells that it stayed busy.
+static int sb_peek_messages(
+    sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, bool is_dlq,
+    uint64_t from_seq, uint32_t max_count, uint32_t retries, sb_message_fn on_message, void *user
+) {
+    sb_strbuf answer = {0};
+    int rc = sb_peek_pages(ctx, ssn, entity_path, is_dlq, from_seq, max_count, retries, on_message, user, &answer);
+    sb_sb_free(&answer);
+    return rc;
 }
 
 // Sends `msg` to `target_path` and waits for the broker's verdict. On failure ctx->err says why.
@@ -1483,11 +1510,12 @@ int32_t sb_amqp_peek(
     const char *host, uint16_t port, int32_t use_tls,
     const char *sas_token,
     const char *entity_path, int32_t is_dlq, uint64_t from_seq, uint32_t max_count,
-    uint32_t timeout_ms, uint8_t *out_buf, size_t out_cap, uint32_t *out_len
+    uint32_t timeout_ms, uint8_t *out_buf, size_t out_cap, uint32_t *out_len, uint64_t *kept
 ) {
-    if (!host || !entity_path || !out_buf || !out_len) {
+    if (!host || !entity_path || !out_buf || !out_len || !kept) {
         return write_err(out_buf, out_cap, out_len, "invalid arguments to sb_amqp_peek");
     }
+    *kept = 0;
 
     sb_amqp_ctx ctx;
     char err[512] = "";
@@ -1498,7 +1526,7 @@ int32_t sb_amqp_peek(
     pn_session_t *ssn = pn_session(ctx.driver.connection);
     pn_session_open(ssn);
 
-    if (sb_cbs_auth(&ctx, ssn, "entity", host, entity_path, sas_token) != 0) {
+    if (sb_cbs_auth(&ctx, ssn, host, &(sb_grant){ entity_path, sas_token }, 1) != 0) {
         int32_t rc = write_err(out_buf, out_cap, out_len, ctx.err);
         sb_ctx_close(&ctx);
         return rc;
@@ -1519,13 +1547,20 @@ int32_t sb_amqp_peek(
     } else if (json.out.oom || json.out.len >= UINT32_MAX) {
         rc = write_err(out_buf, out_cap, out_len, "peeked messages do not fit in memory");
     } else if (json.out.len >= out_cap) {
-        *out_len = (uint32_t)json.out.len + 1;
-        rc = SB_AMQP_BUFFER_TOO_SMALL;
+        *out_len = (uint32_t)json.out.len;
+        *kept = (uint64_t)(uintptr_t)json.out.data;
+        return SB_AMQP_BUFFER_TOO_SMALL;
     } else {
         rc = write_buf_len(out_buf, out_cap, out_len, json.out.data, json.out.len);
     }
     sb_sb_free(&json.out);
     return rc;
+}
+
+void sb_amqp_take_kept(uint64_t kept, uint8_t *out_buf, size_t out_cap) {
+    char *data = (char *)(uintptr_t)kept;
+    if (data && out_buf && out_cap > 0) memcpy(out_buf, data, out_cap);
+    free(data);
 }
 
 int32_t sb_amqp_send(
@@ -1549,7 +1584,7 @@ int32_t sb_amqp_send(
     pn_session_t *ssn = pn_session(ctx.driver.connection);
     pn_session_open(ssn);
 
-    if (sb_cbs_auth(&ctx, ssn, "entity", host, entity_path, sas_token) != 0) {
+    if (sb_cbs_auth(&ctx, ssn, host, &(sb_grant){ entity_path, sas_token }, 1) != 0) {
         int32_t rc = write_err(err_buf, err_cap, err_len, ctx.err);
         sb_ctx_close(&ctx);
         return rc;
@@ -1608,8 +1643,8 @@ int32_t sb_amqp_resend(
     };
     sb_peek_one one = {.seq = seq, .found = NULL};
     bool done = false;
-    if (sb_cbs_auth(&ctx, ssn, "entity", host, entity_path, sas_token) == 0 &&
-        sb_cbs_auth(&ctx, ssn, "target", host, target_path, target_sas_token) == 0 &&
+    const sb_grant grants[] = { { entity_path, sas_token }, { target_path, target_sas_token } };
+    if (sb_cbs_auth(&ctx, ssn, host, grants, 2) == 0 &&
         sb_peek_messages(&ctx, ssn, entity_path, false, seq, 1, SB_BUSY_RETRIES, sb_keep_exact, &one) == 0) {
         if (!one.found) {
             snprintf(ctx.err, sizeof(ctx.err), "message #%llu is no longer in the queue; nothing was sent", (unsigned long long)seq);
@@ -1643,8 +1678,8 @@ static int sb_replay_run(
     sb_replay r = { .items = items, .count = count, .item_ms = timeout_ms > 0 ? timeout_ms : 10000 };
     r.found = (sb_replay_item **)calloc(count, sizeof(*r.found));
     if (!r.found) sb_replay_fail(&ctx, "out of memory");
-    if (ctx.failed || sb_cbs_auth(&ctx, ssn, "entity", host, entity_path, sas_token) != 0 ||
-        sb_cbs_auth(&ctx, ssn, "target", host, target_path, target_sas_token) != 0) {
+    const sb_grant grants[] = { { entity_path, sas_token }, { target_path, target_sas_token } };
+    if (ctx.failed || sb_cbs_auth(&ctx, ssn, host, grants, 2) != 0) {
         snprintf(detail, detail_cap, "%s", ctx.err);
         free(r.found);
         sb_ctx_close(&ctx);
@@ -1872,7 +1907,7 @@ int32_t sb_amqp_purge_dlq(
     }
     pn_session_t *ssn = pn_session(ctx.driver.connection);
     pn_session_open(ssn);
-    if (sb_cbs_auth(&ctx, ssn, "entity", host, entity_path, sas_token) != 0) {
+    if (sb_cbs_auth(&ctx, ssn, host, &(sb_grant){ entity_path, sas_token }, 1) != 0) {
         int32_t rc = write_err(err_buf, err_cap, err_len, ctx.err);
         sb_ctx_close(&ctx);
         return rc;

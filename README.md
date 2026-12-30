@@ -116,7 +116,7 @@ Add a call that sends a message to that function, and it no longer compiles. Cre
 
 ## What Blood made harder
 
-**There is no AMQP library.** The AMQP layer is about 1,900 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
+**There is no AMQP library.** The AMQP layer is about 2,000 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
 
 **C calls cannot be interrupted.** Network calls run on worker threads, so a slow broker does not freeze the window. But Blood can only cancel its own code, not a C call that is waiting for the network. If you quit while a send or replay is running, the app finishes it first; a waiting read is simply abandoned.
 
@@ -126,7 +126,7 @@ Add a call that sends a message to that function, and it no longer compiles. Cre
 
 ## Before you use it on real data
 
-- It has been tested against Microsoft's emulator and a small test broker, but not yet against a live Azure namespace.
+- It has been tested against Microsoft's emulator, a small test broker and a live Azure namespace on the Standard tier. Signing in with `az login` has not been tried on Azure yet.
 - Entra sign-in has only been tested with made-up tokens against the test broker, as the emulator does not support it.
 - Blood's own TLS package is unaudited, and the app uses it to list entities over HTTPS. That includes sending your key's signature or your Entra token, and an Entra token works for every Service Bus your account can use. AMQP connections use OpenSSL through Proton, and both check the server's certificate.
 - To find dead letters, replay locks the ones ahead of them, up to 500, and then releases those it did not replay. In a long queue, they can take until their locks expire to become available to other receivers.

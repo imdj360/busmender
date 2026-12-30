@@ -248,6 +248,8 @@ pub enum SbError {
     AuthFailed { detail: str }
     /// Service Bus understood the request and said no.
     Refused { detail: str }
+    /// The messages asked for take up more memory than a single read may.
+    TooLarge { mebibytes: u64 }
     Transport { detail: str }
     Protocol { detail: str }
     XmlParse { detail: str }
@@ -262,6 +264,7 @@ pub fn error_text(e: sb_core.SbError) -> str {
         .ReadOnlyViolation { action } => "not allowed while read-only: $action"
         .AuthFailed { detail } => "access denied: $detail"
         .Refused { detail } => "Service Bus refused: $detail"
+        .TooLarge { mebibytes } => "these messages take up $mebibytes MiB, more than can be read at once"
         .Transport { detail } => "connection failed: $detail"
         .Protocol { detail } | .XmlParse { detail } => "unexpected answer: $detail"
     }

@@ -8,8 +8,8 @@ pub struct Output {
     next_seq: u64 = 0
 }
 
-/// Messages asked for at a time.
-const PAGE: u32 = 100
+/// Messages asked for at a time. Every request opens a connection, which takes most of the time.
+const PAGE: u32 = 1000
 
 /// Runs a command that reads a namespace. Holds `ServiceBusRead` only, so no command can send or
 /// remove a message. `counts_known` is false when the namespace does not report message counts.
@@ -55,9 +55,16 @@ priv fn peek_up_to(
     let out: Vec<sb_core.ServiceBusMessage> = []
     let next = from_seq
     let left = max
+    let limit = PAGE
     while left > 0 {
-        let wanted = if left < PAGE { left } else { PAGE }
-        let page = sb_core.ServiceBusRead.peek(entity, sub_queue, next, wanted)?
+        let wanted = if left < limit { left } else { limit }
+        let page = sb_core.ServiceBusRead.peek(entity, sub_queue, next, wanted) catch {
+            sb_core.SbError.TooLarge { .. } if wanted > 1 => {
+                limit = wanted / 2
+                continue
+            }
+            e => fail e
+        }
         for m in page { out.push(m.clone()) }
         if page.len() < wanted.to_u64() { break }
         next = page[page.len() - 1].sequence_number + 1

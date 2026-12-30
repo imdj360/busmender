@@ -39,7 +39,7 @@ enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 
 enum { PAUSE_AFTER = 100, PAUSE_MS = 400 };
 enum { BUSY_PEEKS_SHIFT = 16 };  // the upper half of the flags is a count
 enum { SHORT_PEEK = 10 };
-enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3, STAT_DLQ_SENT = 4 };
+enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3, STAT_DLQ_SENT = 4, STAT_PEEKS = 5 };
 
 typedef enum { MSG_AVAILABLE, MSG_LOCKED, MSG_REMOVED } msg_state;
 
@@ -61,6 +61,7 @@ typedef struct {
     char copied[8192];
     uint32_t busy_answers;
     uint32_t dlq_sent;
+    uint32_t peeks;
     int64_t paused_until_ms;
 } broker;
 
@@ -80,6 +81,7 @@ typedef struct {
     int drain_turns;
     pn_delivery_t *release_deliveries[MAX_DLQ];
     pn_link_t *cbs_out;
+    pn_link_t *cbs_in;
     pn_link_t *mgmt_out;
     pn_message_t *mgmt_reply;
     int cbs_replies_due;
@@ -423,9 +425,14 @@ static void on_link_open(conn_state *c, pn_link_t *l) {
         return;
     }
     if (strcmp(address, "$cbs") == 0) {
+        pn_link_t **slot = broker_sends ? &c->cbs_out : &c->cbs_in;
+        if (*slot) {
+            refuse_link(l, "amqp:not-allowed", "A link to connection '1' $cbs node has already been opened.");
+            return;
+        }
+        *slot = l;
         pn_link_open(l);
-        if (broker_sends) c->cbs_out = l;
-        else pn_link_flow(l, 10);
+        if (!broker_sends) pn_link_flow(l, 10);
         return;
     }
     if (!authorised(c, address)) {
@@ -515,6 +522,7 @@ static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
         c->cbs_replies_due += accept_token(c, m) ? 1 : 0;
     } else if (strstr(target, "/$management")) {
         if (c->mgmt_reply) pn_message_free(c->mgmt_reply);
+        c->b->peeks++;
         if (c->b->busy_answers < c->b->flags >> BUSY_PEEKS_SHIFT) {
             c->b->busy_answers++;
             c->mgmt_reply = pn_message();
@@ -742,8 +750,9 @@ uint32_t sb_mock_stat(uint64_t handle, int32_t which) {
     uint32_t copies = b->copies;
     uint32_t discarded = b->discarded;
     uint32_t dlq_sent = b->dlq_sent;
+    uint32_t peeks = b->peeks;
     pthread_mutex_unlock(&b->mu);
-    return which == STAT_REMAINING ? remaining : which == STAT_LOCKED ? locked : which == STAT_DISCARDED ? discarded : which == STAT_DLQ_SENT ? dlq_sent : copies;
+    return which == STAT_REMAINING ? remaining : which == STAT_LOCKED ? locked : which == STAT_DISCARDED ? discarded : which == STAT_DLQ_SENT ? dlq_sent : which == STAT_PEEKS ? peeks : copies;
 }
 
 int32_t sb_mock_copied_message(uint64_t handle, uint8_t *out, size_t cap, uint32_t *out_len) {

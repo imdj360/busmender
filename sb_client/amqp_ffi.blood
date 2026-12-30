@@ -15,7 +15,9 @@ shareable extern service AmqpNative {
         timeout_ms: u32,
         mut out_buf: [u8],
         mut out_len: u32,
+        mut kept: u64,
     ) -> i32 = "sb_amqp_peek"
+    fn take_kept(kept: u64, mut out_buf: [u8]) = "sb_amqp_take_kept"
     fn send(
         host: std.ffi.CStr,
         port: u16,
@@ -112,17 +114,11 @@ pub fn probe_proton() -> str needs { AmqpNative } {
 
 const PEEK_BUFFER_START: u64 = 2 * 1024 * 1024
 const PEEK_BUFFER_MAX: u64 = 64 * 1024 * 1024
-const PEEK_ATTEMPTS: u64 = 4
 const BUFFER_TOO_SMALL: i32 = -2
 const BUSY: i32 = -3
 const RESULT_REPLAYED: u8 = 1
 const RESULT_REFUSED: u8 = 2
 const RESULT_UNCERTAIN: u8 = 3
-
-/// Buffer size for `wanted` bytes, with room for messages that arrive meanwhile.
-fn peek_capacity(wanted: u64) -> Option<u64> {
-    if wanted > PEEK_BUFFER_MAX { .None } else { .Some(wanted + PEEK_BUFFER_START) }
-}
 
 /// Non-destructively peeks messages from an Azure Service Bus queue, topic subscription,
 /// or dead-letter queue over AMQP 1.0 (`$management` `com.microsoft:peek-message`).
@@ -137,41 +133,36 @@ pub fn amqp_peek(
 ) -> Vec<sb_core.ServiceBusMessage> needs { AmqpNative } fails { sb_core.SbError } {
     let is_dlq: i32 = if sub_queue.is_dlq() { 1 } else { 0 }
     let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
-    let capacity = PEEK_BUFFER_START
-
-    // Messages can arrive between attempts, so the size asked for may be too small again.
-    for _attempt in 0..PEEK_ATTEMPTS {
-        let buf: Vec<u8> = Vec.filled(capacity, 0u8)
-        let out_len: u32 = 0
-        let rc = provide { std.mem.Arena } {
-            let c_host = cstr(cfg.endpoint_host)?
-            let c_sas = cstr(sas_token)?
-            let c_ent = cstr(entity_path)?
-            AmqpNative.peek(
-                c_host, cfg.port, use_tls,
-                c_sas, c_ent,
-                is_dlq, from_seq, max_count, timeout_ms,
-                mut buf.items.slice_mut(0, buf.len()), mut out_len,
-            )
-        }
-        if rc == BUFFER_TOO_SMALL {
-            let .Some(larger) = peek_capacity(out_len.to_u64()) else {
-                fail sb_core.SbError.Transport { detail: "these messages take up ${out_len / 1_048_576} MiB, more than can be shown at once" }
-            }
-            capacity = larger
-            continue
-        }
-
-        let text = std.text.from_utf8_slice(buf.view_of()[0..out_len.to_u64()]) ?? "invalid UTF-8 from AMQP layer"
-        if rc == BUSY {
-            fail sb_core.SbError.Refused { detail: text }
-        }
-        if rc != 0 {
-            fail sb_core.SbError.Transport { detail: text }
-        }
-        return decode_peek_json(text)?
+    let buf: Vec<u8> = Vec.filled(PEEK_BUFFER_START, 0u8)
+    let out_len: u32 = 0
+    let kept: u64 = 0
+    let rc = provide { std.mem.Arena } {
+        let c_host = cstr(cfg.endpoint_host)?
+        let c_sas = cstr(sas_token)?
+        let c_ent = cstr(entity_path)?
+        AmqpNative.peek(
+            c_host, cfg.port, use_tls,
+            c_sas, c_ent,
+            is_dlq, from_seq, max_count, timeout_ms,
+            mut buf.items.slice_mut(0, buf.len()), mut out_len, mut kept,
+        )
     }
-    fail sb_core.SbError.Transport { detail: "messages kept growing while they were read; try again" }
+    let len = out_len.to_u64()
+    if rc == BUFFER_TOO_SMALL {
+        let fits = len <= PEEK_BUFFER_MAX
+        buf = Vec.filled(if fits { len } else { 0 }, 0u8)
+        AmqpNative.take_kept(kept, mut buf.items.slice_mut(0, buf.len()))
+        if !fits { fail sb_core.SbError.TooLarge { mebibytes: len / 1_048_576 } }
+    }
+
+    let text = std.text.from_utf8_slice(buf.view_of()[0..len]) ?? "invalid UTF-8 from AMQP layer"
+    if rc == BUSY {
+        fail sb_core.SbError.Refused { detail: text }
+    }
+    if rc != 0 && rc != BUFFER_TOO_SMALL {
+        fail sb_core.SbError.Transport { detail: text }
+    }
+    decode_peek_json(text)?
 }
 
 /// Sends a single AMQP 1.0 message to the target entity path.

@@ -11,6 +11,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "sb_amqp_peek",
+            "sb_amqp_take_kept",
             "sb_amqp_send",
             "sb_amqp_resend",
             "sb_amqp_replay_dlq",
