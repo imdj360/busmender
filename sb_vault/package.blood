@@ -14,5 +14,9 @@ Package {
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
             frameworks: ["Security", "CoreFoundation"]
         }
+        linux: Link {
+            c_sources: ["csrc/sb_vault_none.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
     }
 }

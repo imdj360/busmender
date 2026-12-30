@@ -8,7 +8,16 @@ It lists queues, topics and subscriptions, shows the messages in them, and can p
 
 This is a showcase: a real tool, built to find out what a desktop app in a pre-alpha language is like. If you need a more complete tool, look at [Service Bus Explorer](https://github.com/paolosalvatori/ServiceBusExplorer), the established choice on Windows, or [Dispatched](https://github.com/Horizon-Tech-doo/dispatched), which runs on macOS, Windows and Linux. Dispatched is a public preview, and its authors say it is not ready for production use yet.
 
-## Try it
+## Download
+
+There is no published release yet. The scripts in [packaging](packaging) build these files:
+
+- **Mac** (Apple Silicon, macOS 15 or later): `packaging/macos/build.sh` makes a zip of about 6 MB with the app. Unzip it and move Blood SBX to Applications. The command line is inside, at `Blood SBX.app/Contents/MacOS/sbx`.
+- **Linux** (Debian 12, Ubuntu 24.04 or newer): `packaging/linux/build.sh` makes an archive with the `sbx` command line. It needs the `ca-certificates` package. There is no window yet, and connections cannot be saved.
+
+The Mac app is not signed with an Apple Developer account, so macOS blocks it the first time you open it. If you trust the source of your copy, open System Settings, go to Privacy & Security, scroll down and choose "Open Anyway" next to Blood SBX.
+
+## Build it
 
 You need an Apple Silicon Mac, Blood v0.0.28 and Qpid Proton:
 
@@ -60,13 +69,21 @@ blood build sb_cli.main -o ./target/sbx
 ./target/sbx peek orders --saved prod --json   # a connection the app saved, whole messages as JSON
 ```
 
-It can also replay, purge and send. `replay` and `purge` only tell what they would do, until you add `--yes`:
+It can also replay, purge, send, manage filters and delete entities. Whatever removes something only tells what it would do, until you add `--yes`:
 
 ```sh
 ./target/sbx replay orders --reason BadJson          # says how many, and changes nothing
 ./target/sbx replay orders --reason BadJson --yes    # or --seq 12,15, or --all
 ./target/sbx purge orders --yes                      # permanently deletes every dead letter
 echo '{"id": 1}' | ./target/sbx send orders --body -
+
+./target/sbx send orders --body hi --at 2h           # deliver it later; prints its number
+./target/sbx cancel orders --seq 1001 --yes          # cancel it before then
+
+./target/sbx filters events/Subscriptions/billing
+./target/sbx add-filter events/Subscriptions/billing --name big --sql "amount > 100"
+./target/sbx delete-filter events/Subscriptions/billing --name '$Default' --yes
+./target/sbx delete old-queue                        # says what is in it, and changes nothing
 ```
 
 Like the app, `replay` gives copies a new message ID when the target may discard repeated ones, and it reaches the first 500 dead letters. When something was skipped or stopped early, `sbx` says why and exits with status 1.
@@ -83,7 +100,7 @@ claude mcp add blood-sbx -- "$PWD/target/sbx" mcp --saved prod
 
 You choose the namespace when you add the server, and the assistant cannot switch to another one. It never sees the connection string. Run `./target/sbx list --saved prod` once before that and choose "Always Allow", or the server waits for your permission when the assistant starts it.
 
-Add `--allow-changes` after `mcp` to also let the assistant replay dead letters and send messages. A replay first tells what it would do, and the assistant is asked to show you that before it confirms. That is a request to the assistant, not a lock, so keep your client's own approval for these tools switched on. There is no tool to purge.
+Add `--allow-changes` after `mcp` to also let the assistant replay dead letters and send messages, now or later. A replay first tells what it would do, and the assistant is asked to show you that before it confirms. That is a request to the assistant, not a lock, so keep your client's own approval for these tools switched on. There is no tool to purge, to cancel scheduled messages, or to change filters or entities.
 
 **The assistant, and the company that runs it, will see the messages it reads.** Leave this off for namespaces with personal or confidential data. Messages can also contain text written to mislead an assistant. The server cannot change anything unless you allow it, but other tools you gave the assistant might.
 
@@ -94,20 +111,24 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 - **Group** dead letters by reason, most common first. Click a reason to hide or show its messages. The counts cover the messages that are loaded, not the whole queue.
 - **Export** one message, a group or everything shown as JSON to your Downloads folder. Bodies are kept exactly as sent, and property values are written as text. Binary bodies are Base64.
 - **Send** a message, including to queues that require a session ID.
+- **Schedule** a message for later, and cancel it before it is delivered. Azure does not list what is scheduled on a topic, so note the number you get there: it is the only way to cancel it.
 - **Edit and resend** a copy of an active message. The original stays where it is.
 - **Replay** a dead letter, edited or unchanged. The original is removed only after the broker has accepted the copy.
 - **Replay a group**: all loaded dead letters with the same reason, in batches of 20. You can stop between batches. Refused messages are skipped and listed, and the replay stops if it is unclear whether a copy arrived.
 - **Purge** a dead-letter queue. You type its name to confirm, and it cannot be undone. Messages are deleted in batches of 500 and counted once the broker confirms them, and you can stop between batches.
-- **Create and edit** queues, topics and subscriptions: lock duration, expiry, maximum deliveries, sessions and duplicate detection. An edit changes only what you changed and keeps every other setting. Deleting entities is not possible.
+- **Create and edit** queues, topics and subscriptions: lock duration, expiry, maximum deliveries, sessions and duplicate detection. An edit changes only what you changed and keeps every other setting.
+- **Filter** what a subscription receives, with SQL or with exact values, and change matching messages with an SQL action. It warns you when a filter such as `$Default` still lets everything through. Filters that it could not write back completely, such as those with numbers as property values, are only shown.
+- **Delete** a queue, topic or subscription with everything in it. You type its name to confirm, and it cannot be undone.
 
 Replay has one trap that is easy to miss. A queue with duplicate detection accepts a message whose ID it has already seen, then silently drops it. Replaying with the original ID would then delete the dead letter and deliver nothing. Blood SBX asks for a new ID when the target has duplicate detection, or when it cannot tell. A group replay gives every copy a new ID in those cases.
 
 ## What isn't built yet
 
-- Deleting entities, and editing subscription filters, forwarding or access rules
+- Editing forwarding or access rules
+- Creating or editing entities from the command line
 - Replaying a message that is not among the first 500 dead letters
 - Microsoft Entra sign-in without the Azure CLI, and for Azure Government or Azure China
-- Windows and Linux builds, and a ready-made download
+- A window for Linux, saved connections on Linux, and anything for Windows
 
 ## What Blood made easier
 
@@ -117,7 +138,7 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 fn run_read(request: ReadRequest) -> ReadResult needs { sb_core.ServiceBusRead } {
 ```
 
-Add a call that sends a message to that function, and it no longer compiles. Creating entities is a third permission, `ServiceBusAdmin`, so code that may send messages cannot create a queue. Packages have limits too: `sb_core`, which parses connection strings and signs tokens, declares `caps: []` and has no access to the network or the disk. The read-only switch in the window is an ordinary runtime check, not a compiler guarantee.
+Add a call that sends a message to that function, and it no longer compiles. Creating and deleting entities is a third permission, `ServiceBusAdmin`, so code that may send messages cannot delete a queue. Packages have limits too: `sb_core`, which parses connection strings and signs tokens, declares `caps: []` and has no access to the network or the disk. The read-only switch in the window is an ordinary runtime check, not a compiler guarantee.
 
 **Tests swap the outside world.** The clock, the file system, HTTP and Service Bus are all services, so a test provides its own. The function above runs against an in-memory store in one test and a real AMQP connection in another.
 
@@ -158,6 +179,8 @@ sb_client/       Talks to Service Bus
 sb_vault/        Saved connections in the macOS Keychain, through a little C
 sb_app/          The app
   state          Everything on screen, and what each action does
+  rules          Filters, and deleting entities
+  schedule       Messages for later
   connections    Opening, saving and deleting connections
   live           Hands work to the worker threads and applies the results
   views, theme   Drawing
@@ -165,6 +188,7 @@ sb_app/          The app
 sb_cli/          The sbx command line
 sb_testbroker/   A small AMQP broker in C, used only by tests
 sb_e2e/          Tests that run the app's logic against that broker
+packaging/       Builds the downloads for Mac and Linux
 emulator/        Docker setup for Microsoft's emulator
 ```
 
