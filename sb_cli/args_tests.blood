@@ -41,7 +41,7 @@ test "asking for help wins" {
 }
 
 test "a mistake is refused instead of ignored" {
-    assert usage_error("purge orders") == "unknown command 'purge'"
+    assert usage_error("delete orders") == "unknown command 'delete'"
     assert usage_error("peek orders --dql") == "unknown option '--dql'"
     assert usage_error("peek orders --max") == "--max needs a value"
     assert usage_error("peek orders --max lots") == "--max needs a number from 1 to 5000"
@@ -63,4 +63,38 @@ test "the entity of the connection string is used when none is named" {
     assert with_entity(.List { filter: "" }, "")? == .List { filter: "" }
     let missing = try with_entity(.Reasons { entity: "", max: 5 }, "")
     assert missing is .Err(_)
+}
+
+test "changes have to be confirmed" {
+    assert parsed("replay orders --all")?.command == .Replay { entity: "orders", pick: .All, confirmed: false }
+    assert !parsed("replay orders --all")?.command.changes()
+    assert parsed("replay orders --all --yes")?.command.changes()
+    assert parsed("purge orders")?.command == .Purge { entity: "orders", confirmed: false }
+    assert !parsed("purge orders")?.command.changes()
+    assert parsed("purge orders --yes")?.command.changes()
+    assert !parsed("peek orders")?.command.changes()
+}
+
+test "replay needs one clear choice of dead letters" {
+    assert parsed("replay orders --seq 12,15,12")?.command == .Replay { entity: "orders", pick: .Sequences { list: [12, 15] }, confirmed: false }
+    assert parse_args(["replay", "orders", "--reason", "Too many tries"])?.command == .Replay { entity: "orders", pick: .Reason { text: "Too many tries" }, confirmed: false }
+    assert usage_error("replay orders").starts_with("choose the dead letters")
+    assert usage_error("replay orders --all --seq 1").starts_with("choose the dead letters")
+    assert usage_error("replay orders --seq 1,x").starts_with("--seq needs sequence numbers")
+    assert usage_error("replay orders --seq 1,").starts_with("--seq needs sequence numbers")
+    assert usage_error("peek orders --yes") == "--yes does not apply to 'peek'"
+    assert usage_error("purge orders --all") == "--all does not apply to 'purge'"
+}
+
+test "send takes a body and optional fields" {
+    let want = sb_core.MessageDraft { message_id: "m1", correlation_id: "c1", session_id: "s1", content_type: "text/plain", body: "-" }
+    assert parsed("send orders --body - --id m1 --correlation-id c1 --session s1 --content-type text/plain")?.command == .Send { entity: "orders", draft: want }
+    assert usage_error("send orders").starts_with("--body is missing")
+    assert parsed("send orders --body x")?.command.changes()
+}
+
+test "the demo data cannot be changed" {
+    assert parsed("replay orders --all --demo")?.source == .Demo
+    assert usage_error("replay orders --all --yes --demo") == "the demo data cannot be changed from here"
+    assert usage_error("send orders --body x --demo") == "the demo data cannot be changed from here"
 }

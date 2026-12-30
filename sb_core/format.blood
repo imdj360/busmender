@@ -82,6 +82,9 @@ priv fn contains_ci(haystack: str, lower_needle: str) -> bool {
     std.text.ascii_lower_str(haystack).contains(lower_needle)
 }
 
+/// Stands for an empty dead-letter reason.
+pub const NO_REASON: str = "No reason given"
+
 /// Dead letters that failed for the same reason.
 pub struct ReasonGroup {
     reason: str
@@ -89,7 +92,7 @@ pub struct ReasonGroup {
 }
 
 pub fn ReasonGroup.label(g: ReasonGroup) -> str {
-    if g.reason.is_empty() { "No reason given" } else { g.reason.clone() }
+    if g.reason.is_empty() { NO_REASON.clone() } else { g.reason.clone() }
 }
 
 /// Groups `msgs` by dead-letter reason, largest group first. Messages keep their order.

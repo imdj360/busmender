@@ -49,7 +49,7 @@ Azure connections start read-only. Add `--read-only` to start the emulator that 
 
 ### From the command line
 
-`sbx` reads a namespace without opening a window. It has no command that sends or removes a message.
+`sbx` works without opening a window. The commands that read cannot change anything: the compiler checks that.
 
 ```sh
 blood build sb_cli.main -o ./target/sbx
@@ -59,6 +59,17 @@ blood build sb_cli.main -o ./target/sbx
 ./target/sbx peek orders --dlq --max 10        # uses SBX_CONNECTION_STRING
 ./target/sbx peek orders --saved prod --json   # a connection the app saved, whole messages as JSON
 ```
+
+It can also replay, purge and send. `replay` and `purge` only tell what they would do, until you add `--yes`:
+
+```sh
+./target/sbx replay orders --reason BadJson          # says how many, and changes nothing
+./target/sbx replay orders --reason BadJson --yes    # or --seq 12,15, or --all
+./target/sbx purge orders --yes                      # permanently deletes every dead letter
+echo '{"id": 1}' | ./target/sbx send orders --body -
+```
+
+Like the app, `replay` gives copies a new message ID when the target may discard repeated ones, and it reaches the first 500 dead letters. When something was skipped or stopped early, `sbx` says why and exits with status 1.
 
 Results go to standard output and everything else to standard error, so the JSON can be piped into other tools. `sbx help` lists all options. macOS asks for your permission when `sbx` reads a connection that the app saved, and `sbx` waits for your answer. Choose "Always Allow" to be asked only once per build.
 
@@ -72,7 +83,7 @@ claude mcp add blood-sbx -- "$PWD/target/sbx" mcp --saved prod
 
 You choose the namespace when you add the server, and the assistant cannot switch to another one. It never sees the connection string. Run `./target/sbx list --saved prod` once before that and choose "Always Allow", or the server waits for your permission when the assistant starts it.
 
-**The assistant, and the company that runs it, will see the messages it reads.** Leave this off for namespaces with personal or confidential data. Messages can also contain text written to mislead an assistant. `sbx` cannot change anything, but other tools you gave the assistant might.
+**The assistant, and the company that runs it, will see the messages it reads.** Leave this off for namespaces with personal or confidential data. Messages can also contain text written to mislead an assistant. The server cannot change anything, but other tools you gave the assistant might.
 
 ## What it does
 

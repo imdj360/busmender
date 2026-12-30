@@ -6,6 +6,8 @@ pub struct Output {
     note: str = ""
     /// Where to continue when a peek stopped at its limit; 0 otherwise.
     next_seq: u64 = 0
+    /// Whether the command could not do all it was asked to.
+    failed: bool = false
 }
 
 /// Messages asked for at a time. Every request opens a connection, which takes most of the time.
@@ -16,7 +18,9 @@ const PAGE: u32 = 1000
 pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let json = call.json
     match call.command {
-        .Help | .Saved | .Mcp => Output { text: "" }
+        .Help | .Saved | .Mcp | .Send { .. } => Output { text: "" }
+        .Replay { entity, pick, .. } => preview_replay(plan_replay(entity, pick)?, json)
+        .Purge { entity, .. } => preview_purge(entity, json)?
         .List { filter } => {
             let entities = sb_core.ServiceBusRead.list_entities()?.filter { e => sb_core.entity_matches(e, filter) }
             Output { text: if json { entities_to_json(entities, counts_known) } else { entity_table(entities, counts_known) } }
@@ -46,7 +50,7 @@ pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_co
     }
 }
 
-priv fn peek_up_to(
+fn peek_up_to(
     entity: str,
     sub_queue: sb_core.SubQueue,
     from_seq: u64,
@@ -169,7 +173,7 @@ pub fn names_to_json(names: Vec<str>) -> str {
     pretty(w.finish())
 }
 
-priv fn pretty(compact: str) -> str {
+fn pretty(compact: str) -> str {
     std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact.clone() }
 }
 

@@ -11,6 +11,15 @@ pub enum Source {
     Saved { name: str }
 }
 
+/// Which dead letters to replay.
+@derive(Eq)
+pub enum Pick {
+    All
+    /// Those that failed for this reason, as `reasons` prints it.
+    Reason { text: str }
+    Sequences { list: Vec<u64> }
+}
+
 @derive(Eq)
 pub enum Command {
     Help
@@ -20,6 +29,12 @@ pub enum Command {
     /// An empty `entity` means the one in the connection string.
     Peek { entity: str, sub_queue: sb_core.SubQueue, from_seq: u64, max: u32, filter: str }
     Reasons { entity: str, max: u32 }
+    /// Without `confirmed`, only tells what it would do.
+    Replay { entity: str, pick: Pick, confirmed: bool }
+    /// Without `confirmed`, only tells what it would do.
+    Purge { entity: str, confirmed: bool }
+    /// A `body` of `-` stands for standard input.
+    Send { entity: str, draft: sb_core.MessageDraft }
     /// Serves the read commands to an AI assistant until standard input closes.
     Mcp
 }
@@ -40,6 +55,14 @@ pub struct UsageError {
 
 const MAX_MESSAGES: u64 = 5000
 
+/// Whether running `c` can change the namespace.
+pub fn Command.changes(c: Command) -> bool {
+    match c {
+        .Send { .. } | .Replay { confirmed: true, .. } | .Purge { confirmed: true, .. } => true
+        _ => false
+    }
+}
+
 pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let words: Vec<str> = []
     // Options that only some commands take.
@@ -51,6 +74,9 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let from_seq: u64 = 0
     let max: Option<u64> = .None
     let filter = ""
+    let picks: Vec<Pick> = []
+    let confirmed = false
+    let draft = sb_core.MessageDraft {}
 
     if args.is_empty() { return Invocation { command: .Help } }
     for a in args { if a == "--help" || a == "-h" || a == "help" { return Invocation { command: .Help } } }
@@ -91,6 +117,15 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
                 max = .Some(n)
             }
             "--filter" => { filter = value_of(args, a, mut i)? }
+            "--seq" => { picks.push(.Sequences { list: sequences_of(value_of(args, a, mut i)?)? }) }
+            "--reason" => { picks.push(.Reason { text: value_of(args, a, mut i)? }) }
+            "--all" => { picks.push(.All) }
+            "--yes" => { confirmed = true }
+            "--body" => { draft.body = value_of(args, a, mut i)? }
+            "--id" => { draft.message_id = value_of(args, a, mut i)? }
+            "--correlation-id" => { draft.correlation_id = value_of(args, a, mut i)? }
+            "--session" => { draft.session_id = value_of(args, a, mut i)? }
+            "--content-type" => { draft.content_type = value_of(args, a, mut i)? }
             _ => fail UsageError { detail: "unknown option '$a'" }
         }
         given.push(a)
@@ -125,13 +160,43 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             options.push("--max")
             Command.Reasons { entity, max: (max ?? 500).to_u32() }
         }
+        "replay" => {
+            max_words = 2
+            for o in ["--seq", "--reason", "--all", "--yes"] { options.push(o.clone()) }
+            if picks.len() != 1 { fail UsageError { detail: "choose the dead letters to replay with one of --seq, --reason and --all" } }
+            Command.Replay { entity, pick: picks[0].clone(), confirmed }
+        }
+        "purge" => {
+            max_words = 2
+            options.push("--yes")
+            Command.Purge { entity, confirmed }
+        }
+        "send" => {
+            max_words = 2
+            for o in ["--body", "--id", "--correlation-id", "--session", "--content-type"] { options.push(o.clone()) }
+            if !given.contains("--body") { fail UsageError { detail: "--body is missing; use '--body -' to read it from standard input" } }
+            Command.Send { entity, draft }
+        }
         _ => fail UsageError { detail: "unknown command '$name'" }
     }
     if words.len() > max_words { fail UsageError { detail: "unexpected '${words[max_words]}'" } }
     for o in given {
         if !options.contains(o) { fail UsageError { detail: "$o does not apply to '$name'" } }
     }
+    if source == .Demo && command.changes() { fail UsageError { detail: "the demo data cannot be changed from here" } }
     Invocation { command, source, json }
+}
+
+/// Reads numbers separated by commas.
+priv fn sequences_of(text: str) -> Vec<u64> fails { UsageError } {
+    let list: Vec<u64> = []
+    for part in text.split(",") {
+        let n = std.num.parse_u64(part.trim()) catch {
+            _ => fail UsageError { detail: "--seq needs sequence numbers, such as 12 or 12,15" }
+        }
+        if !list.contains(n) { list.push(n) }
+    }
+    list
 }
 
 priv fn value_of(args: Vec<str>, option: str, mut i: u64) -> str fails { UsageError } {
@@ -146,6 +211,9 @@ pub fn with_entity(command: Command, fallback: str) -> Command fails { UsageErro
         .Peek { entity, sub_queue, from_seq, max, filter } => {
             .Peek { entity: entity_or(entity, fallback)?, sub_queue, from_seq, max, filter: filter.clone() }
         }
+        .Replay { entity, pick, confirmed } => .Replay { entity: entity_or(entity, fallback)?, pick: pick.clone(), confirmed }
+        .Purge { entity, confirmed } => .Purge { entity: entity_or(entity, fallback)?, confirmed }
+        .Send { entity, draft } => .Send { entity: entity_or(entity, fallback)?, draft: draft.clone() }
         .Reasons { entity, max } => .Reasons { entity: entity_or(entity, fallback)?, max }
         _ => command.clone()
     }

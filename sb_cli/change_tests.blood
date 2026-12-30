@@ -1,0 +1,138 @@
+namespace sb_cli
+
+/// Dead letters 1 to `count` of `orders`, as the test broker has them. Every third one failed for
+/// the reason `BadJson`.
+priv fn store_with(count: u64, detection: sb_core.DuplicateDetection) -> sb_core.MemStore {
+    let store = demo_store()
+    for b in mut store.buckets {
+        if b.entity.path != "orders" { continue }
+        b.entity.duplicate_detection = detection
+        b.dlq.clear()
+        for i in 1..count + 1 {
+            b.dlq.push(sb_core.ServiceBusMessage { sequence_number: i, message_id: "msg-$i", dead_letter_reason: if i % 3 == 0 { "BadJson" } else { "" } })
+        }
+    }
+    store
+}
+
+priv fn config_of(b: sb_testbroker.Broker) -> sb_core.ConnectionConfig {
+    let cfg = sb_core.ConnectionConfig.emulator("")
+    cfg.port = b.port
+    cfg
+}
+
+priv fn change(line: str) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite } fails { sb_core.SbError, UsageError } {
+    run_change(parse_args(line.split(" "))?)?
+}
+
+test "a replay sends the chosen dead letters back" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 90 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(90, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let one = change("replay orders --seq 5 --yes")?
+            assert one.text == "Replayed 1 of 1 dead letter to orders." && !one.failed
+            assert b.copied_message().contains("id=msg-5\n")
+            let out = change("replay orders --reason BadJson --yes")?
+            assert out.text == "Replayed 30 of 30 dead letters to orders."
+            assert out.note == "" && !out.failed
+            assert b.copies() == 31 && b.dlq_remaining() == 59
+        }
+    }
+}
+
+test "copies get a new ID unless the target is known to accept repeated ones" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        for detection in [sb_core.DuplicateDetection.On, .Unknown] {
+            let b = sb_testbroker.Broker.start(.{ dlq_messages: 1, detect_duplicates: true })
+            defer b.stop()
+            provide { sb_core.MemRead(store_with(1, detection)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+                let _ = change("replay orders --all --yes")?
+                assert b.discarded() == 0 && b.copies() == 1
+                assert b.copied_message().contains("id=replay-")
+            }
+        }
+    }
+}
+
+test "a replay that misses messages says so and fails" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(3, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let out = change("replay orders --seq 2,77 --yes")?
+            assert out.text == "Replayed 1 of 1 dead letter to orders." && out.failed
+            assert out.note == "Skipped #77: not among the first 500 dead letters"
+            let none = change("replay orders --reason Nope --yes")?
+            assert none.failed && none.note.contains("Nothing was changed")
+            assert b.copies() == 1
+        }
+    }
+}
+
+test "a refused replay is reported, also as JSON" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 2, reject_sends: true })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(2, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let out = change("replay orders --all --yes")?
+            assert out.failed && out.text == "Replayed 0 of 2 dead letters to orders."
+            assert out.note.starts_with("Skipped #1, #2: ") && out.note.contains("The queue is full.")
+            let json = change("replay orders --all --yes --json")?
+            assert json.failed && json.text.contains("\"replayed\": 0") && json.text.contains("The queue is full.")
+            assert b.dlq_remaining() == 2
+        }
+    }
+}
+
+test "a replay stops when it is unclear whether a copy arrived" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 45, ignore_completion: true })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(45, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let out = change("replay orders --all --yes")?
+            assert out.failed && out.note.starts_with("Stopped early: message 1: ")
+            assert b.copies() == 1
+        }
+    }
+}
+
+test "a purge deletes every dead letter" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 620 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(3, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let out = change("purge orders --yes")?
+            assert out.text == "Deleted 620 dead letters from orders." && !out.failed
+            assert b.dlq_remaining() == 0
+        }
+    }
+}
+
+test "send delivers the message as given" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(1, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let out = change("send orders --body hello --id m1 --session s1 --content-type text/plain")?
+            assert out.text == "Sent 1 message to orders."
+            b.wait_idle()
+            let copy = b.copied_message()
+            for part in ["id=m1\n", "session=s1\n", "content_type=text/plain\n", "body=hello\n"] { assert copy.contains(part) }
+        }
+    }
+}
+
+test "without --yes a change is only described" {
+    provide { sb_core.MemRead(store_with(6, .On)) } {
+        let replay = run_command(parse_args(["replay", "orders", "--reason", "BadJson"])?, true)?
+        assert replay.text.starts_with("Would replay 2 dead letters from orders to orders.")
+        assert replay.text.contains("new message ID")
+        assert replay.note.contains("Nothing was changed") && !replay.failed
+        let unnamed = run_command(parse_args(["replay", "orders", "--reason", "No reason given"])?, true)?
+        assert unnamed.text.starts_with("Would replay 4 dead letters")
+        let purge = run_command(parse_args(["purge", "orders"])?, true)?
+        assert purge.text.starts_with("Would permanently delete 6 dead letters from orders.")
+        assert run_command(parse_args(["purge", "orders", "--json"])?, true)?.text.contains("\"wouldDelete\": 6")
+    }
+}
