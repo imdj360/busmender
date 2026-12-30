@@ -1,0 +1,62 @@
+namespace sb_vault
+
+shareable extern service KeychainNative {
+    fn list(service: std.ffi.CStr, mut out_buf: [u8], mut out_len: u32) -> i32 = "sb_vault_list"
+    fn add(service: std.ffi.CStr, account: std.ffi.CStr, secret: [u8], mut err_buf: [u8], mut err_len: u32) -> i32 = "sb_vault_add"
+    fn load(service: std.ffi.CStr, account: std.ffi.CStr, mut out_buf: [u8], mut out_len: u32) -> i32 = "sb_vault_load"
+    fn remove(service: std.ffi.CStr, account: std.ffi.CStr, mut err_buf: [u8], mut err_len: u32) -> i32 = "sb_vault_remove"
+}
+
+const BUFFER_SIZE: u64 = 64 * 1024
+
+/// The macOS Keychain. `service` is the name its entries are filed under.
+pub layer Keychain(service: str): Vault needs { KeychainNative } {
+    fn list() -> Vec<str> fails { VaultError } {
+        let buf: Vec<u8> = Vec.filled(BUFFER_SIZE, 0u8)
+        let len: u32 = 0
+        let rc = provide { std.mem.Arena } {
+            KeychainNative.list(cstr(service)?, mut buf.items.slice_mut(0, buf.len()), mut len)
+        }
+        let out: Vec<str> = []
+        for line in answer(rc, buf, len)?.split("\n") { if !line.is_empty() { out.push(line.clone()) } }
+        out
+    }
+    fn save(name: str, secret: str) fails { VaultError } {
+        let buf: Vec<u8> = Vec.filled(1024, 0u8)
+        let len: u32 = 0
+        let bytes = std.bytes.of_str(secret)
+        let rc = provide { std.mem.Arena } {
+            KeychainNative.add(cstr(service)?, cstr(name)?, bytes.view_of(), mut buf.items.slice_mut(0, buf.len()), mut len)
+        }
+        let _ = answer(rc, buf, len)?
+    }
+    fn load(name: str) -> str fails { VaultError } {
+        let buf: Vec<u8> = Vec.filled(BUFFER_SIZE, 0u8)
+        let len: u32 = 0
+        let rc = provide { std.mem.Arena } {
+            KeychainNative.load(cstr(service)?, cstr(name)?, mut buf.items.slice_mut(0, buf.len()), mut len)
+        }
+        answer(rc, buf, len)?
+    }
+    fn remove(name: str) fails { VaultError } {
+        let buf: Vec<u8> = Vec.filled(1024, 0u8)
+        let len: u32 = 0
+        let rc = provide { std.mem.Arena } {
+            KeychainNative.remove(cstr(service)?, cstr(name)?, mut buf.items.slice_mut(0, buf.len()), mut len)
+        }
+        let _ = answer(rc, buf, len)?
+    }
+}
+
+/// The text a call left in `buf`, which describes the error when `rc` is not 0.
+priv fn answer(rc: i32, buf: Vec<u8>, len: u32) -> str fails { VaultError } {
+    let text = std.text.from_utf8_slice(buf.view_of()[0..len.to_u64()]) ?? "the Keychain returned text that is not UTF-8"
+    if rc != 0 { fail VaultError { detail: text } }
+    text
+}
+
+priv fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { VaultError } {
+    std.ffi.CStr.from_str(s) catch {
+        _ => fail VaultError { detail: "a name cannot contain a NUL character" }
+    }
+}

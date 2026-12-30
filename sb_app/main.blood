@@ -6,7 +6,7 @@ pub enum WinId {
 }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, tls.Unaudited, sb_client.AmqpNative, ui.WindowHost } {
+    provide { http.Client.Host, tls.Unaudited, sb_client.AmqpNative, sb_vault.KeychainNative, ui.WindowHost } {
         let args = std.os.args()
         let cfg = sb_core.ConnectionConfig.demo()
         let read_only = true
@@ -59,25 +59,45 @@ pub fn main() -> u8 {
 
         let jobs = std.sync.Channel.new<sb_client.LiveJob>(0)
         let results = std.sync.Channel.new<sb_client.LiveResult>(0)
+        let vault_jobs = std.sync.Channel.new<sb_vault.VaultJob>(0)
+        let vault_results = std.sync.Channel.new<sb_vault.VaultResult>(0)
         scope {
+            // On its own thread, as the Keychain may be waiting for the user's permission.
+            let vault_worker = fork {
+                provide { sb_vault.Keychain(KEYCHAIN_SERVICE) } { sb_vault.serve_vault_jobs(vault_jobs, vault_results) }
+            }
             let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for _ in 0..LIVE_WORKERS { workers.push_linear(fork { sb_client.serve_live_jobs(jobs, results) }) }
-            run_window(mut state, "${std.sys.Env.var("HOME") ?? "."}/Downloads", jobs, results)
+            run_window(mut state, "${std.sys.Env.var("HOME") ?? "."}/Downloads", jobs, results, vault_jobs, vault_results)
             // Stopping a replay between the copy and the removal would leave a duplicate.
             while state.write_running {
                 let result = results.recv() catch { std.sync.ChannelClosed => break }
                 state.apply_live_result(result)
             }
-            // A read may be stuck in a C call for another ten seconds, and has nothing to lose.
-            if state.reads_running > 0 { provide { std.os.Libc } { std.os.exit(0) } }
+            while state.is_changing_vault() {
+                let _ = state.pump_vault(vault_jobs, vault_results)
+                if !state.vault_running { continue }
+                let result = vault_results.recv() catch { std.sync.ChannelClosed => break }
+                state.apply_vault_result(result)
+            }
+            // A read may be stuck in a C call for another ten seconds, and has nothing to lose. The
+            // same goes for a Keychain request that nobody answers.
+            if state.reads_running > 0 || state.vault_running { provide { std.os.Libc } { std.os.exit(0) } }
             jobs.close()
+            vault_jobs.close()
+            vault_worker.cancel()
             Vec.drain_with(move workers) { move worker => worker.cancel() }
         }
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move results)
+        std.sync.Channel.release(move vault_jobs)
+        std.sync.Channel.release(move vault_results)
         0u8
     }
 }
+
+/// What the saved connections are filed under in the Keychain.
+const KEYCHAIN_SERVICE: str = "Blood SBX"
 
 /// How often the window looks for results while work is running, in milliseconds.
 const LIVE_POLL_MS: u64 = 15
@@ -87,6 +107,8 @@ priv fn run_window(
     export_dir: str,
     jobs: std.sync.Channel<sb_client.LiveJob>,
     results: std.sync.Channel<sb_client.LiveResult>,
+    vault_jobs: std.sync.Channel<sb_vault.VaultJob>,
+    vault_results: std.sync.Channel<sb_vault.VaultResult>,
 ) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
     let r = ui.app.Runner.open<WinId, Msg>()
     defer r.close()
@@ -103,7 +125,8 @@ priv fn run_window(
             apply_msg,
         )
         let saved = state.save_export(export_dir)
-        if state.pump_live(jobs, results) || saved { r.invalidate(.Main) }
-        r.set_idle_wait_ms(if state.is_working() { LIVE_POLL_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+        let connections = state.pump_vault(vault_jobs, vault_results)
+        if state.pump_live(jobs, results) || saved || connections { r.invalidate(.Main) }
+        r.set_idle_wait_ms(if state.is_working() || state.vault_running { LIVE_POLL_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS })
     }
 }

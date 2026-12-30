@@ -1,5 +1,5 @@
 Workspace {
-    members: ["sb_core", "sb_client", "sb_app", "sb_testbroker", "sb_e2e"]
+    members: ["sb_core", "sb_client", "sb_vault", "sb_app", "sb_testbroker", "sb_e2e"]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }

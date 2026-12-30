@@ -1,0 +1,58 @@
+namespace sb_vault
+
+/// Keeps secrets by name, outside the app's own files.
+pub service Vault {
+    fn list() -> Vec<str> fails { VaultError }
+    /// Fails when `name` is taken.
+    fn save(name: str, secret: str) fails { VaultError }
+    /// May wait for the user to give permission.
+    fn load(name: str) -> str fails { VaultError }
+    fn remove(name: str) fails { VaultError }
+}
+
+pub struct VaultError {
+    detail: str
+}
+
+pub enum VaultJob {
+    List
+    Save { name: str, secret: str }
+    Load { name: str }
+    Remove { name: str }
+}
+
+pub struct VaultResult {
+    job: VaultJob
+    /// For `List`.
+    names: Vec<str> = []
+    /// For `Load`.
+    secret: str = ""
+    /// Empty when the job succeeded.
+    error: str = ""
+}
+
+pub fn run_vault_job(job: VaultJob) -> VaultResult needs { Vault } {
+    let out = VaultResult { job: job.clone() }
+    try {
+        match job {
+            .List => { out.names = Vault.list()? }
+            .Save { name, secret } => Vault.save(name, secret)?
+            .Load { name } => { out.secret = Vault.load(name)? }
+            .Remove { name } => Vault.remove(name)?
+        }
+    } catch {
+        VaultError { detail } => { out.error = detail }
+    }
+    out
+}
+
+/// Runs jobs until `jobs` is closed. Meant for a worker thread.
+pub fn serve_vault_jobs(
+    jobs: std.sync.Channel<VaultJob>,
+    results: std.sync.Channel<VaultResult>,
+) needs { Vault } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed => break }
+        let _ = results.try_send(run_vault_job(job))
+    }
+}

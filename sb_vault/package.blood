@@ -1,0 +1,18 @@
+Package {
+    name: "sb_vault"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "sb_vault_list",
+            "sb_vault_add",
+            "sb_vault_load",
+            "sb_vault_remove",
+        ]
+        macos: Link {
+            c_sources: ["csrc/sb_vault.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            frameworks: ["Security", "CoreFoundation"]
+        }
+    }
+}

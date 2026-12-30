@@ -33,7 +33,7 @@ export SBX_CONNECTION_STRING="Endpoint=sb://<namespace>.servicebus.windows.net/;
 ./target/blood-sbx
 ```
 
-You can also paste a connection string into the Connect dialog, or pass it with `--connection-string`. Other users of the same computer can see command-line arguments, so prefer the variable.
+You can also paste a connection string into the Connect dialog. Give it a name there to save it in the macOS Keychain and open it later with one click. Or pass it with `--connection-string`. Other users of the same computer can see command-line arguments, so prefer the variable.
 
 Azure connections start read-only. Add `--read-only` to start the emulator that way too.
 
@@ -54,7 +54,7 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 
 - Purging a live dead-letter queue (demo mode only)
 - Replaying a message that is not among the first 500 dead letters
-- Microsoft Entra sign-in and saved connections
+- Microsoft Entra sign-in
 - Windows and Linux builds, and a ready-made download
 
 ## What Blood made easier
@@ -91,6 +91,8 @@ Add a call that sends a message to that function, and it no longer compiles. Pac
 - Blood's own TLS package is unaudited, and the app uses it to list entities over HTTPS. AMQP connections use OpenSSL through Proton, and both check the server's certificate.
 - To find dead letters, replay locks the ones ahead of them, up to 500, and then releases those it did not replay. In a long queue, they can take until their locks expire to become available to other receivers.
 
+- A saved connection string includes its key. macOS lets the build that saved it read it, and may ask for your permission after you rebuild the app.
+
 ## How it is put together
 
 ```text
@@ -100,8 +102,10 @@ sb_client/       Talks to Service Bus
   amqp_ffi       Blood bindings for the C layer
   mgmt_http      Lists Azure entities over HTTPS
   jobs           Reads and writes that run on worker threads
+sb_vault/        Saved connections in the macOS Keychain, through a little C
 sb_app/          The app
   state          Everything on screen, and what each action does
+  connections    Opening, saving and deleting connections
   live           Hands work to the worker threads and applies the results
   views, theme   Drawing
   main           Command line, window and threads

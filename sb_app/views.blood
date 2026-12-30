@@ -591,6 +591,7 @@ priv fn draw_connect_modal(s: AppState, mut v: ui.View<Msg>) {
         v.col("conn_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             v.text("cm_title", "Connect to Azure Service Bus", title_st)
             v.text("cm_sub", "Paste a connection string, launch the local Docker emulator, or stay in Demo Mode.", sub_st)
+            if !s.saved_names.is_empty() { draw_saved_connections(s, mut v) }
             v.field(
                 "cm_input",
                 "Endpoint=sb://namespace.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=...",
@@ -598,12 +599,59 @@ priv fn draw_connect_modal(s: AppState, mut v: ui.View<Msg>) {
                 ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(36.0), style: input_style(mut v) },
                 { move text => Msg.SetConnInput { text } },
             )
+            v.field(
+                "cm_name",
+                "Name, to save it in the macOS Keychain (optional)",
+                s.conn_name,
+                ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) },
+                { move text => Msg.SetConnName { text } },
+            )
+            if !s.conn_error.is_empty() {
+                v.text("cm_error", s.conn_error, text_style(mut v, col_red(), font_regular(12.0)))
+            }
             v.row("cm_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.button_styled("cm_demo", "Demo Mode", btn_secondary_style(mut v), .ConnectDemo)
                 v.button_styled("cm_emu", "Local Emulator (:5672)", btn_secondary_style(mut v), .ConnectEmulator)
                 v.spacer("cm_sp", .Fill, .Hug)
                 v.button_styled("cm_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
-                v.button_styled("cm_go", "Connect", btn_primary_style(mut v, true), .ConnectCloud)
+                v.button_styled("cm_go", if s.conn_name.trim().is_empty() { "Connect" } else { "Save & Connect" }, btn_primary_style(mut v, s.saving.is_empty()), .ConnectCloud)
+            }
+        }
+    }
+}
+
+/// Rows that fit in the dialog before the list scrolls.
+const SAVED_ROWS: u64 = 6
+
+priv fn draw_saved_connections(s: AppState, mut v: ui.View<Msg>) {
+    let label_st = text_style(mut v, col_text_muted(), font_medium(11.5))
+    let name_st = text_style(mut v, col_text(), font_medium(12.5))
+    let ask_st = text_style(mut v, col_amber(), font_medium(12.0))
+    let row_st = v.style(ui.Style {
+        bg: .Some(col_card())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let height: ui.Sizing = if s.saved_names.len() > SAVED_ROWS { ui.Sizing.fixed(230.0) } else { .Hug }
+    v.text("sc_label", "Saved in the Keychain", label_st)
+    v.scroll("sc_list", ui.Box { w: .Fill, h: height, gap: 6.0 }) { mut v =>
+        for i in 0..s.saved_names.len() {
+            let name = s.saved_names[i].clone()
+            let asked = name.clone()
+            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                if s.forgetting == name {
+                    v.text("sc_ask", "Delete $name?", ask_st)
+                    v.spacer("sc_sp", .Fill, .Hug)
+                    v.button_styled("sc_keep", "Keep", small_button_style(mut v, true), .AskForget { name: "" })
+                    v.button_styled("sc_delete", "Delete", small_button_style(mut v, true), .ForgetSaved)
+                } else {
+                    v.text("sc_name", name, name_st)
+                    v.spacer("sc_sp", .Fill, .Hug)
+                    v.button_styled("sc_forget", "Delete…", small_button_style(mut v, true), .AskForget { name: asked })
+                    v.button_styled("sc_open", if s.opening == name { "Opening…" } else { "Open" }, small_button_style(mut v, s.opening != name), .OpenSaved { name })
+                }
             }
         }
     }

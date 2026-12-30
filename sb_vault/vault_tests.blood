@@ -1,0 +1,28 @@
+namespace sb_vault
+
+/// Holds one entry named "taken" and refuses everything else.
+layer OneEntry(): Vault {
+    fn list() -> Vec<str> fails { VaultError } { ["taken"] }
+    fn save(name: str, secret: str) fails { VaultError } {
+        if name == "taken" || secret.is_empty() { fail VaultError { detail: "exists" } }
+    }
+    fn load(name: str) -> str fails { VaultError } {
+        if name != "taken" { fail VaultError { detail: "missing" } }
+        "s3cret"
+    }
+    fn remove(name: str) fails { VaultError } {
+        if name != "taken" { fail VaultError { detail: "missing" } }
+    }
+}
+
+test "a job reports what the vault answered" {
+    provide { OneEntry } {
+        assert run_vault_job(.List).names == ["taken"]
+        assert run_vault_job(.Load { name: "taken" }).secret == "s3cret"
+        assert run_vault_job(.Load { name: "taken" }).error == ""
+        assert run_vault_job(.Load { name: "other" }).error == "missing"
+        assert run_vault_job(.Save { name: "taken", secret: "x" }).error == "exists"
+        assert run_vault_job(.Save { name: "new", secret: "x" }).error == ""
+        assert run_vault_job(.Remove { name: "other" }).error == "missing"
+    }
+}

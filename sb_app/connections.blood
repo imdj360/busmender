@@ -1,0 +1,167 @@
+namespace sb_app
+
+const MAX_NAME: u64 = 60
+
+/// The next Keychain job to run, or `.None` when there is nothing to do yet.
+pub fn AppState.take_vault_job(mut s: AppState) -> Option<sb_vault.VaultJob> {
+    if s.vault_running || s.vault_queue.is_empty() { return .None }
+    let queue = std.mem.take(mut s.vault_queue)
+    s.vault_running = true
+    s.vault_changing = changes_vault(queue[0])
+    for i in 1..queue.len() { s.vault_queue.push(queue[i].clone()) }
+    .Some(queue[0].clone())
+}
+
+pub fn AppState.apply_vault_result(mut s: AppState, r: sb_vault.VaultResult) {
+    s.vault_running = false
+    match r.job {
+        .List => {
+            if r.error.is_empty() { s.set_saved_names(r.names) } else { s.conn_error = "Could not list the saved connections: ${r.error}" }
+        }
+        .Save { name, secret } => s.finish_save(name, secret, r.error)
+        .Load { name } => s.finish_open(name, r.secret, r.error)
+        .Remove { name } => {
+            if !r.error.is_empty() {
+                s.conn_error = "Could not delete $name: ${r.error}"
+                return
+            }
+            let left: Vec<str> = []
+            for n in s.saved_names { if n != name { left.push(n.clone()) } }
+            s.saved_names = left
+        }
+    }
+}
+
+/// True while quitting would lose a connection that is being saved or deleted.
+pub fn AppState.is_changing_vault(s: AppState) -> bool {
+    if s.vault_running && s.vault_changing { return true }
+    for job in s.vault_queue { if changes_vault(job) { return true } }
+    false
+}
+
+priv fn changes_vault(job: sb_vault.VaultJob) -> bool {
+    job is .Save { .. } || job is .Remove { .. }
+}
+
+fn AppState.open_connect_dialog(mut s: AppState) {
+    s.modal = .Connect
+    s.conn_error = ""
+    s.vault_queue.push(.List)
+}
+
+/// Forgets what the dialog was waiting for, so that a late answer cannot connect by itself.
+fn AppState.stop_connecting(mut s: AppState) {
+    s.opening = ""
+    s.saving = ""
+    s.forgetting = ""
+}
+
+fn AppState.open_saved(mut s: AppState, name: str) {
+    s.conn_error = ""
+    s.forgetting = ""
+    s.opening = name.clone()
+    s.vault_queue.push(.Load { name: name.clone() })
+}
+
+fn AppState.forget_saved(mut s: AppState) {
+    if s.forgetting.is_empty() { return }
+    s.conn_error = ""
+    s.vault_queue.push(.Remove { name: std.mem.take(mut s.forgetting) })
+}
+
+/// Connects with what was typed, after saving it when it has a name.
+fn AppState.submit_connection(mut s: AppState) {
+    if !s.saving.is_empty() { return }
+    let raw = s.conn_input.trim()
+    let name = s.conn_name.trim()
+    let cfg = sb_core.parse_connection_string(raw) catch {
+        e => {
+            s.conn_error = "$e"
+            return
+        }
+    }
+    s.conn_error = ""
+    if name.is_empty() {
+        s.connect_to(cfg)
+        return
+    }
+    if name.len() > MAX_NAME {
+        s.conn_error = "The name is too long"
+        return
+    }
+    if s.saved_names.contains(name) {
+        s.conn_error = "There already is a saved connection named $name. Delete it first, or use another name."
+        return
+    }
+    s.opening = ""
+    s.saving = name.clone()
+    s.vault_queue.push(.Save { name, secret: raw })
+}
+
+priv fn AppState.finish_save(mut s: AppState, name: str, secret: str, error: str) {
+    let wanted = s.saving == name
+    if wanted { s.saving = "" }
+    if !error.is_empty() {
+        s.conn_error = "Could not save $name: $error"
+        return
+    }
+    let names = s.saved_names.clone()
+    names.push(name.clone())
+    s.set_saved_names(names)
+    if wanted { s.connect_with(secret) }
+}
+
+priv fn AppState.finish_open(mut s: AppState, name: str, secret: str, error: str) {
+    if s.opening != name { return }
+    s.opening = ""
+    if !error.is_empty() {
+        s.conn_error = "Could not open $name: $error"
+        return
+    }
+    s.connect_with(secret)
+}
+
+priv fn AppState.connect_with(mut s: AppState, raw: str) {
+    let cfg = sb_core.parse_connection_string(raw) catch {
+        e => {
+            s.conn_error = "$e"
+            return
+        }
+    }
+    s.connect_to(cfg)
+}
+
+priv fn AppState.connect_to(mut s: AppState, cfg: sb_core.ConnectionConfig) {
+    s.config = cfg.clone()
+    s.conn_input = ""
+    s.conn_name = ""
+    // Safety-first: default to Read-Only Mode whenever connecting to Azure Cloud.
+    s.read_only = (s.config.mode == .AzureCloud)
+    s.selected_entity = s.config.entity_path.clone()
+    s.leave_namespace()
+    s.modal = .None
+    s.pending_read = .Refresh
+    s.status_text = "Connecting to ${s.config.display_target()}..."
+    s.status_is_error = false
+}
+
+priv fn AppState.set_saved_names(mut s: AppState, names: Vec<str>) {
+    s.saved_names = names.clone()
+    s.saved_names.sort()
+}
+
+/// Applies finished Keychain work and hands over the next job. Returns whether anything on screen
+/// may have changed.
+pub fn AppState.pump_vault(
+    mut s: AppState,
+    jobs: std.sync.Channel<sb_vault.VaultJob>,
+    results: std.sync.Channel<sb_vault.VaultResult>,
+) -> bool {
+    let changed = false
+    while results.try_recv() is .Ok(result) {
+        s.apply_vault_result(result)
+        changed = true
+    }
+    if s.take_vault_job() is .Some(job) { let _ = jobs.try_send(job) }
+    changed
+}

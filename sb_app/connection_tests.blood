@@ -1,0 +1,150 @@
+namespace sb_app
+
+const CONN: str = "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=k3y"
+
+/// Demo mode with the connect dialog open and `names` listed.
+fn dialog_state(names: Vec<str>) -> AppState {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), true, "test")
+    send_msg(mut s, .OpenConnectModal)
+    let job = s.take_vault()
+    assert job is .List
+    s.apply_vault_result(.{ job, names: names.clone() })
+    s
+}
+
+fn AppState.take_vault(mut s: AppState) -> sb_vault.VaultJob {
+    if s.take_vault_job() is .Some(job) { return job.clone() }
+    assert false
+    .List
+}
+
+test "the connect dialog lists saved connections" {
+    let s = dialog_state(["prod", "dev"])
+    assert s.saved_names == ["dev", "prod"]
+    assert s.take_vault_job() is .None
+}
+
+test "a saved connection is opened read-only and its key is not shown" {
+    let s = dialog_state(["prod"])
+    send_msg(mut s, .OpenSaved { name: "prod" })
+    let job = s.take_vault()
+    assert job is .Load { .. }
+    assert s.config.mode == .Demo
+    s.apply_vault_result(.{ job, secret: CONN })
+    assert s.config.mode == .AzureCloud
+    assert s.config.shared_access_key == "k3y"
+    assert s.read_only
+    assert s.modal == .None
+    assert s.pending_read == .Refresh
+    assert s.conn_input == ""
+    assert !s.status_text.contains("k3y")
+}
+
+test "closing the dialog cancels opening a saved connection" {
+    let s = dialog_state(["prod"])
+    send_msg(mut s, .OpenSaved { name: "prod" })
+    let job = s.take_vault()
+    send_msg(mut s, .CloseModal)
+    s.apply_vault_result(.{ job, secret: CONN })
+    assert s.config.mode == .Demo
+}
+
+test "only the last chosen connection is opened" {
+    let s = dialog_state(["dev", "prod"])
+    send_msg(mut s, .OpenSaved { name: "dev" })
+    let first = s.take_vault()
+    send_msg(mut s, .OpenSaved { name: "prod" })
+    assert s.take_vault_job() is .None
+    s.apply_vault_result(.{ job: first, secret: CONN })
+    assert s.config.mode == .Demo
+    let second = s.take_vault()
+    s.apply_vault_result(.{ job: second, secret: CONN })
+    assert s.config.mode == .AzureCloud
+}
+
+test "a refused Keychain request keeps the dialog open and says why" {
+    let s = dialog_state(["prod"])
+    send_msg(mut s, .OpenSaved { name: "prod" })
+    let job = s.take_vault()
+    s.apply_vault_result(.{ job, error: "User canceled the operation." })
+    assert s.modal == .Connect
+    assert s.conn_error.contains("User canceled the operation.")
+    assert s.config.mode == .Demo
+}
+
+test "connecting without a name saves nothing" {
+    let s = dialog_state([])
+    send_msg(mut s, .SetConnInput { text: CONN })
+    send_msg(mut s, .ConnectCloud)
+    assert s.config.mode == .AzureCloud
+    assert s.take_vault_job() is .None
+}
+
+test "connecting with a name saves the connection first" {
+    let s = dialog_state(["dev"])
+    send_msg(mut s, .SetConnInput { text: "  $CONN " })
+    send_msg(mut s, .SetConnName { text: " prod " })
+    send_msg(mut s, .ConnectCloud)
+    send_msg(mut s, .ConnectCloud)
+    let job = s.take_vault()
+    assert job is .Save { name: "prod", .. }
+    if job is .Save { secret, .. } { assert secret == CONN }
+    assert s.config.mode == .Demo
+    s.apply_vault_result(.{ job })
+    assert s.config.mode == .AzureCloud
+    assert s.saved_names == ["dev", "prod"]
+    assert s.conn_input == "" && s.conn_name == ""
+    assert s.modal == .None
+    assert s.take_vault_job() is .None
+}
+
+test "a connection that cannot be saved is not lost" {
+    let s = dialog_state([])
+    send_msg(mut s, .SetConnInput { text: CONN })
+    send_msg(mut s, .SetConnName { text: "prod" })
+    send_msg(mut s, .ConnectCloud)
+    let job = s.take_vault()
+    s.apply_vault_result(.{ job, error: "locked" })
+    assert s.modal == .Connect
+    assert s.conn_input == CONN
+    assert s.conn_error.contains("locked")
+    assert s.saved_names.is_empty()
+    assert s.config.mode == .Demo
+}
+
+test "a saved connection is never replaced" {
+    let s = dialog_state(["prod"])
+    send_msg(mut s, .SetConnInput { text: CONN })
+    send_msg(mut s, .SetConnName { text: "prod" })
+    send_msg(mut s, .ConnectCloud)
+    assert s.take_vault_job() is .None
+    assert s.conn_error.contains("prod")
+    assert s.modal == .Connect
+}
+
+test "an invalid connection string is not saved" {
+    let s = dialog_state([])
+    send_msg(mut s, .SetConnInput { text: "nonsense" })
+    send_msg(mut s, .SetConnName { text: "prod" })
+    send_msg(mut s, .ConnectCloud)
+    assert s.take_vault_job() is .None
+    assert !s.conn_error.is_empty()
+}
+
+test "forgetting a connection asks first" {
+    let s = dialog_state(["dev", "prod"])
+    send_msg(mut s, .AskForget { name: "prod" })
+    assert s.take_vault_job() is .None
+    assert s.forgetting == "prod"
+    send_msg(mut s, .AskForget { name: "" })
+    assert s.forgetting == ""
+
+    send_msg(mut s, .AskForget { name: "prod" })
+    send_msg(mut s, .ForgetSaved)
+    let job = s.take_vault()
+    assert job is .Remove { name: "prod" }
+    assert s.saved_names.len() == 2
+    s.apply_vault_result(.{ job })
+    assert s.saved_names == ["dev"]
+    assert s.forgetting == ""
+}

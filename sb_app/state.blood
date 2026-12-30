@@ -39,6 +39,11 @@ pub enum Msg {
     OpenConnectModal
     CloseModal
     SetConnInput { text: str }
+    SetConnName { text: str }
+    OpenSaved { name: str }
+    /// Asks whether to delete a saved connection; an empty name withdraws the question.
+    AskForget { name: str }
+    ForgetSaved
     ConnectDemo
     ConnectEmulator
     ConnectCloud
@@ -85,6 +90,20 @@ pub struct AppState {
     read_only: bool = true
     modal: ModalKind = .None
     conn_input: str = ""
+    /// Saves the connection in the Keychain when it is not empty.
+    conn_name: str = ""
+    conn_error: str = ""
+    saved_names: Vec<str> = []
+    /// The saved connection the user asked to delete, until they confirm.
+    forgetting: str = ""
+    /// The saved connection to open once the Keychain hands it over.
+    opening: str = ""
+    /// The name being saved, to connect once that is done.
+    saving: str = ""
+    vault_queue: Vec<sb_vault.VaultJob> = []
+    vault_running: bool = false
+    /// The running job saves or deletes a connection.
+    vault_changing: bool = false
     send_entity: str = "orders"
     send_msg_id: str = ""
     send_corr_id: str = ""
@@ -411,15 +430,18 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.status_text = "Refreshing ${s.config.display_target()}..."
             }
         }
-        .OpenConnectModal => {
-            s.modal = .Connect
-        }
+        .OpenConnectModal => { s.open_connect_dialog() }
         .CloseModal => {
+            s.stop_connecting()
             s.modal = .None
         }
         .SetConnInput { text } => {
             s.conn_input = text
         }
+        .SetConnName { text } => { s.conn_name = text }
+        .OpenSaved { name } => { s.open_saved(name) }
+        .AskForget { name } => { s.forgetting = name }
+        .ForgetSaved => { s.forget_saved() }
         .ConnectDemo => {
             s.config = sb_core.ConnectionConfig.demo()
             s.read_only = true
@@ -442,25 +464,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.status_text = "Connecting to Local Service Bus Emulator (localhost:5672)..."
             s.status_is_error = false
         }
-        .ConnectCloud => {
-            let parsed = sb_core.parse_connection_string(s.conn_input) catch {
-                e => {
-                    s.status_text = "Connection string error: $e"
-                    s.status_is_error = true
-                    return
-                }
-            }
-            s.config = parsed
-            s.conn_input = ""
-            // Safety-first: default to Read-Only Mode whenever connecting to Azure Cloud.
-            s.read_only = (s.config.mode == .AzureCloud)
-            s.selected_entity = s.config.entity_path.clone()
-            s.leave_namespace()
-            s.modal = .None
-            s.pending_read = .Refresh
-            s.status_text = "Connecting to ${s.config.display_target()}..."
-            s.status_is_error = false
-        }
+        .ConnectCloud => { s.submit_connection() }
         .OpenSendModal => {
             if s.read_only {
                 s.status_text = "Read-Only Mode is ON — disable it to send messages"
