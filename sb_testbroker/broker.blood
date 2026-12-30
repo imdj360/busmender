@@ -41,6 +41,8 @@ pub struct BrokerOptions {
     slow_releases: bool = false
     /// Answer a peek with at most ten messages, however many were asked for.
     short_peeks: bool = false
+    /// Pause for 400 ms after every hundred dead letters sent.
+    pausing: bool = false
     /// Refuse every peek this many times as too busy before answering it.
     busy_peeks: u16 = 0
 }
@@ -63,6 +65,7 @@ pub fn Broker.start(o: BrokerOptions) -> Broker needs { MockBrokerNative } {
     if o.alternate_status { flags += 256 }
     if o.slow_releases { flags += 512 }
     if o.short_peeks { flags += 1024 }
+    if o.pausing { flags += 2048 }
     flags += o.busy_peeks.to_u32() * 65536
     let port: u16 = 0
     let handle = MockBrokerNative.start(o.dlq_messages, o.active_messages, o.body_size, o.sender_credit_delay_ms, flags, mut port)
@@ -94,6 +97,11 @@ pub fn Broker.copies(b: Broker) -> u32 needs { MockBrokerNative } {
 /// Messages accepted from the client but dropped as duplicates.
 pub fn Broker.discarded(b: Broker) -> u32 needs { MockBrokerNative } {
     MockBrokerNative.stat(b.handle, 3)
+}
+
+/// Dead letters handed to receivers, counting one again each time it is handed out.
+pub fn Broker.dlq_sent(b: Broker) -> u32 needs { MockBrokerNative } {
+    MockBrokerNative.stat(b.handle, 4)
 }
 
 /// `key=value` lines describing the last message the client sent.

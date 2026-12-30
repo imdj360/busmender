@@ -35,10 +35,11 @@ enum { RELEASES_PER_TURN = 20, DRAIN_TURNS = 10 };
 enum { MAX_DLQ = 1000, MAX_AUDIENCES = 8, MAX_SENDERS = 8 };
 enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 4, FLAG_IGNORE_SENDS = 8, FLAG_DETECT_DUPLICATES = 16,
        FLAG_BINARY_BODY = 32, FLAG_LIST_BODY = 64, FLAG_LONG_DESCRIPTION = 128, FLAG_ALTERNATE_STATUS = 256,
-       FLAG_SLOW_RELEASES = 512, FLAG_SHORT_PEEKS = 1024 };
+       FLAG_SLOW_RELEASES = 512, FLAG_SHORT_PEEKS = 1024, FLAG_PAUSING = 2048 };
+enum { PAUSE_AFTER = 100, PAUSE_MS = 400 };
 enum { BUSY_PEEKS_SHIFT = 16 };  // the upper half of the flags is a count
 enum { SHORT_PEEK = 10 };
-enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3 };
+enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3, STAT_DLQ_SENT = 4 };
 
 typedef enum { MSG_AVAILABLE, MSG_LOCKED, MSG_REMOVED } msg_state;
 
@@ -59,6 +60,8 @@ typedef struct {
     char last_copy_id[256];
     char copied[8192];
     uint32_t busy_answers;
+    uint32_t dlq_sent;
+    int64_t paused_until_ms;
 } broker;
 
 typedef struct {
@@ -399,6 +402,15 @@ static void add_sender(conn_state *c, pn_link_t *l) {
     c->senders[c->sender_count++] = s;
 }
 
+// Service Bus refuses a second link of the same name, even one in the other direction.
+static bool name_taken(pn_link_t *l) {
+    pn_connection_t *conn = pn_session_connection(pn_link_session(l));
+    for (pn_link_t *o = pn_link_head(conn, PN_REMOTE_ACTIVE); o; o = pn_link_next(o, PN_REMOTE_ACTIVE)) {
+        if (o != l && strcmp(pn_link_name(o), pn_link_name(l)) == 0) return true;
+    }
+    return false;
+}
+
 static void on_link_open(conn_state *c, pn_link_t *l) {
     pn_terminus_copy(pn_link_source(l), pn_link_remote_source(l));
     pn_terminus_copy(pn_link_target(l), pn_link_remote_target(l));
@@ -406,6 +418,10 @@ static void on_link_open(conn_state *c, pn_link_t *l) {
     const char *address = or_empty(pn_terminus_get_address(
         broker_sends ? pn_link_remote_source(l) : pn_link_remote_target(l)));
 
+    if (name_taken(l)) {
+        refuse_link(l, "amqp:illegal-state", "operation: R:ATTACH, state: Opened");
+        return;
+    }
     if (strcmp(address, "$cbs") == 0) {
         pn_link_open(l);
         if (broker_sends) c->cbs_out = l;
@@ -569,8 +585,11 @@ static void handle_event(conn_state *c, pn_event_t *ev) {
 
 static void send_dead_letters(conn_state *c) {
     for (uint32_t seq = 1; c->dlq_out && seq <= c->b->dlq_count && pn_link_credit(c->dlq_out) > 0; seq++) {
+        if (mono_ms() < c->b->paused_until_ms) return;
         if (c->b->dlq[seq] != MSG_AVAILABLE) continue;
         c->b->dlq[seq] = MSG_LOCKED;
+        c->b->dlq_sent++;
+        if ((c->b->flags & FLAG_PAUSING) && c->b->dlq_sent % PAUSE_AFTER == 0) c->b->paused_until_ms = mono_ms() + PAUSE_MS;
         send_message(c, c->dlq_out, make_message(c->b, seq, true), (void *)(uintptr_t)seq);
     }
 }
@@ -722,8 +741,9 @@ uint32_t sb_mock_stat(uint64_t handle, int32_t which) {
     }
     uint32_t copies = b->copies;
     uint32_t discarded = b->discarded;
+    uint32_t dlq_sent = b->dlq_sent;
     pthread_mutex_unlock(&b->mu);
-    return which == STAT_REMAINING ? remaining : which == STAT_LOCKED ? locked : which == STAT_DISCARDED ? discarded : copies;
+    return which == STAT_REMAINING ? remaining : which == STAT_LOCKED ? locked : which == STAT_DISCARDED ? discarded : which == STAT_DLQ_SENT ? dlq_sent : copies;
 }
 
 int32_t sb_mock_copied_message(uint64_t handle, uint8_t *out, size_t cap, uint32_t *out_len) {

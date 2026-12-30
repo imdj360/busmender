@@ -107,3 +107,14 @@ test "a batch that cannot connect tries nothing" {
         assert r.stopped != ""
     }
 }
+
+test "a batch locks only the messages it needs" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 120 })
+        defer b.stop()
+        let r = replay_many(b, [1, 2, 3, 4, 5], false)?
+        assert r.replayed == [1, 2, 3, 4, 5]
+        assert b.dlq_sent() == 5
+        assert b.dlq_remaining() == 115
+    }
+}

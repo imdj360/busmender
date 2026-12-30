@@ -1011,7 +1011,7 @@ static int sb_prepare_replay(pn_message_t *msg, const sb_override *ovr) {
 
 // Every scanned message stays locked until the replay ends, so the scan must not cover a whole
 // large queue.
-enum { SB_REPLAY_CREDIT = 50, SB_REPLAY_MAX_SCAN = 500 };
+enum { SB_REPLAY_MAX_WINDOW = 50, SB_REPLAY_MAX_SCAN = 500 };
 
 typedef struct {
     uint64_t seq;
@@ -1029,6 +1029,7 @@ typedef struct {
     sb_replay_item **found;  // In order of arrival, which is the order they are replayed in.
     size_t found_count;
     size_t current;  // Index in `found` of the item being replayed.
+    uint32_t granted;  // Messages the broker may send in all.
     uint32_t scanned;
     int64_t last_arrival_ms;
     int64_t item_ms;  // Time allowed for each item.
@@ -1058,6 +1059,16 @@ static void sb_replay_next(sb_amqp_ctx *ctx, sb_replay *r) {
     ctx->deadline_ms = now_ms() + r->item_ms;
 }
 
+// Lets the broker send up to `more` further messages.
+static void sb_replay_grant(sb_replay *r, uint32_t more) {
+    uint32_t window = r->granted - r->scanned;
+    if (more > SB_REPLAY_MAX_WINDOW - window) more = SB_REPLAY_MAX_WINDOW - window;
+    if (more > SB_REPLAY_MAX_SCAN - r->granted) more = SB_REPLAY_MAX_SCAN - r->granted;
+    if (more == 0) return;
+    pn_link_flow(r->rx, (int)more);
+    r->granted += more;
+}
+
 // Non-matching messages stay locked while scanning: releasing one straight away makes the
 // broker redeliver it, and the scan never gets past the head of the queue.
 static void sb_replay_scan(sb_replay *r, pn_delivery_t *dlv) {
@@ -1077,6 +1088,9 @@ static void sb_replay_scan(sb_replay *r, pn_delivery_t *dlv) {
         }
     }
     free((void *)raw.start);
+    // Every message fetched in vain has to be unlocked again, which is slow. So only ask for as many
+    // as are missing, and for more with each one that is not wanted.
+    if (!item) sb_replay_grant(r, 2);
     if (item) {
         item->original = dlv;
         item->copy = msg;
@@ -1084,7 +1098,6 @@ static void sb_replay_scan(sb_replay *r, pn_delivery_t *dlv) {
     } else {
         pn_message_free(msg);
     }
-    if (r->found_count < r->count && r->scanned + SB_REPLAY_CREDIT <= SB_REPLAY_MAX_SCAN) pn_link_flow(r->rx, 1);
 }
 
 static void sb_replay_on_outcome(sb_amqp_ctx *ctx, sb_replay *r, sb_replay_item *item, pn_delivery_t *dlv) {
@@ -1304,22 +1317,26 @@ enum { SB_STATUS_BUSY = 503, SB_BUSY_RETRIES = 4 };
 // Peeks up to `max_count` messages from `from_seq` on, calling `on_message` for each. On failure
 // ctx->err says why. The service may answer with fewer messages than asked for, so only an empty
 // answer marks the end of the queue. A busy service is asked again, which is safe as peeking changes
-// nothing; ctx->busy tells that it stayed busy.
+// nothing, up to `retries` times; ctx->busy tells that it stayed busy.
 static int sb_peek_messages(
     sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, bool is_dlq,
-    uint64_t from_seq, uint32_t max_count, sb_message_fn on_message, void *user
+    uint64_t from_seq, uint32_t max_count, uint32_t retries, sb_message_fn on_message, void *user
 ) {
     char mgmt_addr[512];
     snprintf(mgmt_addr, sizeof(mgmt_addr), "%s%s/$management", entity_path, is_dlq ? "/$DeadLetterQueue" : "");
     char reply_addr[128];
     sb_reply_address(reply_addr, sizeof(reply_addr), "mgmt");
 
-    pn_link_t *tx = pn_sender(ssn, "mgmt-tx");
+    // One connection may peek more than once, and no two of its links may share a name.
+    char tx_name[140], rx_name[140];
+    snprintf(tx_name, sizeof(tx_name), "%s-tx", reply_addr);
+    snprintf(rx_name, sizeof(rx_name), "%s-rx", reply_addr);
+    pn_link_t *tx = pn_sender(ssn, tx_name);
     pn_terminus_set_address(pn_link_target(tx), mgmt_addr);
     pn_terminus_set_address(pn_link_source(tx), reply_addr);
     pn_link_open(tx);
 
-    pn_link_t *rx = pn_receiver(ssn, "mgmt-rx");
+    pn_link_t *rx = pn_receiver(ssn, rx_name);
     pn_terminus_set_address(pn_link_source(rx), mgmt_addr);
     pn_terminus_set_address(pn_link_target(rx), reply_addr);
     pn_link_flow(rx, 1);
@@ -1354,7 +1371,7 @@ static int sb_peek_messages(
                     rc = 0;
                     refusals = 0;
                 } else if (status == SB_STATUS_BUSY) {
-                    ctx->busy = refusals == SB_BUSY_RETRIES;
+                    ctx->busy = refusals == retries;
                     if (!ctx->busy) {
                         ask_at_ms = now_ms() + ((page_ms / 10) << refusals++);
                         ctx->deadline_ms = ask_at_ms + page_ms;
@@ -1491,7 +1508,7 @@ int32_t sb_amqp_peek(
     sb_sb_init(&json.out, 4096);
     sb_sb_append_char(&json.out, '[');
     int peeked = sb_peek_messages(&ctx, ssn, entity_path, is_dlq != 0, from_seq == 0 ? 1 : from_seq,
-                                  max_count == 0 ? 50 : max_count, sb_collect_json, &json);
+                                  max_count == 0 ? 50 : max_count, SB_BUSY_RETRIES, sb_collect_json, &json);
     sb_sb_append_char(&json.out, ']');
     sb_ctx_close(&ctx);
 
@@ -1593,7 +1610,7 @@ int32_t sb_amqp_resend(
     bool done = false;
     if (sb_cbs_auth(&ctx, ssn, "entity", host, entity_path, sas_token) == 0 &&
         sb_cbs_auth(&ctx, ssn, "target", host, target_path, target_sas_token) == 0 &&
-        sb_peek_messages(&ctx, ssn, entity_path, false, seq, 1, sb_keep_exact, &one) == 0) {
+        sb_peek_messages(&ctx, ssn, entity_path, false, seq, 1, SB_BUSY_RETRIES, sb_keep_exact, &one) == 0) {
         if (!one.found) {
             snprintf(ctx.err, sizeof(ctx.err), "message #%llu is no longer in the queue; nothing was sent", (unsigned long long)seq);
         } else if (sb_prepare_replay(one.found, &change) != 0) {
@@ -1640,7 +1657,7 @@ static int sb_replay_run(
     pn_terminus_set_address(pn_link_source(r.rx), dlq_addr);
     // With settle-mode "second" the broker confirms the removal of the original.
     pn_link_set_rcv_settle_mode(r.rx, PN_RCV_SECOND);
-    pn_link_flow(r.rx, SB_REPLAY_CREDIT);
+    sb_replay_grant(&r, count < SB_REPLAY_MAX_WINDOW ? (uint32_t)count : SB_REPLAY_MAX_WINDOW);
     pn_link_open(r.rx);
 
     r.tx = pn_sender(ssn, "replay-tx");
@@ -1746,7 +1763,7 @@ int32_t sb_amqp_replay_many(
     return write_buf_len(err_buf, err_cap, err_len, detail, strlen(detail));
 }
 
-enum { SB_PURGE_CREDIT = 100 };
+enum { SB_PURGE_CREDIT = 100, SB_PURGE_CHECK_MS = 200 };
 
 typedef struct {
     pn_link_t *rx;
@@ -1756,12 +1773,28 @@ typedef struct {
     uint32_t removed;  // Accepted messages whose deletion the broker confirmed.
     int64_t item_ms;
     int64_t last_progress_ms;
+    bool checked;  // Whether the queue was looked at since the last progress.
     bool draining;
 } sb_purge;
 
 static void sb_purge_progress(sb_amqp_ctx *ctx, sb_purge *p) {
     p->last_progress_ms = now_ms();
+    p->checked = false;
     if (!p->draining) ctx->deadline_ms = p->last_progress_ms + p->item_ms;
+}
+
+static void sb_purge_accept(sb_amqp_ctx *ctx, sb_purge *p) {
+    pn_delivery_t *d;
+    while ((d = pn_link_current(p->rx)) != NULL && !pn_delivery_partial(d)) {
+        pn_delivery_update(d, PN_ACCEPTED);
+        pn_link_advance(p->rx);
+        p->accepted++;
+        if (!p->draining && p->granted < p->max) {
+            pn_link_flow(p->rx, 1);
+            p->granted++;
+        }
+        sb_purge_progress(ctx, p);
+    }
 }
 
 static void sb_purge_on_event(sb_amqp_ctx *ctx, sb_purge *p, pn_event_t *ev) {
@@ -1782,26 +1815,40 @@ static void sb_purge_on_event(sb_amqp_ctx *ctx, sb_purge *p, pn_event_t *ev) {
             return;
         }
     }
-    pn_delivery_t *d;
-    while ((d = pn_link_current(p->rx)) != NULL && !pn_delivery_partial(d)) {
-        pn_delivery_update(d, PN_ACCEPTED);
-        pn_link_advance(p->rx);
-        p->accepted++;
-        if (!p->draining && p->granted < p->max) {
-            pn_link_flow(p->rx, 1);
-            p->granted++;
-        }
-        sb_purge_progress(ctx, p);
+    sb_purge_accept(ctx, p);
+}
+
+static bool sb_count_message(void *user, pn_message_t *msg) {
+    (void)msg;
+    ++*(uint32_t *)user;
+    return false;
+}
+
+// Whether a peek shows that nothing is left. When it cannot tell, the answer is no.
+static bool sb_purge_is_empty(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_purge *p) {
+    uint32_t left = 0;
+    p->checked = true;
+    ctx->deadline_ms = now_ms() + p->item_ms / 4;
+    bool answered = sb_peek_messages(ctx, ssn, entity_path, true, 1, 1, 0, sb_count_message, &left) == 0;
+    if (!answered && (!ctx->failed || now_ms() >= ctx->deadline_ms)) {
+        ctx->failed = false;
+        ctx->err[0] = '\0';
     }
+    ctx->deadline_ms = now_ms() + p->item_ms;
+    // The peek has consumed the events of messages that came in meanwhile.
+    if (!ctx->failed) sb_purge_accept(ctx, p);
+    return answered && left == 0 && p->accepted == p->removed;
 }
 
 // Returns false once every message is deleted, or none has arrived for a while and the broker has
 // stopped sending.
-static bool sb_purge_step(sb_amqp_ctx *ctx, sb_purge *p) {
+static bool sb_purge_step(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_purge *p) {
     if (p->removed == p->max) return false;
     if (p->accepted > p->removed || p->last_progress_ms == 0) return true;
     if (p->draining) return pn_link_credit(p->rx) > 0;
-    if (now_ms() - p->last_progress_ms > p->item_ms / 4) {
+    int64_t quiet_ms = now_ms() - p->last_progress_ms;
+    bool empty = quiet_ms > SB_PURGE_CHECK_MS && !p->checked && sb_purge_is_empty(ctx, ssn, entity_path, p);
+    if (empty || (quiet_ms > p->item_ms / 4 && p->accepted == p->removed)) {
         pn_link_drain(p->rx, 0);
         p->draining = true;
         ctx->deadline_ms = now_ms() + SB_DRAIN_WAIT_MS;
@@ -1847,7 +1894,7 @@ int32_t sb_amqp_purge_dlq(
         while (!ctx.failed && (ev = pn_connection_driver_next_event(&ctx.driver)) != NULL) {
             if (!sb_check_remote_error(&ctx, ev)) sb_purge_on_event(&ctx, &p, ev);
         }
-        if (ctx.failed || !sb_purge_step(&ctx, &p)) break;
+        if (ctx.failed || !sb_purge_step(&ctx, ssn, entity_path, &p)) break;
         sb_ctx_pump(&ctx);
     }
 
