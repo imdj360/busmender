@@ -282,6 +282,7 @@ typedef struct {
     pn_ssl_domain_t *ssl_domain;
     int64_t deadline_ms;
     bool failed;
+    bool busy;
     char err[512];
 } sb_amqp_ctx;
 
@@ -1296,9 +1297,14 @@ static void sb_each_peeked_message(pn_data_t *d, sb_message_fn on_message, void 
     pn_data_exit(d);
 }
 
+// Service Bus limits messages per second and answers 503 above that. The waits double from a tenth
+// of the operation's timeout, so 1 + 2 + 4 + 8 seconds by default.
+enum { SB_STATUS_BUSY = 503, SB_BUSY_RETRIES = 4 };
+
 // Peeks up to `max_count` messages from `from_seq` on, calling `on_message` for each. On failure
 // ctx->err says why. The service may answer with fewer messages than asked for, so only an empty
-// answer marks the end of the queue.
+// answer marks the end of the queue. A busy service is asked again, which is safe as peeking changes
+// nothing; ctx->busy tells that it stayed busy.
 static int sb_peek_messages(
     sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, bool is_dlq,
     uint64_t from_seq, uint32_t max_count, sb_message_fn on_message, void *user
@@ -1320,7 +1326,8 @@ static int sb_peek_messages(
     pn_link_open(rx);
 
     const int64_t page_ms = ctx->deadline_ms - now_ms();
-    uint32_t pages = 0;
+    uint32_t pages = 0, refusals = 0;
+    int64_t ask_at_ms = 0;
     bool request_due = true;
     for (;;) {
         pn_event_t *ev;
@@ -1345,12 +1352,25 @@ static int sb_peek_messages(
                 if (status >= 200 && status < 300) {
                     if (status != 204) sb_each_peeked_message(pn_message_body(resp), on_message, user, &page);
                     rc = 0;
+                    refusals = 0;
+                } else if (status == SB_STATUS_BUSY) {
+                    ctx->busy = refusals == SB_BUSY_RETRIES;
+                    if (!ctx->busy) {
+                        ask_at_ms = now_ms() + ((page_ms / 10) << refusals++);
+                        ctx->deadline_ms = ask_at_ms + page_ms;
+                        request_due = true;
+                    }
+                    snprintf(ctx->err, sizeof(ctx->err), "too many requests right now; try again in a moment");
                 } else {
                     snprintf(ctx->err, sizeof(ctx->err), "peek management call returned status %lld", (long long)status);
                 }
             }
             pn_message_free(resp);
             free((void *)raw.start);
+            if (rc != 0 && request_due) {
+                pn_link_flow(rx, 1);
+                continue;
+            }
             if (rc == 0 && page.count > 0 && page.count < max_count && page.last_seq >= from_seq) {
                 max_count -= page.count;
                 from_seq = page.last_seq + 1;
@@ -1363,7 +1383,7 @@ static int sb_peek_messages(
             pn_link_close(rx);
             return rc;
         }
-        if (request_due && pn_link_credit(tx) > 0) {
+        if (request_due && now_ms() >= ask_at_ms && pn_link_credit(tx) > 0) {
             if (sb_send_peek_request(tx, reply_addr, ++pages, from_seq, max_count) != 0) {
                 snprintf(ctx->err, sizeof(ctx->err), "failed to encode peek request");
                 return -1;
@@ -1478,6 +1498,7 @@ int32_t sb_amqp_peek(
     int32_t rc;
     if (peeked != 0) {
         rc = write_err(out_buf, out_cap, out_len, ctx.err[0] ? ctx.err : "AMQP peek failed");
+        if (ctx.busy) rc = SB_AMQP_BUSY;
     } else if (json.out.oom || json.out.len >= UINT32_MAX) {
         rc = write_err(out_buf, out_cap, out_len, "peeked messages do not fit in memory");
     } else if (json.out.len >= out_cap) {

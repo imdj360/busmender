@@ -116,7 +116,7 @@ Add a call that sends a message to that function, and it no longer compiles. Cre
 
 ## What Blood made harder
 
-**There is no AMQP library.** The AMQP layer is about 1,800 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
+**There is no AMQP library.** The AMQP layer is about 1,900 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
 
 **C calls cannot be interrupted.** Network calls run on worker threads, so a slow broker does not freeze the window. But Blood can only cancel its own code, not a C call that is waiting for the network. If you quit while a send or replay is running, the app finishes it first; a waiting read is simply abandoned.
 

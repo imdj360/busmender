@@ -12,6 +12,8 @@ extern "C" {
 int32_t sb_amqp_probe(uint8_t *out_buf, size_t out_cap, uint32_t *out_len);
 
 #define SB_AMQP_BUFFER_TOO_SMALL (-2)
+// Returned by sb_amqp_peek when the service kept refusing because of too many requests.
+#define SB_AMQP_BUSY (-3)
 
 // Writes a JSON array of messages into out_buf. When it does not fit, returns
 // SB_AMQP_BUFFER_TOO_SMALL and sets *out_len to the capacity needed.

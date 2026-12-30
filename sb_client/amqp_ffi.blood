@@ -114,6 +114,7 @@ const PEEK_BUFFER_START: u64 = 2 * 1024 * 1024
 const PEEK_BUFFER_MAX: u64 = 64 * 1024 * 1024
 const PEEK_ATTEMPTS: u64 = 4
 const BUFFER_TOO_SMALL: i32 = -2
+const BUSY: i32 = -3
 const RESULT_REPLAYED: u8 = 1
 const RESULT_REFUSED: u8 = 2
 const RESULT_UNCERTAIN: u8 = 3
@@ -162,6 +163,9 @@ pub fn amqp_peek(
         }
 
         let text = std.text.from_utf8_slice(buf.view_of()[0..out_len.to_u64()]) ?? "invalid UTF-8 from AMQP layer"
+        if rc == BUSY {
+            fail sb_core.SbError.Refused { detail: text }
+        }
         if rc != 0 {
             fail sb_core.SbError.Transport { detail: text }
         }

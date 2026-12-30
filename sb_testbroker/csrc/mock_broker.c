@@ -36,6 +36,7 @@ enum { MAX_DLQ = 1000, MAX_AUDIENCES = 8, MAX_SENDERS = 8 };
 enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 4, FLAG_IGNORE_SENDS = 8, FLAG_DETECT_DUPLICATES = 16,
        FLAG_BINARY_BODY = 32, FLAG_LIST_BODY = 64, FLAG_LONG_DESCRIPTION = 128, FLAG_ALTERNATE_STATUS = 256,
        FLAG_SLOW_RELEASES = 512, FLAG_SHORT_PEEKS = 1024 };
+enum { BUSY_PEEKS_SHIFT = 16 };  // the upper half of the flags is a count
 enum { SHORT_PEEK = 10 };
 enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3 };
 
@@ -57,6 +58,7 @@ typedef struct {
     uint32_t discarded;
     char last_copy_id[256];
     char copied[8192];
+    uint32_t busy_answers;
 } broker;
 
 typedef struct {
@@ -497,7 +499,14 @@ static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
         c->cbs_replies_due += accept_token(c, m) ? 1 : 0;
     } else if (strstr(target, "/$management")) {
         if (c->mgmt_reply) pn_message_free(c->mgmt_reply);
-        c->mgmt_reply = answer_peek(c->b, target, m);
+        if (c->b->busy_answers < c->b->flags >> BUSY_PEEKS_SHIFT) {
+            c->b->busy_answers++;
+            c->mgmt_reply = pn_message();
+            put_status(c->b, c->mgmt_reply, "statusCode", "status-code", 503);
+        } else {
+            c->b->busy_answers = 0;
+            c->mgmt_reply = answer_peek(c->b, target, m);
+        }
     } else if (c->b->flags & FLAG_IGNORE_SENDS) {
         pn_message_free(m);
         pn_link_advance(l);

@@ -128,3 +128,22 @@ test "peek keeps asking when the broker answers with fewer messages" {
         assert amqp_peek(cfg, "orders", .DeadLetter, 48, 50, "", 5_000u32)?.len() == 0
     }
 }
+
+test "peek waits and asks again when the broker is busy" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 15, short_peeks: true, busy_peeks: 2 })
+        defer b.stop()
+        let all = amqp_peek(broker_config(b), "orders", .DeadLetter, 0, 50, "", 1_000u32)?
+        assert all.len() == 15
+        for i in 0..15u64 { assert all[i].sequence_number == i + 1 }
+    }
+}
+
+test "peek gives up when the broker stays busy" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 1, busy_peeks: 1000 })
+        defer b.stop()
+        let r = try amqp_peek(broker_config(b), "orders", .DeadLetter, 0, 50, "", 1_000u32)
+        assert r is .Err(.Refused { .. })
+    }
+}
