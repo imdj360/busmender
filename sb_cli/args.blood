@@ -1,0 +1,150 @@
+namespace sb_cli
+
+/// Where to read from.
+@derive(Eq)
+pub enum Source {
+    /// The connection string in `SBX_CONNECTION_STRING`.
+    Environment
+    Demo
+    Emulator
+    /// A connection saved in the Keychain by the app.
+    Saved { name: str }
+}
+
+@derive(Eq)
+pub enum Command {
+    Help
+    /// Names of the saved connections.
+    Saved
+    List { filter: str }
+    /// An empty `entity` means the one in the connection string.
+    Peek { entity: str, sub_queue: sb_core.SubQueue, from_seq: u64, max: u32, filter: str }
+    Reasons { entity: str, max: u32 }
+}
+
+@derive(Eq)
+pub struct Invocation {
+    command: Command
+    source: Source = .Environment
+    json: bool = false
+}
+
+@derive(Eq)
+pub struct UsageError {
+    detail: str
+}
+
+const MAX_MESSAGES: u64 = 5000
+
+pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
+    let words: Vec<str> = []
+    // Options that only some commands take.
+    let given: Vec<str> = []
+    let json = false
+    let source = Source.Environment
+    let sources: u64 = 0
+    let sub_queue = sb_core.SubQueue.Active
+    let from_seq: u64 = 0
+    let max: Option<u64> = .None
+    let filter = ""
+
+    if args.is_empty() { return Invocation { command: .Help } }
+    for a in args { if a == "--help" || a == "-h" || a == "help" { return Invocation { command: .Help } } }
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") {
+            words.push(a)
+            continue
+        }
+        match a {
+            "--json" => { json = true }
+            "--demo" => {
+                source = .Demo
+                sources += 1
+            }
+            "--emulator" => {
+                source = .Emulator
+                sources += 1
+            }
+            "--saved" => {
+                source = .Saved { name: value_of(args, a, mut i)? }
+                sources += 1
+            }
+            "--dlq" => { sub_queue = .DeadLetter }
+            "--from" => {
+                let value = value_of(args, a, mut i)?
+                from_seq = std.num.parse_u64(value) catch {
+                    _ => fail UsageError { detail: "--from needs a sequence number" }
+                }
+            }
+            "--max" => {
+                let value = value_of(args, a, mut i)?
+                let n = std.num.parse_u64(value) catch { Malformed | std.Overflow => 0 }
+                if n == 0 || n > MAX_MESSAGES { fail UsageError { detail: "--max needs a number from 1 to $MAX_MESSAGES" } }
+                max = .Some(n)
+            }
+            "--filter" => { filter = value_of(args, a, mut i)? }
+            _ => fail UsageError { detail: "unknown option '$a'" }
+        }
+        given.push(a)
+    }
+
+    if words.is_empty() { fail UsageError { detail: "missing command" } }
+    if sources > 1 { fail UsageError { detail: "choose one of --demo, --emulator and --saved" } }
+    let name = words[0].clone()
+    let entity = if words.len() > 1 { words[1].clone() } else { "" }
+    let max_words: u64 = 1
+    let options: Vec<str> = ["--json", "--demo", "--emulator", "--saved"]
+    let command = match name {
+        "saved" => {
+            options = ["--json"]
+            Command.Saved
+        }
+        "list" => {
+            options.push("--filter")
+            Command.List { filter }
+        }
+        "peek" => {
+            max_words = 2
+            for o in ["--dlq", "--from", "--max", "--filter"] { options.push(o.clone()) }
+            Command.Peek { entity, sub_queue, from_seq, max: (max ?? 50).to_u32(), filter }
+        }
+        "reasons" => {
+            max_words = 2
+            options.push("--max")
+            Command.Reasons { entity, max: (max ?? 500).to_u32() }
+        }
+        _ => fail UsageError { detail: "unknown command '$name'" }
+    }
+    if words.len() > max_words { fail UsageError { detail: "unexpected '${words[max_words]}'" } }
+    for o in given {
+        if !options.contains(o) { fail UsageError { detail: "$o does not apply to '$name'" } }
+    }
+    Invocation { command, source, json }
+}
+
+priv fn value_of(args: Vec<str>, option: str, mut i: u64) -> str fails { UsageError } {
+    if i >= args.len() || args[i].starts_with("--") { fail UsageError { detail: "$option needs a value" } }
+    i += 1
+    args[i - 1].clone()
+}
+
+/// `command` with `fallback`, the entity of the connection string, when it names no entity.
+pub fn with_entity(command: Command, fallback: str) -> Command fails { UsageError } {
+    match command {
+        .Peek { entity, sub_queue, from_seq, max, filter } => {
+            .Peek { entity: entity_or(entity, fallback)?, sub_queue, from_seq, max, filter: filter.clone() }
+        }
+        .Reasons { entity, max } => .Reasons { entity: entity_or(entity, fallback)?, max }
+        _ => command.clone()
+    }
+}
+
+priv fn entity_or(entity: str, fallback: str) -> str fails { UsageError } {
+    if !entity.is_empty() { return entity.clone() }
+    if fallback.is_empty() { fail UsageError { detail: "name an entity, for example 'orders' or 'my-topic/Subscriptions/my-sub'" } }
+    fallback.clone()
+}

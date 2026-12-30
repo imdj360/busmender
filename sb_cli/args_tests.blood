@@ -1,0 +1,64 @@
+namespace sb_cli
+
+fn parsed(line: str) -> Invocation fails { UsageError } { parse_args(line.split(" "))? }
+
+fn usage_error(line: str) -> str {
+    try {
+        let _ = parsed(line)?
+        ""
+    } catch { UsageError { detail } => detail }
+}
+
+test "peek reads its entity and options in any order" {
+    let want = Command.Peek { entity: "orders", sub_queue: .DeadLetter, from_seq: 42, max: 7, filter: "acme" }
+    assert parsed("peek orders --dlq --from 42 --max 7 --filter acme")?.command == want
+    assert parsed("--max 7 --dlq peek --filter acme --from 42 orders")?.command == want
+}
+
+test "options have defaults" {
+    let i = parsed("peek orders")?
+    assert i.command == .Peek { entity: "orders", sub_queue: .Active, from_seq: 0, max: 50, filter: "" }
+    assert i.source == .Environment
+    assert !i.json
+    assert parsed("reasons orders")?.command == .Reasons { entity: "orders", max: 500 }
+    assert parsed("list")?.command == .List { filter: "" }
+    assert parsed("peek")?.command == .Peek { entity: "", sub_queue: .Active, from_seq: 0, max: 50, filter: "" }
+}
+
+test "the source can be chosen once" {
+    assert parsed("--demo list")?.source == .Demo
+    assert parsed("list --emulator --json")? == Invocation { command: .List { filter: "" }, source: .Emulator, json: true }
+    assert parsed("list --saved prod")?.source == .Saved { name: "prod" }
+    assert usage_error("list --demo --saved prod") == "choose one of --demo, --emulator and --saved"
+}
+
+test "asking for help wins" {
+    assert parse_args([])?.command == .Help
+    assert parsed("help")?.command == .Help
+    assert parsed("peek orders --help")?.command == .Help
+    assert parsed("saved")?.command == .Saved
+}
+
+test "a mistake is refused instead of ignored" {
+    assert usage_error("purge orders") == "unknown command 'purge'"
+    assert usage_error("peek orders --dql") == "unknown option '--dql'"
+    assert usage_error("peek orders --max") == "--max needs a value"
+    assert usage_error("peek orders --max lots") == "--max needs a number from 1 to 5000"
+    assert usage_error("peek orders --max 0") == "--max needs a number from 1 to 5000"
+    assert usage_error("peek orders --max 5001") == "--max needs a number from 1 to 5000"
+    assert usage_error("peek orders --from x") == "--from needs a sequence number"
+    assert usage_error("peek orders payments") == "unexpected 'payments'"
+    assert usage_error("list orders") == "unexpected 'orders'"
+    assert usage_error("list --dlq") == "--dlq does not apply to 'list'"
+    assert usage_error("reasons orders --filter x") == "--filter does not apply to 'reasons'"
+    assert usage_error("saved --demo") == "--demo does not apply to 'saved'"
+    assert usage_error("--json") == "missing command"
+}
+
+test "the entity of the connection string is used when none is named" {
+    assert with_entity(.Reasons { entity: "", max: 5 }, "orders")? == .Reasons { entity: "orders", max: 5 }
+    assert with_entity(.Reasons { entity: "payments", max: 5 }, "orders")? == .Reasons { entity: "payments", max: 5 }
+    assert with_entity(.List { filter: "" }, "")? == .List { filter: "" }
+    let missing = try with_entity(.Reasons { entity: "", max: 5 }, "")
+    assert missing is .Err(_)
+}

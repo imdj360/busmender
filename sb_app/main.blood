@@ -64,7 +64,7 @@ pub fn main() -> u8 {
         scope {
             // On its own thread, as the Keychain may be waiting for the user's permission.
             let vault_worker = fork {
-                provide { sb_vault.Keychain(KEYCHAIN_SERVICE) } { sb_vault.serve_vault_jobs(vault_jobs, vault_results) }
+                provide { sb_vault.Keychain(sb_vault.KEYCHAIN_SERVICE) } { sb_vault.serve_vault_jobs(vault_jobs, vault_results) }
             }
             let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for _ in 0..LIVE_WORKERS { workers.push_linear(fork { sb_client.serve_live_jobs(jobs, results) }) }
@@ -95,9 +95,6 @@ pub fn main() -> u8 {
         0u8
     }
 }
-
-/// What the saved connections are filed under in the Keychain.
-const KEYCHAIN_SERVICE: str = "Blood SBX"
 
 /// How often the window looks for results while work is running, in milliseconds.
 const LIVE_POLL_MS: u64 = 15

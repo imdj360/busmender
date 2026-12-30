@@ -1,0 +1,125 @@
+namespace sb_cli
+
+fn demo_store() -> sb_core.MemStore { sb_core.MemStore.seeded() }
+
+priv fn run_with(command: Command, json: bool, counts_known: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    run_command(Invocation { command: command.clone(), json }, counts_known)?
+}
+
+fn peek_command(entity: str, sub_queue: sb_core.SubQueue, from_seq: u64, max: u32, filter: str) -> Command {
+    .Peek { entity: entity.clone(), sub_queue, from_seq, max, filter: filter.clone() }
+}
+
+test "list shows each entity with its counts" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let lines = run_with(.List { filter: "orders" }, false, true)?.text.split("\n")
+        assert lines[0] == "ENTITY  KIND   ACTIVE  DEAD"
+        assert lines[1] == "orders  Queue  3       3"
+    }
+}
+
+test "unknown counts are not shown as zero" {
+    provide { sb_core.MemRead(demo_store()) } {
+        assert run_with(.List { filter: "orders" }, false, false)?.text.contains("orders  Queue  -       -")
+        let json = run_with(.List { filter: "orders" }, true, false)?.text
+        assert json.contains("\"kind\": \"queue\"")
+        assert json.contains("\"activeCount\": null")
+        assert run_with(.List { filter: "orders" }, true, true)?.text.contains("\"deadLetterCount\": 3")
+    }
+}
+
+test "peek shows dead letters with their reason" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let out = run_with(peek_command("orders", .DeadLetter, 0, 50, ""), false, true)?
+        assert out.text.contains("981")
+        assert out.text.contains("MaxDeliveryCountExceeded")
+        assert out.text.contains("992")
+        assert out.note == ""
+        let filtered = run_with(peek_command("orders", .DeadLetter, 0, 50, "acme-retail"), false, true)?
+        assert filtered.text.contains("987")
+        assert !filtered.text.contains("981")
+    }
+}
+
+test "peek says where to continue when it stopped at the limit" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let first = run_with(peek_command("orders", .DeadLetter, 0, 2, ""), false, true)?
+        assert first.note == "Stopped after 2 messages. Use --from 988 to continue."
+        let rest = run_with(peek_command("orders", .DeadLetter, 988, 2, ""), false, true)?
+        assert rest.text.contains("992")
+        assert !rest.text.contains("987")
+        assert rest.note == ""
+    }
+}
+
+test "peek as JSON is the same as an export" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let out = run_with(peek_command("orders", .Active, 0, 50, ""), true, true)?
+        assert out.text == sb_core.messages_to_json(demo_store().peek("orders", .Active, 0, 50)?)
+    }
+}
+
+test "reasons are counted, most common first" {
+    let store = demo_store()
+    for b in mut store.buckets {
+        if b.entity.path == "orders" { b.dlq[2].dead_letter_reason = "JsonDeserializationError" }
+    }
+    provide { sb_core.MemRead(store) } {
+        let lines = run_with(.Reasons { entity: "orders", max: 500 }, false, true)?.text.split("\n")
+        assert lines[0] == "COUNT  REASON"
+        assert lines[1] == "2      JsonDeserializationError"
+        assert lines[2] == "1      MaxDeliveryCountExceeded"
+        let json = run_with(.Reasons { entity: "orders", max: 500 }, true, true)?.text
+        assert json.contains("\"count\": 2")
+        let part = run_with(.Reasons { entity: "orders", max: 2 }, false, true)?
+        assert part.note == "Counted the first 2 dead letters only. Use --max to count more."
+    }
+}
+
+test "more messages than fit in one request are all read" {
+    let store = demo_store()
+    for b in mut store.buckets {
+        if b.entity.path != "orders" { continue }
+        b.active.clear()
+        for i in 0..230 { b.active.push(sb_core.ServiceBusMessage { sequence_number: i + 1, message_id: "m-${i + 1}" }) }
+    }
+    provide { sb_core.MemRead(store) } {
+        let out = run_with(peek_command("orders", .Active, 0, 220, ""), false, true)?
+        assert out.text.contains("m-220 ")
+        assert !out.text.contains("m-221")
+        assert out.note == "Stopped after 220 messages. Use --from 221 to continue."
+    }
+}
+
+test "an unknown entity is an error" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let result = try run_with(peek_command("nope", .Active, 0, 50, ""), false, true)
+        assert result is .Err(_)
+    }
+}
+
+test "a message cannot control the terminal" {
+    assert printable("a\x1b[2Jb\r\nc\td\x07") == "a?[2Jb  c d?"
+    assert printable("naïve – 日本") == "naïve – 日本"
+    assert printable("x\u{9b}2Jy") == "x?2Jy"
+}
+
+test "peek reads a real AMQP connection" {
+    provide {
+        std.tasks.PoolTasks, sb_client.AmqpNative, sb_testbroker.MockBrokerNative,
+        http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed,
+    } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+        defer b.stop()
+        let cfg = sb_core.ConnectionConfig.emulator("")
+        cfg.port = b.port
+        provide { sb_client.BrokerRead(cfg) } {
+            let out = run_with(peek_command("orders", .DeadLetter, 0, 50, ""), true, false)?
+            let bytes = std.bytes.of_str(out.text)
+            let list = std.json.Cursor.new(bytes.view_of())
+            let count: u64 = 0
+            while list.next_elem()? is .Some(_) { count += 1 }
+            assert count == 3
+        }
+    }
+}

@@ -37,6 +37,21 @@ You can also paste a connection string into the Connect dialog. Give it a name t
 
 Azure connections start read-only. Add `--read-only` to start the emulator that way too.
 
+### From the command line
+
+`sbx` reads a namespace without opening a window. It has no command that sends or removes a message.
+
+```sh
+blood build sb_cli.main -o ./target/sbx
+
+./target/sbx list --demo                       # sample data, no network
+./target/sbx reasons orders --demo             # dead letters, counted by reason
+./target/sbx peek orders --dlq --max 10        # uses SBX_CONNECTION_STRING
+./target/sbx peek orders --saved prod --json   # a connection the app saved, whole messages as JSON
+```
+
+Results go to standard output and everything else to standard error, so the JSON can be piped into other tools. `sbx help` lists all options. macOS asks for your permission when `sbx` reads a connection that the app saved, and `sbx` waits for your answer. Choose "Always Allow" to be asked only once per build.
+
 ## What it does
 
 - **Browse** queues, topics and subscriptions, with message counts from Azure.
@@ -109,6 +124,7 @@ sb_app/          The app
   live           Hands work to the worker threads and applies the results
   views, theme   Drawing
   main           Command line, window and threads
+sb_cli/          The sbx command line
 sb_testbroker/   A small AMQP broker in C, used only by tests
 sb_e2e/          Tests that run the app's logic against that broker
 emulator/        Docker setup for Microsoft's emulator

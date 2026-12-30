@@ -1,0 +1,103 @@
+namespace sb_cli
+
+const HELP: str = """
+    sbx reads Azure Service Bus from the command line. It cannot send or remove messages.
+
+    Usage: sbx <command> [options]
+
+    Commands:
+      list                 Queues, topics and subscriptions
+      peek [entity]        Messages, without locking them
+      reasons [entity]     Dead letters, counted by reason
+      saved                Names of the connections saved by the app
+
+    Where to read from (default: the connection string in SBX_CONNECTION_STRING):
+      --saved <name>       A connection saved in the macOS Keychain
+      --emulator           Microsoft's local emulator, described by emulator/Config.json
+      --demo               Sample data, no network
+
+    Options:
+      --json               Print JSON, with whole messages
+      --filter <text>      list, peek: only what contains the text
+      --dlq                peek: dead letters instead of active messages
+      --from <sequence>    peek: start at this sequence number
+      --max <number>       peek, reasons: messages to read (default 50 and 500, at most 5000)
+
+    The entity can be left out when the connection string has an EntityPath.
+    """
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, tls.Unaudited, sb_client.AmqpNative, sb_vault.KeychainNative } {
+        try {
+            let call = parse_args(std.os.args())?
+            let out = match call.command {
+                .Help => Output { text: HELP }
+                .Saved => provide { sb_vault.Keychain(sb_vault.KEYCHAIN_SERVICE) } { saved_names(call.json)? }
+                _ => {
+                    let cfg = match call.source {
+                        .Demo => sb_core.ConnectionConfig.demo()
+                        .Emulator => sb_core.ConnectionConfig.emulator("emulator/Config.json")
+                        .Environment => {
+                            let conn = std.sys.Env.var("SBX_CONNECTION_STRING") ?? ""
+                            if conn.is_empty() {
+                                fail UsageError { detail: "no connection: set SBX_CONNECTION_STRING, or use --saved, --emulator or --demo" }
+                            }
+                            sb_core.parse_connection_string(conn) catch { e => fail failed(e) }
+                        }
+                        .Saved { name } => {
+                            let conn = provide { sb_vault.Keychain(sb_vault.KEYCHAIN_SERVICE) } { sb_vault.Vault.load(name)? }
+                            sb_core.parse_connection_string(conn) catch { e => fail failed(e) }
+                        }
+                    }
+                    let read = Invocation { command: with_entity(call.command, cfg.entity_path)?, json: call.json }
+                    if cfg.mode == .Demo {
+                        provide { sb_core.MemRead(sb_core.MemStore.seeded()) } { run_command(read, true) catch { e => fail failed(e) } }
+                    } else {
+                        provide { sb_client.BrokerRead(cfg.clone()) } { run_command(read, cfg.mode == .AzureCloud) catch { e => fail failed(e) } }
+                    }
+                }
+            }
+            if !out.text.is_empty() {
+                let text = std.bytes.of_str("${out.text}\n")
+                let _ = std.sys.Stdio.write_out_or_broken_pipe(text.view_of())?
+            }
+            if !out.note.is_empty() { std.sys.Stdio.eprintln(out.note) }
+            0u8
+        } catch {
+            UsageError { detail } => {
+                std.sys.Stdio.eprintln("sbx: ${printable(detail)}\nRun 'sbx help' for the commands and options.")
+                2u8
+            }
+            CommandFailed { detail } => {
+                std.sys.Stdio.eprintln("sbx: ${printable(detail)}")
+                1u8
+            }
+            sb_vault.VaultError { detail } => {
+                std.sys.Stdio.eprintln("sbx: Keychain: ${printable(detail)}")
+                1u8
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("sbx: could not write the output: $kind")
+                1u8
+            }
+        }
+    }
+}
+
+struct CommandFailed {
+    detail: str
+}
+
+priv fn failed(e: sb_core.SbError) -> CommandFailed { CommandFailed { detail: error_text(e) } }
+
+priv fn saved_names(json: bool) -> Output needs { sb_vault.Vault } fails { sb_vault.VaultError } {
+    let names = sb_vault.Vault.list()?
+    if json { return Output { text: names_to_json(names) } }
+    if names.is_empty() { return Output { text: "", note: "No saved connections." } }
+    let lines = ""
+    for i in 0..names.len() {
+        if i > 0 { lines.push("\n") }
+        lines.push(printable(names[i]))
+    }
+    Output { text: lines }
+}

@@ -1,0 +1,214 @@
+namespace sb_cli
+
+pub struct Output {
+    text: str
+    /// Something the user should know that is not part of the answer; empty when there is nothing.
+    note: str = ""
+}
+
+/// Messages asked for at a time.
+const PAGE: u32 = 100
+
+/// Runs a command that reads a namespace. Holds `ServiceBusRead` only, so no command can send or
+/// remove a message. `counts_known` is false when the namespace does not report message counts.
+pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let json = call.json
+    match call.command {
+        .Help | .Saved => Output { text: "" }
+        .List { filter } => {
+            let entities = sb_core.ServiceBusRead.list_entities()?.filter { e => sb_core.entity_matches(e, filter) }
+            Output { text: if json { entities_to_json(entities, counts_known) } else { entity_table(entities, counts_known) } }
+        }
+        .Peek { entity, sub_queue, from_seq, max, filter } => {
+            let msgs = peek_up_to(entity, sub_queue, from_seq, max)?
+            let shown = sb_core.filter_messages(msgs, filter)
+            Output {
+                text: if json { sb_core.messages_to_json(shown) } else { message_table(shown, sub_queue) }
+                note: if msgs.len() < max.to_u64() {
+                    ""
+                } else {
+                    "Stopped after ${msgs.len()} messages. Use --from ${msgs[msgs.len() - 1].sequence_number + 1} to continue."
+                }
+            }
+        }
+        .Reasons { entity, max } => {
+            let msgs = peek_up_to(entity, .DeadLetter, 0, max)?
+            let groups = sb_core.group_by_reason(msgs)
+            Output {
+                text: if json { reasons_to_json(groups) } else { reason_table(groups) }
+                note: if msgs.len() < max.to_u64() {
+                    ""
+                } else {
+                    "Counted the first ${msgs.len()} dead letters only. Use --max to count more."
+                }
+            }
+        }
+    }
+}
+
+priv fn peek_up_to(
+    entity: str,
+    sub_queue: sb_core.SubQueue,
+    from_seq: u64,
+    max: u32,
+) -> Vec<sb_core.ServiceBusMessage> needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let out: Vec<sb_core.ServiceBusMessage> = []
+    let next = from_seq
+    let left = max
+    while left > 0 {
+        let wanted = if left < PAGE { left } else { PAGE }
+        let page = sb_core.ServiceBusRead.peek(entity, sub_queue, next, wanted)?
+        for m in page { out.push(m.clone()) }
+        if page.len() < wanted.to_u64() { break }
+        next = page[page.len() - 1].sequence_number + 1
+        left -= wanted
+    }
+    out
+}
+
+priv fn kind_name(kind: sb_core.EntityKind) -> str {
+    match kind {
+        .Queue => "Queue"
+        .Topic => "Topic"
+        .Subscription => "Subscription"
+    }
+}
+
+priv fn entity_table(entities: Vec<sb_core.EntityInfo>, counts_known: bool) -> str {
+    let rows: Vec<Vec<str>> = [["ENTITY", "KIND", "ACTIVE", "DEAD"]]
+    for e in entities {
+        // A topic holds no messages itself.
+        let counted = counts_known && e.kind != .Topic
+        rows.push([
+            printable(e.path),
+            kind_name(e.kind),
+            if counted { "${e.active_count}" } else { "-" },
+            if counted { "${e.dlq_count}" } else { "-" },
+        ])
+    }
+    table(rows)
+}
+
+priv fn message_table(msgs: Vec<sb_core.ServiceBusMessage>, sub_queue: sb_core.SubQueue) -> str {
+    let rows: Vec<Vec<str>> = [["SEQUENCE", "ENQUEUED", "MESSAGE ID", if sub_queue.is_dlq() { "REASON" } else { "SUBJECT" }, "BODY"]]
+    for m in msgs {
+        rows.push([
+            "${m.sequence_number}",
+            printable(m.enqueued_time_utc),
+            printable(m.message_id),
+            printable(if sub_queue.is_dlq() { m.dead_letter_reason } else { m.subject }),
+            printable(if m.body_format == .Text { sb_core.message_preview(m.body, 60) } else { m.body_note() }),
+        ])
+    }
+    table(rows)
+}
+
+priv fn reason_table(groups: Vec<sb_core.ReasonGroup>) -> str {
+    let rows: Vec<Vec<str>> = [["COUNT", "REASON"]]
+    for g in groups { rows.push(["${g.messages.len()}", printable(g.label())]) }
+    table(rows)
+}
+
+priv fn entities_to_json(entities: Vec<sb_core.EntityInfo>, counts_known: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for e in entities {
+        w.begin_object()
+        w.field_str("path", e.path)
+        w.field_str("kind", std.text.ascii_lower_str(kind_name(e.kind)))
+        if counts_known && e.kind != .Topic {
+            w.field_u64("activeCount", e.active_count)
+            w.field_u64("deadLetterCount", e.dlq_count)
+        } else {
+            w.field_null("activeCount")
+            w.field_null("deadLetterCount")
+        }
+        w.field_bool("requiresSession", e.requires_session)
+        w.end_object()
+    }
+    w.end_array()
+    pretty(w.finish())
+}
+
+priv fn reasons_to_json(groups: Vec<sb_core.ReasonGroup>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for g in groups {
+        w.begin_object()
+        w.field_str("reason", g.reason)
+        w.field_u64("count", g.messages.len())
+        w.end_object()
+    }
+    w.end_array()
+    pretty(w.finish())
+}
+
+pub fn names_to_json(names: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for n in names { w.str(n) }
+    w.end_array()
+    pretty(w.finish())
+}
+
+priv fn pretty(compact: str) -> str {
+    std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact.clone() }
+}
+
+/// Lines up the columns of `rows`. The last column is not padded.
+priv fn table(rows: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = Vec.filled(rows[0].len(), 0u64)
+    for r in rows {
+        for i in 0..r.len() { if width(r[i]) > widths[i] { widths[i] = width(r[i]) } }
+    }
+    let out = ""
+    for n in 0..rows.len() {
+        if n > 0 { out.push("\n") }
+        let r = rows[n].clone()
+        for i in 0..r.len() {
+            out.push(r[i])
+            if i + 1 < r.len() { for _ in 0..(widths[i] - width(r[i]) + 2) { out.push(" ") } }
+        }
+    }
+    out
+}
+
+/// Characters in `s`.
+priv fn width(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) < 0x80 || s.byte(i) >= 0xC0 { n += 1 } }
+    n
+}
+
+/// `s` on one line, without characters that could control the terminal.
+pub fn printable(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let size: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        // U+0080 to U+009F are control characters too.
+        let control = c < 0x20 || c == 0x7F || (c == 0xC2 && s.byte(i + 1) < 0xA0)
+        if c == '\n' || c == '\r' || c == '\t' {
+            out.push(" ")
+        } else if control {
+            out.push("?")
+        } else {
+            out.push(s[i..i + size])
+        }
+        i += size
+    }
+    out
+}
+
+pub fn error_text(e: sb_core.SbError) -> str {
+    match e {
+        .InvalidConnectionString { reason } => "invalid connection string: $reason"
+        .EntityNotFound { path } => "there is no entity '$path'"
+        .MessageNotFound { seq } => "there is no message $seq"
+        .ReadOnlyViolation { action } => "not allowed while read-only: $action"
+        .AuthFailed { detail } => "access denied: $detail"
+        .Transport { detail } => "connection failed: $detail"
+        .Protocol { detail } | .XmlParse { detail } => "unexpected answer: $detail"
+    }
+}

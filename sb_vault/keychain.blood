@@ -7,6 +7,9 @@ shareable extern service KeychainNative {
     fn remove(service: std.ffi.CStr, account: std.ffi.CStr, mut err_buf: [u8], mut err_len: u32) -> i32 = "sb_vault_remove"
 }
 
+/// What the saved connections are filed under in the Keychain.
+pub const KEYCHAIN_SERVICE: str = "Blood SBX"
+
 const BUFFER_SIZE: u64 = 64 * 1024
 
 /// The macOS Keychain. `service` is the name its entries are filed under.
