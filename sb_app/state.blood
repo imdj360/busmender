@@ -14,6 +14,7 @@ pub enum ModalKind {
     ReplayNewId
     ReplayGroup
     Purge
+    Entity
 }
 
 /// What the send dialog does when submitted.
@@ -72,6 +73,12 @@ pub enum Msg {
     SetPurgeName { text: str }
     ConfirmPurge
     StopPurge
+    NewEntity
+    EditEntity { path: str }
+    SetEntityKind { kind: sb_core.EntityKind }
+    SetEntityField { field: EntityField, text: str }
+    ToggleEntityOption { option: EntityOption }
+    SubmitEntity
     Quit
 }
 
@@ -92,6 +99,7 @@ pub struct AppState {
     group: GroupReplay = GroupReplay {}
     /// The purge that is running, or shown in the dialog that asks whether to.
     purge: Purge = Purge {}
+    entity_form: EntityForm = EntityForm {}
     inspector_tab: InspectorTab = .Body
     pretty_json: bool = true
     read_only: bool = true
@@ -133,6 +141,8 @@ pub struct AppState {
     pending_recount: Vec<str> = []
     pending_write: Option<sb_client.LiveWrite> = .None
     pending_purge: Option<sb_client.PurgeBatch> = .None
+    pending_change: Option<sb_client.EntityChange> = .None
+    pending_settings: Option<sb_client.SettingsRequest> = .None
     reads_running: u32 = 0
     write_running: bool = false
     last_read_id: u64 = 0
@@ -324,13 +334,13 @@ fn AppState.send_in_demo(mut s: AppState) -> u64 fails { sb_core.SbError } {
 }
 
 fn AppState.write_is_busy(s: AppState) -> bool {
-    s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_)
+    s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_change is .Some(_)
 }
 
-/// Reports and returns true while an earlier send, replay or purge is unfinished.
+/// Reports and returns true while an earlier change is unfinished.
 fn AppState.write_must_wait(mut s: AppState) -> bool {
     if !s.write_is_busy() { return false }
-    s.status_text = "The previous send, replay or purge has not finished yet"
+    s.status_text = "The previous change has not finished yet"
     s.status_is_error = true
     true
 }
@@ -620,6 +630,12 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SetPurgeName { text } => { s.purge.typed = text }
         .ConfirmPurge => { s.start_purge() }
         .StopPurge => { s.stop_purge() }
+        .NewEntity => { s.new_entity() }
+        .EditEntity { path } => { s.edit_entity(path) }
+        .SetEntityKind { kind } => { s.entity_form.kind = kind }
+        .SetEntityField { field, text } => { s.entity_form.set_field(field, text) }
+        .ToggleEntityOption { option } => { s.entity_form.toggle(option) }
+        .SubmitEntity => { s.submit_entity() }
         .Quit => {
             cmds.quit()
         }

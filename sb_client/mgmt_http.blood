@@ -32,7 +32,7 @@ pub fn cloud_entity_counts(
     path: str,
     authorization: str,
 ) -> sb_core.EntityCounts needs { http.Client } fails { sb_core.SbError } {
-    let xml = fetch_atom("https://${cfg.endpoint_host}/$path?api-version=2021-05", authorization)?
+    let xml = fetch_atom("${management_base(cfg)}/$path?api-version=2021-05", authorization)?
     let found = sb_core.parse_atom_entities(xml, .Queue, "")?
     if found.is_empty() { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
     sb_core.EntityCounts { active: found[0].active_count, dead_letter: found[0].dlq_count, scheduled: found[0].scheduled_count }
@@ -63,7 +63,7 @@ priv fn fetch_pages(
 ) -> Vec<sb_core.EntityInfo> needs { http.Client } fails { sb_core.SbError } {
     let out: Vec<sb_core.EntityInfo> = []
     for page in 0..MAX_PAGES {
-        let url = "https://${cfg.endpoint_host}/$resource?api-version=2021-05&$$skip=${page * PAGE_SIZE}&$$top=$PAGE_SIZE"
+        let url = "${management_base(cfg)}/$resource?api-version=2021-05&$$skip=${page * PAGE_SIZE}&$$top=$PAGE_SIZE"
         let entities = sb_core.parse_atom_entities(fetch_atom(url, authorization)?, kind, parent_topic)?
         for e in entities { out.push(e.clone()) }
         if entities.len() < PAGE_SIZE { break }
@@ -72,22 +72,5 @@ priv fn fetch_pages(
 }
 
 priv fn fetch_atom(url: str, authorization: str) -> str needs { http.Client } fails { sb_core.SbError } {
-    let req = http.ClientRequest.get(url)
-        .with_timeout(http.ClientTimeout { total_ms: 15_000 })
-        .with_max_response_bytes(4 * 1024 * 1024)
-        .with_header("Authorization", authorization) catch {
-            e => fail sb_core.SbError.Protocol { detail: "invalid Authorization header: $e" }
-        }
-    let resp = http.Client.execute(req) catch {
-        e => fail sb_core.SbError.Transport { detail: "HTTPS management error: $e" }
-    }
-    if resp.status == 401 || resp.status == 403 {
-        fail sb_core.SbError.AuthFailed { detail: "Azure Service Bus returned HTTP ${resp.status}" }
-    }
-    if resp.status < 200 || resp.status >= 300 {
-        fail sb_core.SbError.Transport { detail: "Azure Service Bus management HTTP ${resp.status}" }
-    }
-    resp.text() catch {
-        e => fail sb_core.SbError.Protocol { detail: "failed to read XML body: $e" }
-    }
+    send_management(with_header(http.ClientRequest.get(url), "Authorization", authorization)?)?
 }

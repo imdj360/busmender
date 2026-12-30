@@ -32,6 +32,18 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         s.write_running = true
         return .Some(.Purge { batch })
     }
+    if s.pending_change is .Some(c) {
+        let change = c.clone()
+        s.pending_change = .None
+        s.write_running = true
+        return .Some(.Manage { change })
+    }
+    if s.pending_settings is .Some(r) && s.reads_running < MAX_READS {
+        let request = r.clone()
+        s.pending_settings = .None
+        s.reads_running += 1
+        return .Some(.ReadSettings { request })
+    }
     if s.pending_read == .None || s.reads_running >= MAX_READS { return .None }
     s.last_read_id += 1
     let more = s.pending_read == .More && !s.messages.is_empty()
@@ -67,6 +79,8 @@ pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult)
     match result {
         .Read { result: read } => s.apply_read(read)
         .Purge { batch, report } => s.apply_purge(batch, report)
+        .Manage { change, error } => s.apply_change(change, error)
+        .ReadSettings { request, settings, error } => s.apply_settings(request, settings, error)
         .Write { write, error, report } => s.apply_write(write, error, report)
     }
 }
@@ -195,6 +209,7 @@ pub fn AppState.leave_namespace(mut s: AppState) {
     s.pending_read = .None
     s.read_keeps_status = false
     s.pending_recount = []
+    s.pending_settings = .None
     s.entities = []
 }
 

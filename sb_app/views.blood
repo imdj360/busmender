@@ -23,6 +23,7 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             .ReplayNewId => draw_replay_id_modal(s, mut v)
             .ReplayGroup => draw_replay_group_modal(s, mut v)
             .Purge => draw_purge_modal(s, mut v)
+            .Entity => draw_entity_modal(s, mut v)
             .None => ()
         }
     }
@@ -100,13 +101,16 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
     let search_st = input_style(mut v)
 
     v.col("sidebar", ui.Box { w: ui.Sizing.fixed(250.0), h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
-        v.field(
-            "entity_search",
-            "Filter entities",
-            s.entity_filter,
-            ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(30.0), style: search_st },
-            { move text => Msg.SetEntityFilter { text } },
-        )
+        v.row("entity_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.field(
+                "entity_search",
+                "Filter entities",
+                s.entity_filter,
+                ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(30.0), style: search_st },
+                { move text => Msg.SetEntityFilter { text } },
+            )
+            v.button_styled("entity_new", "+ New", small_button_style(mut v, s.can_write()), .NewEntity)
+        }
 
         v.scroll("entity_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
             v.col("queues_sec", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
@@ -128,6 +132,8 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
                         let topic_st = text_style(mut v, col_text_secondary(), font_medium(12.0))
                         v.row_ix(1000 + i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 5.0), gap: 6.0, align: .Center }) { mut v =>
                             v.text("t_lbl", "▸  $t_name", topic_st)
+                            v.spacer("t_sp", .Fill, .Hug)
+                            v.button_styled("t_settings", "Settings", small_button_style(mut v, true), .EditEntity { path: e.path.clone() })
                         }
                         for j in 0..s.entities.len() {
                             let sub = s.entities[j]
@@ -255,7 +261,13 @@ priv fn draw_message_list(s: AppState, mut v: ui.View<Msg>) {
 
     v.col("msg_pane", ui.Box { w: ui.Sizing.fixed(400.0), h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
         v.col("msg_hdr_grp", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            v.text("ent_title", s.selected_entity, hdr_st)
+            v.row("ent_title_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("ent_title", s.selected_entity, hdr_st)
+                v.spacer("ent_title_sp", .Fill, .Hug)
+                if s.selected_entity_info().is_some() {
+                    v.button_styled("ent_settings", "Settings", small_button_style(mut v, true), .EditEntity { path: s.selected_entity.clone() })
+                }
+            }
             v.text("ent_meta", "AMQP 1.0  •  Max ${max_mb} MB  •  ${s.shown_label(filtered.len())}", meta_st)
         }
 
@@ -785,6 +797,93 @@ priv fn draw_purge_modal(s: AppState, mut v: ui.View<Msg>) {
                 v.button_styled("prg_go", "Delete All", btn_danger_style(mut v, s.can_write() && s.purge.is_confirmed()), .ConfirmPurge)
             }
         }
+    }
+}
+
+priv fn draw_entity_modal(s: AppState, mut v: ui.View<Msg>) {
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000, 0.65))
+        overlay: true
+        blocks_input: true
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_pane())
+        border: .Some(col_border_strong())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.45
+    })
+    let title_st = text_style(mut v, col_text(), font_bold(15.0))
+    let note_st = text_style(mut v, col_text_muted(), font_regular(12.0))
+    let f = s.entity_form
+
+    v.col("ent_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("ent_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("ef_title", if f.is_new() { "New Entity" } else { "Settings of ${f.path}" }, title_st)
+            if f.is_new() {
+                v.row("ef_kinds", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.button_styled("ef_queue", "Queue", kind_style(mut v, f.kind == .Queue), .SetEntityKind { kind: .Queue })
+                    v.button_styled("ef_topic", "Topic", kind_style(mut v, f.kind == .Topic), .SetEntityKind { kind: .Topic })
+                    v.button_styled("ef_sub", "Subscription", kind_style(mut v, f.kind == .Subscription), .SetEntityKind { kind: .Subscription })
+                }
+                v.row("ef_names", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                    if f.kind == .Subscription { draw_entity_field(mut v, FieldLabel { label: "Topic", hint: "order-events" }, f.topic, .Topic) }
+                    draw_entity_field(mut v, FieldLabel { label: "Name", hint: "letters, digits, . _ -" }, f.name, .Name)
+                }
+            }
+            if f.loading {
+                if f.error.is_empty() { v.text("ef_loading", "Reading the settings...", note_st) }
+            } else {
+                v.row("ef_values", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                    if f.kind != .Topic { draw_entity_field(mut v, FieldLabel { label: "Lock duration", hint: "1m" }, f.lock, .Lock) }
+                    draw_entity_field(mut v, FieldLabel { label: "Messages expire after", hint: if f.is_new() { "default" } else { "14d, or never" } }, f.ttl, .Ttl)
+                    if f.kind != .Topic { draw_entity_field(mut v, FieldLabel { label: "Max deliveries", hint: "10" }, f.max_delivery, .MaxDelivery) }
+                }
+                if f.kind != .Topic {
+                    draw_entity_option(mut v, "ef_dle", "Dead-letter expired messages", f.dead_letter_expired, true, .DeadLetterExpired)
+                    draw_entity_option(mut v, "ef_ses", "Require sessions", f.sessions, f.is_new(), .Sessions)
+                }
+                if f.kind != .Subscription {
+                    draw_entity_option(mut v, "ef_dup", "Detect duplicates", f.duplicate_detection, f.is_new(), .DuplicateDetection)
+                }
+                v.text("ef_fixed", if f.is_new() { "Sessions and duplicate detection cannot be changed later." } else { "Azure cannot change sessions and duplicate detection of an existing entity." }, note_st)
+            }
+            if !f.error.is_empty() { v.text("ef_error", f.error, text_style(mut v, col_red(), font_regular(12.0))) }
+            if s.read_only { v.text("ef_ro", "Read-Only Mode is ON, so nothing can be saved.", note_st) }
+            v.row("ef_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("ef_sp", .Fill, .Hug)
+                v.button_styled("ef_cancel", if s.read_only { "Close" } else { "Cancel" }, btn_secondary_style(mut v), .CloseModal)
+                let action = if f.saving { "Saving…" } else if f.is_new() { "Create" } else { "Save" }
+                v.button_styled("ef_go", action, btn_primary_style(mut v, s.can_save_entity()), .SubmitEntity)
+            }
+        }
+    }
+}
+
+priv fn kind_style(mut v: ui.View<Msg>, chosen: bool) -> ui.StyleId {
+    if chosen { btn_primary_style(mut v, true) } else { btn_secondary_style(mut v) }
+}
+
+struct FieldLabel {
+    label: str
+    hint: str
+}
+
+priv fn draw_entity_field(mut v: ui.View<Msg>, text: FieldLabel, value: str, field: EntityField) {
+    v.col("ef_$field", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.text("l", text.label, text_style(mut v, col_text_secondary(), font_medium(11.5)))
+        v.field("f", text.hint, value, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetEntityField { field, text } })
+    }
+}
+
+priv fn draw_entity_option(mut v: ui.View<Msg>, key: str, label: str, on: bool, enabled: bool, option: EntityOption) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text("l", label, text_style(mut v, col_text_secondary(), font_regular(12.5)))
+        v.spacer("sp", .Fill, .Hug)
+        v.button_styled("b", if on { "ON" } else { "OFF" }, small_button_style(mut v, enabled), .ToggleEntityOption { option })
     }
 }
 

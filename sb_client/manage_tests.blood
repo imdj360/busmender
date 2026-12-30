@@ -1,0 +1,103 @@
+namespace sb_client
+
+const ENTRY: str = r#"<entry xmlns="http://www.w3.org/2005/Atom"><title type="text">orders</title><content type="application/xml"><QueueDescription xmlns="x"><LockDuration>PT1M</LockDuration><MaxDeliveryCount>10</MaxDeliveryCount><UserMetadata>keep me</UserMetadata></QueueDescription></content></entry>"#
+
+fn setting(name: str, value: str) -> sb_core.EntitySetting {
+    sb_core.EntitySetting { name: name.clone(), value: value.clone() }
+}
+
+fn sent_body(r: http.ClientRequest) -> str {
+    if r.body is .Bytes(b) { return std.text.from_utf8_slice(b.view_of()) ?? "" }
+    if r.body is .Text(t) { return t.clone() }
+    ""
+}
+
+fn no_header(r: http.ClientRequest, name: str) -> bool { r.headers.get(name) is .None }
+
+test "creating an entity never replaces one that exists" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        http.ClientStubCtrl.on(.Put, .Target { target: "/new-q?api-version=2021-05" }, 201, ENTRY)
+        sb_core.ServiceBusAdmin.create_entity(.Queue, "new-q", [setting("MaxDeliveryCount", "4")])?
+        let r = http.ClientStubCtrl.requests()[0].clone()
+        assert no_header(r, "If-Match")
+        assert sent_body(r).contains("<MaxDeliveryCount>4</MaxDeliveryCount>")
+        assert r.headers.get("Content-Type") is .Some("application/atom+xml;type=entry;charset=utf-8")
+    }
+}
+
+test "an update sends back the settings it does not know" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        http.ClientStubCtrl.on_get("/orders", 200, ENTRY)
+        http.ClientStubCtrl.on(.Put, .Target { target: "/orders?api-version=2021-05" }, 200, ENTRY)
+        sb_core.ServiceBusAdmin.update_entity("orders", [setting("LockDuration", "PT30S")])?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        assert sent[1].headers.get("If-Match") is .Some("*")
+        assert sent_body(sent[1]) == ENTRY.replace("PT1M", "PT30S")
+        assert no_header(sent[1], "ServiceBusSupplementaryAuthorization")
+    }
+}
+
+test "an update of an entity that forwards messages is authorised for the target too" {
+    let entry = ENTRY.replace("<UserMetadata>", "<ForwardTo>https://test-ns.servicebus.windows.net/other</ForwardTo><ForwardDeadLetteredMessagesTo>https://test-ns.servicebus.windows.net/dead</ForwardDeadLetteredMessagesTo><UserMetadata>")
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        http.ClientStubCtrl.on_get("/orders", 200, entry)
+        http.ClientStubCtrl.on(.Put, .Target { target: "/orders?api-version=2021-05" }, 200, entry)
+        sb_core.ServiceBusAdmin.update_entity("orders", [setting("LockDuration", "PT30S")])?
+        let sent = http.ClientStubCtrl.requests()[1].clone()
+        assert (sent.headers.get("ServiceBusSupplementaryAuthorization") ?? "").contains("%2Fother&")
+        assert (sent.headers.get("ServiceBusDlqSupplementaryAuthorization") ?? "").contains("%2Fdead&")
+    }
+}
+
+test "an entity that is gone is not created by an update" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        http.ClientStubCtrl.on_get("/orders", 200, "<feed><title>Publicly Listed Services</title></feed>")
+        let r = try sb_core.ServiceBusAdmin.update_entity("orders", [setting("LockDuration", "PT30S")])
+        assert r is .Err(.EntityNotFound { .. })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "the reason for a refusal is shown without tracking details" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        http.ClientStubCtrl.on(.Put, .Target { target: "/q?api-version=2021-05" }, 400, "<Error><Code>400</Code><Detail>SubCode=40000. The supplied lock time exceeds the allowed maximum of '5' minutes. To know more visit https://aka.ms/x.  (Parameter 'LockDuration') TrackingId:1</Detail></Error>")
+        let r = try sb_core.ServiceBusAdmin.create_entity(.Queue, "q", [])
+        assert "$r".contains("The supplied lock time exceeds the allowed maximum of '5' minutes.")
+        assert !"$r".contains("aka.ms") && !"$r".contains("SubCode") && !"$r".contains("Tracking")
+        http.ClientStubCtrl.on(.Put, .Target { target: "/taken?api-version=2021-05" }, 409, "<Error><Code>409</Code><Detail>SubCode=40900. Conflict.</Detail></Error>")
+        let taken = try sb_core.ServiceBusAdmin.create_entity(.Queue, "taken", [])
+        assert "$taken".contains("taken already exists")
+    }
+}
+
+test "a name that would change the request is not sent" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        assert (try sb_core.ServiceBusAdmin.create_entity(.Queue, "a?b", [])).is_err()
+        assert (try sb_core.ServiceBusAdmin.update_entity("../x", [])).is_err()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "the emulator lists what it really has" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, FixedToken("unused") } {
+        http.ClientStubCtrl.on_get("/$$Resources/Queues", 200, queue_feed(0, 2))
+        http.ClientStubCtrl.on_get("/$$Resources/Topics", 200, "<feed></feed>")
+        assert live_list_entities(sb_core.ConnectionConfig.emulator("Config.json"))?.len() == 2
+        assert http.ClientStubCtrl.requests()[0].url.starts_with("http://localhost:5300/")
+    }
+}
+
+test "an emulator without a management address is read from its config" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, FixedToken("unused") } {
+        std.sys.write_text("Config.json", r#"{"UserConfig":{"Namespaces":[{"Queues":[{"Name":"orders"}]}]}}"#)?
+        assert live_list_entities(sb_core.ConnectionConfig.emulator("Config.json"))?.len() == 1
+    }
+}
+
+test "only the emulator is reached without encryption" {
+    let cloud = cloud_config("")
+    assert management_base(cloud) == "https://test-ns.servicebus.windows.net"
+    cloud.use_tls = false
+    assert management_base(cloud).starts_with("https://")
+}

@@ -19,28 +19,31 @@ fn token_for(cfg: sb_core.ConnectionConfig, entity_path: str) -> str needs { std
     entity_sas(cfg, entity_path, exp)
 }
 
-priv fn authorization_for(cfg: sb_core.ConnectionConfig, entity_path: str) -> str needs { std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+fn authorization_for(cfg: sb_core.ConnectionConfig, entity_path: str) -> str needs { std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     let token = token_for(cfg, entity_path)?
     if cfg.uses_entra { "Bearer $token" } else { token }
 }
 
 /// Azure answers 401 without a reason when the account lacks the role.
-priv fn explain_refusal(cfg: sb_core.ConnectionConfig, e: sb_core.SbError) -> sb_core.SbError {
+fn explain_refusal(cfg: sb_core.ConnectionConfig, e: sb_core.SbError) -> sb_core.SbError {
     match e {
         .AuthFailed { detail } if cfg.uses_entra => .AuthFailed {
-            detail: "listing needs the role Azure Service Bus Data Owner. Without it, connect to <namespace address>/<entity>. ($detail)"
+            detail: "this needs the role Azure Service Bus Data Owner. Without it, you can only connect to <namespace address>/<entity>. ($detail)"
         }
         _ => e.clone()
     }
 }
 
-/// Lists entities from Azure Cloud (Atom HTTPS) or local Service Bus Emulator (`Config.json`).
+/// Lists entities with the management API. An emulator that does not offer it is described by its
+/// `Config.json`, which lacks entities that were created later.
 pub fn live_list_entities(
     cfg: sb_core.ConnectionConfig,
 ) -> Vec<sb_core.EntityInfo> needs { http.Client, std.sys.Fs, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     match cfg.mode {
         .Demo => []
         .Emulator => {
+            let authorization = authorization_for(cfg, "")?
+            if (try list_cloud_entities(cfg, authorization)) is .Ok(listed) { return listed }
             let text = std.sys.Fs.read_text(cfg.emulator_config_path) catch {
                 std.sys.IoError { kind, .. } => fail sb_core.SbError.Transport {
                     detail: "could not read emulator config '${cfg.emulator_config_path}': $kind"
@@ -147,6 +150,9 @@ pub layer BrokerRead(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusRead need
     fn entity_counts(path: str) -> sb_core.EntityCounts fails { sb_core.SbError } {
         live_entity_counts(cfg, path)?
     }
+    fn entity_settings(path: str) -> Vec<sb_core.EntitySetting> fails { sb_core.SbError } {
+        live_entity_settings(cfg, path)?
+    }
     fn peek(entity_path: str, sub_queue: sb_core.SubQueue, from_seq: u64, max_count: u32) -> Vec<sb_core.ServiceBusMessage> fails { sb_core.SbError } {
         live_peek(cfg, entity_path, sub_queue, from_seq, max_count)?
     }
@@ -168,5 +174,15 @@ pub layer BrokerWrite(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusWrite ne
     }
     fn purge_dlq(entity_path: str, max_count: u32) -> sb_core.PurgeReport fails { sb_core.SbError } {
         live_purge_dlq(cfg, entity_path, max_count)?
+    }
+}
+
+/// Creates and changes entities of the namespace that `cfg` connects to.
+pub layer BrokerAdmin(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusAdmin needs { http.Client, std.sys.Clock, AccessTokens } {
+    fn create_entity(kind: sb_core.EntityKind, path: str, settings: Vec<sb_core.EntitySetting>) fails { sb_core.SbError } {
+        live_create_entity(cfg, kind, path, settings)?
+    }
+    fn update_entity(path: str, changes: Vec<sb_core.EntitySetting>) fails { sb_core.SbError } {
+        live_update_entity(cfg, path, changes)?
     }
 }

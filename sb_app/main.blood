@@ -6,7 +6,7 @@ pub enum WinId {
 }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, tls.Unaudited, sb_client.AmqpNative, sb_client.AzureCli, sb_vault.KeychainNative, ui.WindowHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(sb_client.http_policy()), tls.Unaudited, sb_client.AmqpNative, sb_client.AzureCli, sb_vault.KeychainNative, ui.WindowHost } {
         let args = std.os.args()
         let cfg = sb_core.ConnectionConfig.demo()
         let read_only = true

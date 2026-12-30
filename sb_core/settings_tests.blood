@@ -1,0 +1,77 @@
+namespace sb_core
+
+const QUEUE_ENTRY: str = r#"<entry xmlns="http://www.w3.org/2005/Atom"><title type="text">orders</title><content type="application/xml"><QueueDescription xmlns="http://schemas.microsoft.com/netservices/2010/10/servicebus/connect" xmlns:i="http://www.w3.org/2001/XMLSchema-instance"><LockDuration>PT1M</LockDuration><RequiresSession>false</RequiresSession><DefaultMessageTimeToLive>P10675199DT2H48M5.4775807S</DefaultMessageTimeToLive><DeadLetteringOnMessageExpiration>false</DeadLetteringOnMessageExpiration><MaxDeliveryCount>10</MaxDeliveryCount><UserMetadata>a &lt;LockDuration&gt; b &amp; c</UserMetadata><ForwardTo>https://ns/other</ForwardTo></QueueDescription></content></entry>"#
+
+test "durations are shown and typed in plain words" {
+    for pair in [
+        ("PT1M", "1m"), ("PT30S", "30s"), ("P14D", "14d"), ("PT1H30M", "1h 30m"), ("P1DT2H3M4S", "1d 2h 3m 4s"),
+        ("P10675199DT2H48M5.4775807S", "never"), ("PT0S", "0s"),
+    ] {
+        let (iso, text) = pair
+        assert duration_text(iso) == text
+        assert duration_iso(text) == .Some(iso.clone())
+    }
+    assert duration_iso(" 1H30m ") is .Some("PT1H30M")
+    assert duration_iso("Never") is .Some("P10675199DT2H48M5.4775807S")
+    // Shown as it is, as rounding would change it.
+    assert duration_text("PT1.5S") == "PT1.5S"
+    for bad in ["", "5", "m", "5 minutes", "-5m", "5m5m", "1s 1h", "1.5h", "PT5M<", "99999999999999999999d"] {
+        assert duration_iso(bad) is .None
+    }
+}
+
+test "changing one setting leaves everything else as it was" {
+    let changed = change_settings(QUEUE_ENTRY, [EntitySetting { name: "MaxDeliveryCount", value: "3" }])?
+    assert changed == QUEUE_ENTRY.replace("<MaxDeliveryCount>10<", "<MaxDeliveryCount>3<")
+}
+
+test "a setting that the entity does not have is not guessed" {
+    assert (try change_settings(QUEUE_ENTRY, [EntitySetting { name: "AutoDeleteOnIdle", value: "PT1H" }])).is_err()
+}
+
+test "a value cannot add other settings" {
+    assert (try change_settings(QUEUE_ENTRY, [EntitySetting { name: "LockDuration", value: "PT1M</LockDuration><X>" }])).is_err()
+    assert (try entity_entry(.Queue, [EntitySetting { name: "LockDuration", value: "<" }])).is_err()
+    assert (try entity_entry(.Queue, [EntitySetting { name: "X><Y", value: "1" }])).is_err()
+}
+
+test "settings are read from an entry" {
+    assert setting_value(QUEUE_ENTRY, "LockDuration") is .Some("PT1M")
+    assert setting_value(QUEUE_ENTRY, "Missing") is .None
+    let all = parse_settings(QUEUE_ENTRY)
+    assert all.len() == 5
+}
+
+test "a new entity is described in the order that Azure expects" {
+    let settings: Vec<EntitySetting> = [
+        EntitySetting { name: "RequiresDuplicateDetection", value: "true" },
+        EntitySetting { name: "DefaultMessageTimeToLive", value: "P1D" },
+    ]
+    let queue = entity_entry(.Queue, settings)?
+    assert queue.contains("<QueueDescription xmlns=")
+    assert queue.contains("<RequiresDuplicateDetection>true</RequiresDuplicateDetection><DefaultMessageTimeToLive>P1D</DefaultMessageTimeToLive>")
+    let topic = entity_entry(.Topic, settings)?
+    assert topic.contains("<TopicDescription xmlns=")
+    assert topic.contains("<DefaultMessageTimeToLive>P1D</DefaultMessageTimeToLive><RequiresDuplicateDetection>true</RequiresDuplicateDetection>")
+}
+
+test "entity names that could change the request are refused" {
+    for good in ["orders", "a/b", "Orders_2.x-y", "events/Subscriptions/billing"] { assert is_entity_path(good) }
+    for bad in ["", "/a", "a/", "a//b", "a b", "a?x", "a#x", "a%2f", "$$Resources", "../a", "a/./b", "ä"] { assert !is_entity_path(bad) }
+}
+
+test "demo entities can be created and changed" {
+    let s = MemStore.seeded()
+    s.create_entity(.Queue, "new", [EntitySetting { name: "RequiresSession", value: "true" }])?
+    let made = s.list_entities()
+    let found = false
+    for e in made { if e.path == "new" && e.requires_session { found = true } }
+    assert found
+    assert (try s.create_entity(.Queue, "NEW", [])).is_err()
+    assert (try s.create_entity(.Subscription, "nope/Subscriptions/x", [])).is_err()
+    s.create_entity(.Subscription, "order-events/Subscriptions/audit", [])?
+    s.update_entity("new", [EntitySetting { name: "MaxDeliveryCount", value: "3" }])?
+    let settings = s.entity_settings("new")?
+    assert settings.contains(EntitySetting { name: "MaxDeliveryCount", value: "3" })
+    assert settings.contains(EntitySetting { name: "LockDuration", value: "PT1M" })
+}

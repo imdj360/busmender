@@ -85,11 +85,13 @@ You choose the namespace when you add the server, and the assistant cannot switc
 - **Replay** a dead letter, edited or unchanged. The original is removed only after the broker has accepted the copy.
 - **Replay a group**: all loaded dead letters with the same reason, in batches of 20. You can stop between batches. Refused messages are skipped and listed, and the replay stops if it is unclear whether a copy arrived.
 - **Purge** a dead-letter queue. You type its name to confirm, and it cannot be undone. Messages are deleted in batches of 500 and counted once the broker confirms them, and you can stop between batches.
+- **Create and edit** queues, topics and subscriptions: lock duration, expiry, maximum deliveries, sessions and duplicate detection. An edit changes only what you changed and keeps every other setting. Deleting entities is not possible.
 
 Replay has one trap that is easy to miss. A queue with duplicate detection accepts a message whose ID it has already seen, then silently drops it. Replaying with the original ID would then delete the dead letter and deliver nothing. Blood SBX asks for a new ID when the target has duplicate detection, or when it cannot tell. A group replay gives every copy a new ID in those cases.
 
 ## What isn't built yet
 
+- Deleting entities, and editing subscription filters, forwarding or access rules
 - Replaying a message that is not among the first 500 dead letters
 - Microsoft Entra sign-in without the Azure CLI, and for Azure Government or Azure China
 - Windows and Linux builds, and a ready-made download
@@ -102,7 +104,7 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 fn run_read(request: ReadRequest) -> ReadResult needs { sb_core.ServiceBusRead } {
 ```
 
-Add a call that sends a message to that function, and it no longer compiles. Packages have limits too: `sb_core`, which parses connection strings and signs tokens, declares `caps: []` and has no access to the network or the disk. The read-only switch in the window is an ordinary runtime check, not a compiler guarantee.
+Add a call that sends a message to that function, and it no longer compiles. Creating entities is a third permission, `ServiceBusAdmin`, so code that may send messages cannot create a queue. Packages have limits too: `sb_core`, which parses connection strings and signs tokens, declares `caps: []` and has no access to the network or the disk. The read-only switch in the window is an ordinary runtime check, not a compiler guarantee.
 
 **Tests swap the outside world.** The clock, the file system, HTTP and Service Bus are all services, so a test provides its own. The function above runs against an in-memory store in one test and a real AMQP connection in another.
 

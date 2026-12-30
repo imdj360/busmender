@@ -32,7 +32,7 @@ const HELP: str = """
     """
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, tls.Unaudited, sb_client.AmqpNative, sb_client.AzureCli, sb_vault.KeychainNative } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(sb_client.http_policy()), tls.Unaudited, sb_client.AmqpNative, sb_client.AzureCli, sb_vault.KeychainNative } {
         try {
             let call = parse_args(std.os.args())?
             let out = match call.command {

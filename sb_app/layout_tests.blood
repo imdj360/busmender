@@ -54,6 +54,10 @@ test "the purge dialog opens centered over the page" {
     assert_dialog_centered(.Purge, "prg_backdrop", "prg_card")
 }
 
+test "the entity dialog opens centered over the page" {
+    assert_dialog_centered(.Entity, "ent_backdrop", "ent_card")
+}
+
 test "the connect dialog fits with many saved connections" {
     let s = AppState.initial(sb_core.ConnectionConfig {}, true, "test")
     s.modal = .Connect

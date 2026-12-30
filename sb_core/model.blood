@@ -246,6 +246,8 @@ pub enum SbError {
     MessageNotFound { seq: u64 }
     ReadOnlyViolation { action: str }
     AuthFailed { detail: str }
+    /// Service Bus understood the request and said no.
+    Refused { detail: str }
     Transport { detail: str }
     Protocol { detail: str }
     XmlParse { detail: str }
@@ -259,6 +261,7 @@ pub fn error_text(e: sb_core.SbError) -> str {
         .MessageNotFound { seq } => "there is no message $seq"
         .ReadOnlyViolation { action } => "not allowed while read-only: $action"
         .AuthFailed { detail } => "access denied: $detail"
+        .Refused { detail } => "Service Bus refused: $detail"
         .Transport { detail } => "connection failed: $detail"
         .Protocol { detail } | .XmlParse { detail } => "unexpected answer: $detail"
     }

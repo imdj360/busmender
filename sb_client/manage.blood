@@ -1,0 +1,133 @@
+namespace sb_client
+
+/// The emulator's management port. It speaks plain HTTP, and only on this computer.
+const EMULATOR_MANAGEMENT_PORT: u16 = 5300
+const ENTRY_TYPE: str = "application/atom+xml;type=entry;charset=utf-8"
+
+/// Allows what `http.Client.Host` refuses: plain HTTP, which `management_base` uses for the emulator
+/// alone, and private addresses, which the emulator and Azure's private endpoints have.
+pub fn http_policy() -> http.ClientReactorConfig {
+    http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+}
+
+fn management_base(cfg: sb_core.ConnectionConfig) -> str {
+    if cfg.mode == .Emulator { "http://${cfg.endpoint_host}:$EMULATOR_MANAGEMENT_PORT" } else { "https://${cfg.endpoint_host}" }
+}
+
+pub fn live_entity_settings(
+    cfg: sb_core.ConnectionConfig,
+    path: str,
+) -> Vec<sb_core.EntitySetting> needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    sb_core.parse_settings(read_entry(cfg, path)?)
+}
+
+/// Azure refuses to create an entity that exists, as the request has no `If-Match`.
+pub fn live_create_entity(
+    cfg: sb_core.ConnectionConfig,
+    kind: sb_core.EntityKind,
+    path: str,
+    settings: Vec<sb_core.EntitySetting>,
+) needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let request = put_entry(cfg, path, sb_core.entity_entry(kind, settings)?)?
+    let _ = send_management(request) catch {
+        sb_core.SbError.EntityNotFound { .. } if kind == .Subscription => fail sb_core.SbError.EntityNotFound { path: sb_core.send_target(path) }
+        sb_core.SbError.Refused { detail } if detail == CONFLICT => fail sb_core.SbError.Refused { detail: "$path already exists" }
+        e => fail explain_refusal(cfg, e)
+    }
+}
+
+/// Reads the entity just before it is written, as Azure replaces all its settings.
+pub fn live_update_entity(
+    cfg: sb_core.ConnectionConfig,
+    path: str,
+    changes: Vec<sb_core.EntitySetting>,
+) needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let entry = read_entry(cfg, path)?
+    let request = put_entry(cfg, path, sb_core.change_settings(entry, changes)?)?
+    request = with_header(move request, "If-Match", "*")?
+    // Azure wants proof that the user may also write to where this entity forwards its messages.
+    for pair in [("ForwardTo", "ServiceBusSupplementaryAuthorization"), ("ForwardDeadLetteredMessagesTo", "ServiceBusDlqSupplementaryAuthorization")] {
+        let (setting, header) = pair
+        let target = sb_core.setting_value(entry, setting) ?? ""
+        if target.is_empty() { continue }
+        request = with_header(move request, header, authorization_for(cfg, path_in_url(target))?)?
+    }
+    let _ = send_management(request) catch {
+        sb_core.SbError.Refused { detail } if detail == CONFLICT => fail sb_core.SbError.Refused { detail: "another change to $path is still running" }
+        e => fail explain_refusal(cfg, e)
+    }
+}
+
+priv fn read_entry(cfg: sb_core.ConnectionConfig, path: str) -> str needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let request = http.ClientRequest.get(entity_url(cfg, path)?)
+    request = with_header(move request, "Authorization", authorization_for(cfg, path)?)?
+    let entry = send_management(request) catch { e => fail explain_refusal(cfg, e) }
+    // For an unknown entity, Azure answers with an empty list instead of an error.
+    if !entry.contains("Description ") { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
+    entry
+}
+
+priv fn put_entry(cfg: sb_core.ConnectionConfig, path: str, entry: str) -> http.ClientRequest needs { std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let request = http.ClientRequest.put(entity_url(cfg, path)?).with_text_body(entry)
+    request = with_header(move request, "Content-Type", ENTRY_TYPE)?
+    with_header(move request, "Authorization", authorization_for(cfg, path)?)?
+}
+
+priv fn entity_url(cfg: sb_core.ConnectionConfig, path: str) -> str fails { sb_core.SbError } {
+    if !sb_core.is_entity_path(path) {
+        fail sb_core.SbError.Refused { detail: "a name can only have letters, digits, and . _ - /" }
+    }
+    "${management_base(cfg)}/$path?api-version=2021-05"
+}
+
+/// `https://ns/a/b` as `a/b`; a plain path stays as it is.
+priv fn path_in_url(url: str) -> str {
+    let scheme = url.find("://") catch { NotFound => return url.clone() }
+    let rest = url[(scheme + 3)..].clone()
+    let slash = rest.find("/") catch { NotFound => return "" }
+    sb_core.trim_entity_path(rest[slash..].clone())
+}
+
+fn with_header(move request: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { sb_core.SbError } {
+    http.ClientRequest.with_header(move request, name, value) catch {
+        e => fail sb_core.SbError.Protocol { detail: "invalid $name header: $e" }
+    }
+}
+
+const CONFLICT: str = "conflict"
+
+/// Sends a management request and returns the text of the answer.
+fn send_management(request: http.ClientRequest) -> str needs { http.Client } fails { sb_core.SbError } {
+    let limited = request.clone()
+        .with_timeout(http.ClientTimeout { total_ms: 15_000 })
+        .with_max_response_bytes(4 * 1024 * 1024)
+    let resp = http.Client.execute(limited) catch {
+        e => fail sb_core.SbError.Transport { detail: "management request failed: $e" }
+    }
+    let text = resp.text() catch {
+        e => fail sb_core.SbError.Protocol { detail: "failed to read XML body: $e" }
+    }
+    match resp.status {
+        200 | 201 => text
+        401 | 403 => fail sb_core.SbError.AuthFailed { detail: "Azure Service Bus returned HTTP ${resp.status}" }
+        404 => fail sb_core.SbError.EntityNotFound { path: "" }
+        409 => fail sb_core.SbError.Refused { detail: CONFLICT.clone() }
+        400 => fail sb_core.SbError.Refused { detail: refusal_reason(text) }
+        _ => fail sb_core.SbError.Transport { detail: "Azure Service Bus management HTTP ${resp.status}" }
+    }
+}
+
+/// `SubCode=40000. The reason. To know more visit https://… TrackingId:…` as `The reason.`
+priv fn refusal_reason(body: str) -> str {
+    let detail = sb_core.setting_value(body, "Detail") ?? ""
+    if detail.starts_with("SubCode=") {
+        let dot = detail.find(". ") catch { NotFound => 0 }
+        if dot > 0 { detail = detail[(dot + 2)..].clone() }
+    }
+    for noise in ["To know more visit", "TrackingId:"] {
+        let at = detail.find(noise) catch { NotFound => detail.len() }
+        detail = detail[0..at].clone()
+    }
+    let reason = detail.trim()
+    if reason.is_empty() { "it gave no reason" } else { reason }
+}

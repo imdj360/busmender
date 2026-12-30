@@ -61,15 +61,37 @@ pub struct PurgeBatch {
     max: u32
 }
 
+/// Which entity to read the settings of. `id` tells the answers apart.
+pub struct SettingsRequest {
+    id: u64
+    config: sb_core.ConnectionConfig
+    path: str
+}
+
+/// Creates `path` with `settings`, or changes only those settings of it.
+@derive(Eq)
+pub struct EntityChange {
+    config: sb_core.ConnectionConfig
+    create: bool
+    kind: sb_core.EntityKind
+    path: str
+    settings: Vec<sb_core.EntitySetting>
+}
+
 pub enum LiveJob {
+    Manage { change: EntityChange }
     Purge { batch: PurgeBatch }
     Read { request: ReadRequest }
+    ReadSettings { request: SettingsRequest }
     Write { write: LiveWrite }
 }
 
 pub enum LiveResult {
+    /// `error` is empty when the change succeeded.
+    Manage { change: EntityChange, error: str }
     Purge { batch: PurgeBatch, report: sb_core.PurgeReport }
     Read { result: ReadResult }
+    ReadSettings { request: SettingsRequest, settings: Vec<sb_core.EntitySetting>, error: str }
     /// `error` is empty when the write succeeded. `report` is only about `write.items`.
     Write { write: LiveWrite, error: str, report: sb_core.ReplayReport }
 }
@@ -80,6 +102,22 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
         .Read { request } => {
             provide { BrokerRead(request.config.clone()) } {
                 .Read { result: run_read(request) }
+            }
+        }
+        .ReadSettings { request } => {
+            provide { BrokerRead(request.config.clone()) } {
+                try {
+                    let settings = sb_core.ServiceBusRead.entity_settings(request.path)?
+                    .ReadSettings { request: request.clone(), settings, error: "" }
+                } catch { e => .ReadSettings { request: request.clone(), settings: [], error: sb_core.error_text(e) } }
+            }
+        }
+        .Manage { change } => {
+            provide { BrokerAdmin(change.config.clone()) } {
+                try {
+                    run_change(change)?
+                    .Manage { change: change.clone(), error: "" }
+                } catch { e => .Manage { change: change.clone(), error: sb_core.error_text(e) } }
             }
         }
         .Purge { batch } => {
@@ -150,6 +188,15 @@ priv fn run_write(w: LiveWrite) -> sb_core.ReplayReport needs { sb_core.ServiceB
         .Replay => sb_core.ServiceBusWrite.replay_dlq(w.source, w.target, w.seq, w.change)?
     }
     sb_core.ReplayReport {}
+}
+
+/// Holds `ServiceBusAdmin` only.
+priv fn run_change(c: EntityChange) needs { sb_core.ServiceBusAdmin } fails { sb_core.SbError } {
+    if c.create {
+        sb_core.ServiceBusAdmin.create_entity(c.kind, c.path, c.settings)?
+    } else {
+        sb_core.ServiceBusAdmin.update_entity(c.path, c.settings)?
+    }
 }
 
 /// Runs jobs until `jobs` is closed. Meant for a worker thread.

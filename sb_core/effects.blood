@@ -7,6 +7,7 @@ namespace sb_core
 pub service ServiceBusRead {
     fn list_entities() -> Vec<EntityInfo> fails { SbError }
     fn entity_counts(path: str) -> EntityCounts fails { SbError }
+    fn entity_settings(path: str) -> Vec<EntitySetting> fails { SbError }
     fn peek(entity_path: str, sub_queue: SubQueue, from_seq: u64, max_count: u32) -> Vec<ServiceBusMessage> fails { SbError }
 }
 
@@ -22,6 +23,15 @@ pub service ServiceBusWrite {
     /// Permanently deletes up to `max_count` dead letters. Fewer without a reason in the report
     /// means that no more were available.
     fn purge_dlq(entity_path: str, max_count: u32) -> PurgeReport fails { SbError }
+}
+
+/// Creates and changes entities. Separate from `ServiceBusWrite`, so code that may send messages
+/// cannot do this.
+pub service ServiceBusAdmin {
+    /// Fails when `path` exists.
+    fn create_entity(kind: EntityKind, path: str, settings: Vec<EntitySetting>) fails { SbError }
+    /// Changes `changes` and keeps every other setting.
+    fn update_entity(path: str, changes: Vec<EntitySetting>) fails { SbError }
 }
 
 /// Pure read-only helper: guaranteed at compile time never to mutate queues.
@@ -40,6 +50,8 @@ pub struct DemoBucket {
     entity: EntityInfo
     active: Vec<ServiceBusMessage> = []
     dlq: Vec<ServiceBusMessage> = []
+    /// Settings that differ from Azure's defaults.
+    settings: Vec<EntitySetting> = []
     next_seq: u64 = 100
 }
 
@@ -489,6 +501,9 @@ pub layer MemRead(store: MemStore): ServiceBusRead {
             if e.path == path { return EntityCounts { active: e.active_count, dead_letter: e.dlq_count, scheduled: e.scheduled_count } }
         }
         fail SbError.EntityNotFound { path: path.clone() }
+    }
+    fn entity_settings(path: str) -> Vec<EntitySetting> fails { SbError } {
+        store.entity_settings(path)?
     }
     fn peek(entity_path: str, sub_queue: SubQueue, from_seq: u64, max_count: u32) -> Vec<ServiceBusMessage> fails { SbError } {
         store.peek(entity_path, sub_queue, from_seq, max_count)?

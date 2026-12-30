@@ -1,0 +1,237 @@
+namespace sb_app
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EntityField {
+    Topic
+    Name
+    Lock
+    Ttl
+    MaxDelivery
+}
+
+@derive(Copy, Eq, Hash)
+pub enum EntityOption {
+    /// Dead-letter messages that expire.
+    DeadLetterExpired
+    Sessions
+    DuplicateDetection
+}
+
+/// The dialog that creates an entity, or shows the settings of one.
+pub struct EntityForm {
+    /// The entity being edited; empty for a new one.
+    path: str = ""
+    kind: sb_core.EntityKind = .Queue
+    topic: str = ""
+    name: str = ""
+    lock: str = ""
+    ttl: str = ""
+    max_delivery: str = ""
+    dead_letter_expired: bool = false
+    sessions: bool = false
+    duplicate_detection: bool = false
+    /// The settings as they were read, to find out what the user changed.
+    before: Vec<sb_core.EntitySetting> = []
+    /// Tells the answer for this dialog from late ones for earlier dialogs.
+    read_id: u64 = 0
+    loading: bool = false
+    saving: bool = false
+    error: str = ""
+}
+
+struct FormError {
+    detail: str
+}
+
+pub fn EntityForm.is_new(f: EntityForm) -> bool { f.path.is_empty() }
+
+/// Whether the dialog's settings can be submitted.
+pub fn AppState.can_save_entity(s: AppState) -> bool {
+    s.can_write() && !s.entity_form.loading && !s.entity_form.saving
+}
+
+fn AppState.new_entity(mut s: AppState) {
+    if s.read_only {
+        s.status_text = "Read-Only Mode is ON — disable it to create entities"
+        s.status_is_error = true
+        return
+    }
+    let topic = ""
+    for e in s.entities {
+        if e.kind == .Topic && topic.is_empty() { topic = e.path.clone() }
+    }
+    if s.selected_entity_info() is .Some(e) && !e.parent_topic.is_empty() { topic = e.parent_topic.clone() }
+    s.entity_form = EntityForm { topic, lock: "1m", max_delivery: "10" }
+    s.modal = .Entity
+}
+
+fn AppState.edit_entity(mut s: AppState, path: str) {
+    let kind: sb_core.EntityKind = .Queue
+    for e in s.entities { if e.path == path { kind = e.kind } }
+    let id = s.entity_form.read_id + 1
+    s.entity_form = EntityForm { path: path.clone(), kind, read_id: id, loading: true }
+    s.modal = .Entity
+    if s.config.mode != .Demo {
+        s.pending_settings = .Some(sb_client.SettingsRequest { id, config: s.config.clone(), path: path.clone() })
+        return
+    }
+    let error = ""
+    let settings = s.mem_store.entity_settings(path) catch {
+        e => {
+            error = sb_core.error_text(e)
+            []
+        }
+    }
+    s.fill_entity_form(settings, error)
+}
+
+fn AppState.apply_settings(mut s: AppState, r: sb_client.SettingsRequest, settings: Vec<sb_core.EntitySetting>, error: str) {
+    s.reads_running -= 1
+    if s.modal != .Entity || !s.entity_form.loading || s.entity_form.read_id != r.id { return }
+    s.fill_entity_form(settings, error)
+}
+
+priv fn AppState.fill_entity_form(mut s: AppState, settings: Vec<sb_core.EntitySetting>, error: str) {
+    if !error.is_empty() {
+        s.entity_form.error = "Could not read the settings: $error"
+        return
+    }
+    let f = s.entity_form.clone()
+    f.loading = false
+    f.lock = sb_core.duration_text(value_of(settings, "LockDuration"))
+    f.ttl = sb_core.duration_text(value_of(settings, "DefaultMessageTimeToLive"))
+    f.max_delivery = value_of(settings, "MaxDeliveryCount")
+    f.dead_letter_expired = value_of(settings, "DeadLetteringOnMessageExpiration") == "true"
+    f.sessions = value_of(settings, "RequiresSession") == "true"
+    f.duplicate_detection = value_of(settings, "RequiresDuplicateDetection") == "true"
+    f.before = settings.clone()
+    s.entity_form = f
+}
+
+priv fn value_of(settings: Vec<sb_core.EntitySetting>, name: str) -> str {
+    for x in settings { if x.name == name { return x.value.clone() } }
+    ""
+}
+
+fn EntityForm.set_field(mut f: EntityForm, field: EntityField, text: str) {
+    match field {
+        .Topic => f.topic = text.clone()
+        .Name => f.name = text.clone()
+        .Lock => f.lock = text.clone()
+        .Ttl => f.ttl = text.clone()
+        .MaxDelivery => f.max_delivery = text.clone()
+    }
+}
+
+/// Azure cannot change sessions and duplicate detection of an entity that exists.
+fn EntityForm.toggle(mut f: EntityForm, option: EntityOption) {
+    match option {
+        .DeadLetterExpired => f.dead_letter_expired = !f.dead_letter_expired
+        .Sessions => { if f.is_new() { f.sessions = !f.sessions } }
+        .DuplicateDetection => { if f.is_new() { f.duplicate_detection = !f.duplicate_detection } }
+    }
+}
+
+priv fn EntityForm.target(f: EntityForm) -> str fails { FormError } {
+    if !f.is_new() { return f.path.clone() }
+    let name = f.name.trim()
+    if name.is_empty() { fail FormError { detail: "Enter a name" } }
+    if !sb_core.is_entity_path(name) || (f.kind == .Subscription && name.contains("/")) {
+        fail FormError { detail: "A name can only have letters, digits, and . _ -" }
+    }
+    if f.kind != .Subscription { return name }
+    let topic = f.topic.trim()
+    if !sb_core.is_entity_path(topic) { fail FormError { detail: "Enter the topic that the subscription belongs to" } }
+    "$topic/Subscriptions/$name"
+}
+
+/// Every setting of a new entity, or only the changed ones of an existing one.
+priv fn EntityForm.changes(f: EntityForm) -> Vec<sb_core.EntitySetting> fails { FormError } {
+    let out: Vec<sb_core.EntitySetting> = []
+    let has_receivers = f.kind != .Topic
+    if has_receivers { f.add_duration(mut out, "LockDuration", "Lock duration", f.lock)? }
+    if f.is_new() && f.duplicate_detection && f.kind != .Subscription { out.push(sb_core.EntitySetting { name: "RequiresDuplicateDetection", value: "true" }) }
+    if f.is_new() && f.sessions && has_receivers { out.push(sb_core.EntitySetting { name: "RequiresSession", value: "true" }) }
+    if !f.is_new() || !f.ttl.trim().is_empty() { f.add_duration(mut out, "DefaultMessageTimeToLive", "Time to live", f.ttl)? }
+    if !has_receivers { return out }
+    let expired = "${f.dead_letter_expired}"
+    if value_of(f.before, "DeadLetteringOnMessageExpiration") != expired {
+        out.push(sb_core.EntitySetting { name: "DeadLetteringOnMessageExpiration", value: expired })
+    }
+    let max = std.num.parse_u64(f.max_delivery.trim()) ?? 0
+    if max == 0 { fail FormError { detail: "Max deliveries must be a number, 1 or higher" } }
+    if value_of(f.before, "MaxDeliveryCount") != "$max" {
+        out.push(sb_core.EntitySetting { name: "MaxDeliveryCount", value: "$max" })
+    }
+    out
+}
+
+priv fn EntityForm.add_duration(f: EntityForm, mut out: Vec<sb_core.EntitySetting>, name: str, label: str, typed: str) fails { FormError } {
+    let old = value_of(f.before, name)
+    // Compared as text, as not every duration that Azure returns can be typed.
+    if !old.is_empty() && sb_core.duration_text(old) == typed.trim() { return }
+    let .Some(value) = sb_core.duration_iso(typed) else {
+        fail FormError { detail: "$label must be a time such as 30s, 5m or 1d 12h" }
+    }
+    if value != old { out.push(sb_core.EntitySetting { name: name.clone(), value }) }
+}
+
+fn AppState.submit_entity(mut s: AppState) {
+    if !s.can_save_entity() { return }
+    s.entity_form.error = ""
+    try {
+        let path = s.entity_form.target()?
+        let settings = s.entity_form.changes()?
+        if settings.is_empty() && !s.entity_form.is_new() {
+            s.modal = .None
+            s.status_text = "Nothing to change in $path"
+            s.status_is_error = false
+            return
+        }
+        let change = sb_client.EntityChange { config: s.config.clone(), create: s.entity_form.is_new(), kind: s.entity_form.kind, path, settings }
+        s.entity_form.saving = true
+        if s.config.mode == .Demo { s.change_demo_entity(change) } else { s.pending_change = .Some(change) }
+    } catch {
+        FormError { detail } => { s.entity_form.error = detail }
+    }
+}
+
+priv fn AppState.change_demo_entity(mut s: AppState, c: sb_client.EntityChange) {
+    let error = try {
+        if c.create { s.mem_store.create_entity(c.kind, c.path, c.settings)? } else { s.mem_store.update_entity(c.path, c.settings)? }
+        ""
+    } catch { e => sb_core.error_text(e) }
+    s.finish_change(c, error)
+    s.reload_demo_entities()
+    s.reload_demo_messages()
+}
+
+fn AppState.apply_change(mut s: AppState, c: sb_client.EntityChange, error: str) {
+    s.write_running = false
+    s.finish_change(c, error)
+    if !error.is_empty() || c.config != s.config { return }
+    s.request_read(.Refresh)
+    s.read_keeps_status = true
+}
+
+priv fn AppState.finish_change(mut s: AppState, c: sb_client.EntityChange, error: str) {
+    let in_dialog = s.modal == .Entity && s.entity_form.saving
+    s.entity_form.saving = false
+    if !error.is_empty() {
+        let text = if c.create { "Could not create ${c.path}: $error" } else { "Could not change ${c.path}: $error" }
+        if in_dialog {
+            s.entity_form.error = text
+        } else {
+            s.status_text = text
+            s.status_is_error = true
+        }
+        return
+    }
+    if in_dialog { s.modal = .None }
+    s.status_text = if c.create { "Created ${c.path}" } else { "Changed the settings of ${c.path}" }
+    s.status_is_error = false
+    if c.create && c.kind != .Topic && c.config == s.config {
+        s.selected_entity = c.path.clone()
+        s.leave_view()
+    }
+}

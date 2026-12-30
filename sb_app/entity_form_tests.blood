@@ -1,0 +1,148 @@
+namespace sb_app
+
+fn setting(name: str, value: str) -> sb_core.EntitySetting {
+    sb_core.EntitySetting { name: name.clone(), value: value.clone() }
+}
+
+fn AppState.take_change(mut s: AppState) -> sb_client.EntityChange {
+    if s.take_live_job() is .Some(.Manage { change }) { return change.clone() }
+    assert false
+    sb_client.EntityChange { config: s.config.clone(), create: false, kind: .Queue, path: "", settings: [] }
+}
+
+/// Opens the settings of `orders` as Azure would describe them.
+fn editing_state() -> AppState {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .EditEntity { path: "orders" })
+    let .Some(.ReadSettings { request }) = s.take_live_job() else { assert false; return s }
+    s.apply_live_result(.ReadSettings { request, error: "", settings: [
+        setting("LockDuration", "PT1M"), setting("RequiresSession", "false"), setting("DefaultMessageTimeToLive", "PT1.5S"),
+        setting("DeadLetteringOnMessageExpiration", "false"), setting("MaxDeliveryCount", "10"),
+    ] })
+    s
+}
+
+test "a new queue is created with what the dialog shows" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .NewEntity)
+    assert s.modal == .Entity
+    send_msg(mut s, .SetEntityField { field: .Name, text: " invoices " })
+    send_msg(mut s, .SetEntityField { field: .Lock, text: "30s" })
+    send_msg(mut s, .ToggleEntityOption { option: .Sessions })
+    send_msg(mut s, .SubmitEntity)
+    let c = s.take_change()
+    assert c.create && c.kind == .Queue && c.path == "invoices"
+    assert c.settings.contains(setting("LockDuration", "PT30S"))
+    assert c.settings.contains(setting("MaxDeliveryCount", "10"))
+    assert c.settings.contains(setting("RequiresSession", "true"))
+    // Left empty, so that the namespace's own limit applies.
+    for x in c.settings { assert x.name != "DefaultMessageTimeToLive" }
+    assert !s.can_write()
+    s.apply_live_result(.Manage { change: c, error: "" })
+    assert s.modal == .None && !s.status_is_error
+    assert s.selected_entity == "invoices"
+    assert s.take_live_job() is .Some(.Read { .. })
+}
+
+test "a new subscription belongs to the topic in the dialog" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .NewEntity)
+    send_msg(mut s, .SetEntityKind { kind: .Subscription })
+    send_msg(mut s, .SetEntityField { field: .Topic, text: "order-events" })
+    send_msg(mut s, .SetEntityField { field: .Name, text: "audit" })
+    send_msg(mut s, .SubmitEntity)
+    assert s.take_change().path == "order-events/Subscriptions/audit"
+}
+
+test "an invalid form is not sent and says why" {
+    for bad in [("", "1m", "10"), ("a b", "1m", "10"), ("a", "soon", "10"), ("a", "1m", "0"), ("a", "1m", "x")] {
+        let (name, lock, max) = bad
+        let s = live_state(1u16, "orders")
+        send_msg(mut s, .NewEntity)
+        send_msg(mut s, .SetEntityField { field: .Name, text: name.clone() })
+        send_msg(mut s, .SetEntityField { field: .Lock, text: lock.clone() })
+        send_msg(mut s, .SetEntityField { field: .MaxDelivery, text: max.clone() })
+        send_msg(mut s, .SubmitEntity)
+        assert s.modal == .Entity && !s.entity_form.error.is_empty()
+        assert s.take_live_job() is .None
+    }
+}
+
+test "an edit changes only what the user changed" {
+    let s = editing_state()
+    assert s.entity_form.lock == "1m" && s.entity_form.max_delivery == "10"
+    send_msg(mut s, .SetEntityField { field: .MaxDelivery, text: "3" })
+    send_msg(mut s, .SubmitEntity)
+    let c = s.take_change()
+    assert !c.create && c.path == "orders"
+    assert c.settings == [setting("MaxDeliveryCount", "3")]
+}
+
+test "an edit without changes sends nothing" {
+    let s = editing_state()
+    send_msg(mut s, .SubmitEntity)
+    assert s.modal == .None && !s.status_is_error
+    assert s.take_live_job() is .None
+}
+
+test "a refusal keeps the dialog and what was typed" {
+    let s = editing_state()
+    send_msg(mut s, .SetEntityField { field: .Lock, text: "9m" })
+    send_msg(mut s, .SubmitEntity)
+    let c = s.take_change()
+    s.apply_live_result(.Manage { change: c, error: "too long" })
+    assert s.modal == .Entity && s.entity_form.lock == "9m" && s.entity_form.error.contains("too long")
+    assert s.can_write()
+}
+
+test "a refusal is still reported when the dialog was closed" {
+    let s = editing_state()
+    send_msg(mut s, .SetEntityField { field: .Lock, text: "9m" })
+    send_msg(mut s, .SubmitEntity)
+    let c = s.take_change()
+    send_msg(mut s, .CloseModal)
+    s.apply_live_result(.Manage { change: c, error: "too long" })
+    assert s.status_is_error && s.status_text.contains("too long")
+}
+
+test "settings that arrive late do not fill another dialog" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .EditEntity { path: "orders" })
+    let .Some(.ReadSettings { request }) = s.take_live_job() else { assert false; return }
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .EditEntity { path: "orders-retry" })
+    s.apply_live_result(.ReadSettings { request, error: "", settings: [setting("LockDuration", "PT5M")] })
+    assert s.entity_form.lock == "" && s.entity_form.loading
+}
+
+test "nothing can be saved before the settings have been read" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .EditEntity { path: "orders" })
+    let _ = s.take_live_job()
+    send_msg(mut s, .SubmitEntity)
+    assert s.take_live_job() is .None
+}
+
+test "read-only mode shows settings but changes nothing" {
+    let s = editing_state()
+    s.read_only = true
+    send_msg(mut s, .SetEntityField { field: .Lock, text: "2m" })
+    send_msg(mut s, .SubmitEntity)
+    assert s.take_live_job() is .None
+    s.modal = .None
+    send_msg(mut s, .NewEntity)
+    assert s.modal == .None && s.status_is_error
+}
+
+test "demo mode creates and edits entities" {
+    let s = AppState.initial(sb_core.ConnectionConfig {}, false, "test")
+    send_msg(mut s, .NewEntity)
+    send_msg(mut s, .SetEntityField { field: .Name, text: "invoices" })
+    send_msg(mut s, .SubmitEntity)
+    assert s.modal == .None && s.selected_entity == "invoices"
+    send_msg(mut s, .EditEntity { path: "invoices" })
+    send_msg(mut s, .SetEntityField { field: .Ttl, text: "14d" })
+    send_msg(mut s, .SubmitEntity)
+    send_msg(mut s, .EditEntity { path: "invoices" })
+    assert s.entity_form.ttl == "14d"
+}
