@@ -1,0 +1,54 @@
+namespace sb_core
+
+test "an exported message keeps every field" {
+    let m = ServiceBusMessage {
+        sequence_number: 9007199254740993
+        message_id: "ord-1"
+        correlation_id: "corr"
+        session_id: "s-7"
+        content_type: "text/plain"
+        subject: "OrderCreated"
+        delivery_count: 10
+        enqueued_time_utc: "2026-12-30T15:03:55Z"
+        dead_letter_reason: "Boom"
+        dead_letter_error_description: "It said \"no\""
+        body: "line 1\nline 2 \\ é"
+        props: [MessageProp { key: "tenant", value: "acme" }]
+    }
+    let bytes = std.bytes.of_str(messages_to_json([m]))
+    let list = std.json.Cursor.new(bytes.view_of())
+    let .Some(o) = list.next_elem()? else { assert false; return }
+    assert o.field("sequenceNumber")?.as_u64()? == 9007199254740993
+    assert o.str_or("messageId", "")? == "ord-1"
+    assert o.str_or("correlationId", "")? == "corr"
+    assert o.str_or("sessionId", "")? == "s-7"
+    assert o.str_or("contentType", "")? == "text/plain"
+    assert o.str_or("subject", "")? == "OrderCreated"
+    assert o.field("deliveryCount")?.as_u64()? == 10
+    assert o.str_or("enqueuedTimeUtc", "")? == "2026-12-30T15:03:55Z"
+    assert o.str_or("deadLetterReason", "")? == "Boom"
+    assert o.str_or("deadLetterErrorDescription", "")? == "It said \"no\""
+    assert o.str_or("body", "")? == "line 1\nline 2 \\ é"
+    assert o.str_or("bodyFormat", "")? == "text"
+    assert o.field("properties")?.str_or("tenant", "")? == "acme"
+    assert list.next_elem()? is .None
+}
+
+test "an export says when a body is not plain text" {
+    let json = messages_to_json([
+        ServiceBusMessage { sequence_number: 1, body: "//4=", body_format: .Binary },
+        ServiceBusMessage { sequence_number: 2, body: "[1, 2]", body_format: .AmqpValue },
+    ])
+    let bytes = std.bytes.of_str(json)
+    let list = std.json.Cursor.new(bytes.view_of())
+    let .Some(first) = list.next_elem()? else { assert false; return }
+    assert first.str_or("bodyFormat", "")? == "base64"
+    let .Some(second) = list.next_elem()? else { assert false; return }
+    assert second.str_or("bodyFormat", "")? == "amqp-value"
+}
+
+test "an export is named after the entity and is safe as a file name" {
+    assert export_name("orders", .Active, "20261230-150355") == "orders-active-20261230-150355"
+    assert export_name("order-events/Subscriptions/billing_sub.v2", .DeadLetter, "x") == "order-events-Subscriptions-billing_sub.v2-dead-letter-x"
+    assert export_name("../a b:c", .Active, "x") == "..-a-b-c-active-x"
+}

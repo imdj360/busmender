@@ -261,6 +261,10 @@ priv fn draw_message_list(s: AppState, mut v: ui.View<Msg>) {
         v.row("subq_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             v.button_styled("tab_active", "Active ($active_cnt)", tab_active_st, .SelectSubQueue { sq: .Active })
             v.button_styled("tab_dlq", "Dead-Letter ($dlq_cnt)", tab_dlq_st, .SelectSubQueue { sq: .DeadLetter })
+            v.spacer("subq_sp", .Fill, .Hug)
+            if !filtered.is_empty() {
+                v.button_styled("export_shown", "Export ${filtered.len()}", btn_secondary_style(mut v), .ExportShown)
+            }
         }
 
         v.field(
@@ -311,15 +315,18 @@ priv fn draw_reason_header(s: AppState, g: sb_core.ReasonGroup, mut v: ui.View<M
     let count_st = text_style(mut v, col_red(), font_tabular(12.0))
     let reason = g.reason.clone()
     let replayed = g.reason.clone()
+    let exported = g.reason.clone()
+    let export_st = small_button_style(mut v, true)
     let replay_st = small_button_style(mut v, s.can_write())
     v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
         v.row("rh_toggle", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             v.text("rh_arrow", if s.is_collapsed(g.reason) { "▸" } else { "▾" }, label_st)
-            v.text("rh_label", sb_core.message_preview(g.label(), 34), label_st)
+            v.text("rh_label", sb_core.message_preview(g.label(), 26), label_st)
             v.spacer("rh_sp", .Fill, .Hug)
             v.text("rh_count", "${g.messages.len()}", count_st)
             v.on_click(.ToggleReason { reason })
         }
+        v.button_styled("rh_export", "Export", export_st, .ExportReason { reason: exported })
         v.button_styled("rh_replay", "Replay all", replay_st, .ReplayGroup { reason: replayed })
     }
 }
@@ -463,6 +470,7 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>) {
             v.button_styled("tab_body", "Body", tab_body_st, .SetInspectorTab { tab: .Body })
             v.button_styled("tab_props", "Properties (${m.props.len()})", tab_props_st, .SetInspectorTab { tab: .Properties })
             v.spacer("it_sp", .Fill, .Hug)
+            v.button_styled("btn_export", "Export", btn_secondary_style(mut v), .ExportSelected)
             if s.inspector_tab == .Body {
                 let pj_lbl = if s.pretty_json { "Pretty JSON: ON" } else { "Raw Body" }
                 v.button_styled("btn_pretty", pj_lbl, btn_secondary_style(mut v), .TogglePrettyJson)

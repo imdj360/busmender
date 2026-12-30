@@ -1,0 +1,96 @@
+namespace sb_app
+
+const DIR: str = "/Users/me/Downloads"
+
+fn AppState.export_file(mut s: AppState) -> str needs { std.sys.Fs, std.sys.Clock } {
+    assert s.save_export(DIR)
+    assert !s.status_is_error
+    let at = s.status_text.find(DIR) ?? 0
+    let path: view str = s.status_text[at..s.status_text.len()]
+    path.to_owned()
+}
+
+fn exported_seqs(path: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let bytes = std.bytes.of_str(std.sys.Fs.read_text(path)?)
+    let list = std.json.Cursor.new(bytes.view_of())
+    let out: Vec<u64> = []
+    while list.next_elem()? is .Some(m) { out.push(m.field("sequenceNumber")?.as_u64()?) }
+    out
+}
+
+test "the loaded messages are exported in queue order, as filtered" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = replayable_state("orders")
+        send_msg(mut s, .ExportShown)
+        let path = s.export_file()
+        assert exported_seqs(path)? == [1, 2, 3, 4, 5]
+        assert path.starts_with("$DIR/orders-dead-letter-")
+        assert path.ends_with(".json")
+        assert s.status_text.starts_with("Exported 5 messages to ")
+
+        send_msg(mut s, .SetMessageFilter { text: "msg-5" })
+        send_msg(mut s, .ExportShown)
+        let filtered = s.export_file()
+        assert exported_seqs(filtered)? == [5]
+        assert s.status_text.starts_with("Exported 1 message to ")
+    }
+}
+
+test "one reason or one message can be exported" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = replayable_state("orders")
+        send_msg(mut s, .ExportReason { reason: "Rare" })
+        let group = s.export_file()
+        assert exported_seqs(group)? == [1, 4]
+        send_msg(mut s, .SelectMessage { seq: 3 })
+        send_msg(mut s, .ExportSelected)
+        let one = s.export_file()
+        assert exported_seqs(one)? == [3]
+    }
+}
+
+test "an export never replaces an earlier one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = replayable_state("orders")
+        send_msg(mut s, .ExportReason { reason: "Rare" })
+        let first = s.export_file()
+        send_msg(mut s, .ExportShown)
+        let second = s.export_file()
+        assert first != second
+        assert exported_seqs(first)? == [1, 4]
+        assert exported_seqs(second)?.len() == 5
+    }
+}
+
+test "exporting works in read-only mode and happens once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = replayable_state("orders")
+        s.read_only = true
+        assert !s.save_export(DIR)
+        send_msg(mut s, .ExportShown)
+        let _ = s.export_file()
+        assert !s.save_export(DIR)
+    }
+}
+
+test "an export that cannot be saved says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = replayable_state("orders")
+        send_msg(mut s, .ExportShown)
+        assert s.save_export("/missing")
+        assert s.status_is_error
+        assert s.status_text.contains("/missing")
+    }
+}
+
+test "there is nothing to export from an empty list" {
+    let s = replayable_state("orders")
+    s.messages = []
+    send_msg(mut s, .ExportShown)
+    send_msg(mut s, .ExportSelected)
+    assert s.pending_export is .None
+}

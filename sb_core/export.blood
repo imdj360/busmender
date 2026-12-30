@@ -1,0 +1,47 @@
+namespace sb_core
+
+/// `msgs` as a JSON array, one object per message. A body stays a string, exactly as it was
+/// sent, even when it is JSON itself: parsing it here could change large or precise numbers.
+pub fn messages_to_json(msgs: Vec<ServiceBusMessage>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for m in msgs {
+        w.begin_object()
+        w.field_u64("sequenceNumber", m.sequence_number)
+        w.field_str("messageId", m.message_id)
+        w.field_str("correlationId", m.correlation_id)
+        w.field_str("sessionId", m.session_id)
+        w.field_str("contentType", m.content_type)
+        w.field_str("subject", m.subject)
+        w.field_u64("deliveryCount", m.delivery_count.to_u64())
+        w.field_str("enqueuedTimeUtc", m.enqueued_time_utc)
+        w.field_str("deadLetterReason", m.dead_letter_reason)
+        w.field_str("deadLetterErrorDescription", m.dead_letter_error_description)
+        w.field_str("bodyFormat", match m.body_format {
+            .Text => "text"
+            .Binary => "base64"
+            .AmqpValue => "amqp-value"
+        })
+        w.field_str("body", m.body)
+        w.key("properties")
+        w.begin_object()
+        for p in m.props { w.field_str(p.key, p.value) }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    let compact = w.finish()
+    std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+}
+
+/// File name for messages of `entity_path`, without an extension.
+pub fn export_name(entity_path: str, sub_queue: SubQueue, stamp: str) -> str {
+    let name = ""
+    for i in 0..entity_path.len() {
+        let c = entity_path.byte(i)
+        let safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_'
+        name.push(if safe { entity_path[i..i + 1] } else { "-" })
+    }
+    let kind = if sub_queue.is_dlq() { "dead-letter" } else { "active" }
+    "$name-$kind-$stamp"
+}

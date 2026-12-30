@@ -62,7 +62,7 @@ pub fn main() -> u8 {
         scope {
             let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for _ in 0..LIVE_WORKERS { workers.push_linear(fork { sb_client.serve_live_jobs(jobs, results) }) }
-            run_window(mut state, jobs, results)
+            run_window(mut state, "${std.sys.Env.var("HOME") ?? "."}/Downloads", jobs, results)
             // Stopping a replay between the copy and the removal would leave a duplicate.
             while state.write_running {
                 let result = results.recv() catch { std.sync.ChannelClosed => break }
@@ -84,9 +84,10 @@ const LIVE_POLL_MS: u64 = 15
 
 priv fn run_window(
     mut state: AppState,
+    export_dir: str,
     jobs: std.sync.Channel<sb_client.LiveJob>,
     results: std.sync.Channel<sb_client.LiveResult>,
-) needs { ui.WindowHost } {
+) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
     let r = ui.app.Runner.open<WinId, Msg>()
     defer r.close()
     let running = true
@@ -101,7 +102,8 @@ priv fn run_window(
             { _wid, st, mut v => draw_app(st, mut v) },
             apply_msg,
         )
-        if state.pump_live(jobs, results) { r.invalidate(.Main) }
+        let saved = state.save_export(export_dir)
+        if state.pump_live(jobs, results) || saved { r.invalidate(.Main) }
         r.set_idle_wait_ms(if state.is_working() { LIVE_POLL_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS })
     }
 }

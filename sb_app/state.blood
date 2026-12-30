@@ -57,6 +57,9 @@ pub enum Msg {
     ConfirmReplayGroup
     StopGroupReplay
     LoadMore
+    ExportShown
+    ExportReason { reason: str }
+    ExportSelected
     GenerateReplayId
     PurgeDlq
     Quit
@@ -99,6 +102,7 @@ pub struct AppState {
     status_text: str = "Connected to demo namespace — Safe Read-Only Mode active"
     status_is_error: bool = false
     proton_version: str = "qpid-proton"
+    pending_export: Option<Export> = .None
     pending_read: LiveRead = .None
     pending_recount: Vec<str> = []
     pending_write: Option<sb_client.LiveWrite> = .None
@@ -589,6 +593,11 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.request_read(.More)
             s.status_text = "Loading more messages from ${s.selected_entity}..."
             s.status_is_error = false
+        }
+        .ExportShown => { s.request_export(sb_core.filter_messages(s.messages, s.message_filter)) }
+        .ExportReason { reason } => { s.export_reason(reason) }
+        .ExportSelected => {
+            if s.selected_message() is .Some(m) { s.request_export([m.clone()]) }
         }
         .PurgeDlq => {
             if s.read_only {

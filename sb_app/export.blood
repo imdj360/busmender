@@ -1,0 +1,57 @@
+namespace sb_app
+
+/// Messages waiting to be saved, as they were when the user asked.
+pub struct Export {
+    entity: str
+    sub_queue: sb_core.SubQueue
+    messages: Vec<sb_core.ServiceBusMessage>
+}
+
+fn AppState.request_export(mut s: AppState, move messages: Vec<sb_core.ServiceBusMessage>) {
+    if messages.is_empty() { return }
+    s.pending_export = .Some(Export { entity: s.selected_entity.clone(), sub_queue: s.sub_queue, messages })
+}
+
+fn AppState.export_reason(mut s: AppState, reason: str) {
+    for g in sb_core.group_by_reason(sb_core.filter_messages(s.messages, s.message_filter)) {
+        if g.reason == reason { s.request_export(g.messages.clone()) }
+    }
+}
+
+/// Saves the export the user asked for in `dir`. Returns whether there was one.
+pub fn AppState.save_export(mut s: AppState, dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(e) = std.mem.take(mut s.pending_export) else { return false }
+    let base = "$dir/${sb_core.export_name(e.entity, e.sub_queue, utc_stamp())}"
+    let count = e.messages.len()
+    try {
+        let path = unused_path(base)?
+        // Atomic, so a full disk cannot leave half a file behind.
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(sb_core.messages_to_json(e.messages)).view_of())?
+        s.status_text = "Exported $count ${if count == 1 { "message" } else { "messages" }} to $path"
+        s.status_is_error = false
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            s.status_text = "Could not save the export in $dir: $kind"
+            s.status_is_error = true
+        }
+    }
+    true
+}
+
+/// `base.json`, or `base-2.json` and so on when that exists.
+priv fn unused_path(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$base.json"
+    let n: u64 = 2
+    while std.sys.Fs.exists(path)? {
+        path = "$base-$n.json"
+        n += 1
+    }
+    path
+}
+
+/// The current time as `20261230-150355Z`.
+priv fn utc_stamp() -> str needs { std.sys.Clock } {
+    let full = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    let seconds: view str = full[0..19]
+    "${seconds.to_owned().replace("-", "").replace(":", "").replace("T", "-")}Z"
+}
