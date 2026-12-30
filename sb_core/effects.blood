@@ -1,0 +1,460 @@
+namespace sb_core
+
+/// Read-only Service Bus capability.
+///
+/// Any browse, peek, inspect, or filter function declaring only `needs { ServiceBusRead }`
+/// is statically prevented by the Blood compiler from sending, replaying, or purging messages.
+pub service ServiceBusRead {
+    fn list_entities() -> Vec<EntityInfo> fails { SbError }
+    fn peek(entity_path: str, sub_queue: SubQueue, from_seq: u64, max_count: u32) -> Vec<ServiceBusMessage> fails { SbError }
+}
+
+/// Mutating Service Bus capability, deliberately separated from `ServiceBusRead`.
+pub service ServiceBusWrite {
+    fn send(entity_path: str, draft: MessageDraft) -> u64 fails { SbError }
+    fn replay_dlq(entity_path: str, seq: u64, modified: Option<MessageDraft>) -> u64 fails { SbError }
+    fn purge_dlq(entity_path: str, max_count: u32) -> u32 fails { SbError }
+}
+
+/// Pure read-only helper: guaranteed at compile time never to mutate queues.
+pub fn browse_and_filter(
+    entity_path: str,
+    sub_queue: SubQueue,
+    max_count: u32,
+    query: str,
+) -> Vec<ServiceBusMessage> needs { ServiceBusRead } fails { SbError } {
+    let msgs = ServiceBusRead.peek(entity_path, sub_queue, 0u64, max_count)?
+    filter_messages(msgs, query)
+}
+
+/// In-memory queue bucket used by Demo Mode and deterministic tests.
+pub struct DemoBucket {
+    entity: EntityInfo
+    active: Vec<ServiceBusMessage> = []
+    dlq: Vec<ServiceBusMessage> = []
+    next_seq: u64 = 100
+}
+
+/// Deterministic in-memory Service Bus backing store for Demo Mode and automated tests.
+pub struct MemStore {
+    buckets: Vec<DemoBucket> = []
+}
+
+pub fn MemStore.seeded() -> MemStore {
+    let buckets: Vec<DemoBucket> = []
+
+    // 1. orders queue (with rich active + dead-letter messages)
+    let orders_active: Vec<ServiceBusMessage> = [
+        ServiceBusMessage {
+            sequence_number: 1042
+            message_id: "ord-2026-9841"
+            correlation_id: "corr-checkout-88a1"
+            content_type: "application/json"
+            subject: "OrderCreated"
+            delivery_count: 1
+            enqueued_time_utc: "2026-12-30T15:48:12Z"
+            body: r#"{"orderId":"ORD-9841","customerId":"cust-402","currency":"EUR","total":249.50,"items":[{"sku":"PRO-SUB-ANNUAL","qty":1,"unitPrice":249.50}],"shipping":{"country":"NL","express":true}}"#
+            props: [
+                MessageProp { key: "source", value: "checkout-api" },
+                MessageProp { key: "schemaVersion", value: "2.1" },
+                MessageProp { key: "region", value: "westeurope" },
+            ]
+        },
+        ServiceBusMessage {
+            sequence_number: 1043
+            message_id: "ord-2026-9842"
+            correlation_id: "corr-checkout-88b4"
+            content_type: "application/json"
+            subject: "OrderCreated"
+            delivery_count: 1
+            enqueued_time_utc: "2026-12-30T15:51:04Z"
+            body: r#"{"orderId":"ORD-9842","customerId":"cust-119","currency":"USD","total":89.00,"items":[{"sku":"KIT-START","qty":2,"unitPrice":44.50}],"shipping":{"country":"US","express":false}}"#
+            props: [
+                MessageProp { key: "source", value: "web-storefront" },
+                MessageProp { key: "schemaVersion", value: "2.1" },
+            ]
+        },
+        ServiceBusMessage {
+            sequence_number: 1044
+            message_id: "ord-2026-9843"
+            correlation_id: "corr-checkout-88c9"
+            content_type: "application/json"
+            subject: "OrderPriorityUpdated"
+            delivery_count: 2
+            enqueued_time_utc: "2026-12-30T15:54:27Z"
+            body: r#"{"orderId":"ORD-9843","priority":"urgent","requestedBy":"ops-desk","reason":"VIP SLA upgrade"}"#
+            props: [
+                MessageProp { key: "source", value: "ops-portal" },
+                MessageProp { key: "tenant", value: "enterprise" },
+            ]
+        },
+    ]
+
+    let orders_dlq: Vec<ServiceBusMessage> = [
+        ServiceBusMessage {
+            sequence_number: 981
+            message_id: "ord-2026-9710"
+            correlation_id: "corr-checkout-74e2"
+            content_type: "application/json"
+            subject: "OrderCreated"
+            delivery_count: 10
+            enqueued_time_utc: "2026-12-30T14:12:33Z"
+            dead_letter_reason: "MaxDeliveryCountExceeded"
+            dead_letter_error_description: "Message could not be consumed after 10 delivery attempts. Downstream ERP endpoint returned HTTP 503."
+            body: r#"{"orderId":"ORD-9710","customerId":"cust-771","currency":"EUR","total":1299.00,"items":[{"sku":"ENT-NODE-04","qty":3,"unitPrice":433.00}],"erpTarget":"sap-eu-west"}"#
+            props: [
+                MessageProp { key: "source", value: "checkout-api" },
+                MessageProp { key: "retryPolicy", value: "exponential-10x" },
+                MessageProp { key: "lastErrorCode", value: "ERP_503" },
+            ]
+        },
+        ServiceBusMessage {
+            sequence_number: 987
+            message_id: "ord-2026-9744"
+            correlation_id: "corr-import-119f"
+            content_type: "application/json"
+            subject: "OrderCreated"
+            delivery_count: 1
+            enqueued_time_utc: "2026-12-30T14:41:09Z"
+            dead_letter_reason: "JsonDeserializationError"
+            dead_letter_error_description: "Expected numeric field 'total' but received string \"N/A\" at $.total."
+            body: r#"{"orderId":"ORD-9744","customerId":"cust-305","currency":"GBP","total":"N/A","items":[{"sku":"LEGACY-SKU-9","qty":1}]}"#
+            props: [
+                MessageProp { key: "source", value: "partner-edi-bridge" },
+                MessageProp { key: "schemaVersion", value: "1.4" },
+                MessageProp { key: "partnerId", value: "acme-retail" },
+            ]
+        },
+        ServiceBusMessage {
+            sequence_number: 992
+            message_id: "ord-2026-9761"
+            correlation_id: "corr-checkout-80c1"
+            content_type: "application/json"
+            subject: "OrderCreated"
+            delivery_count: 10
+            enqueued_time_utc: "2026-12-30T15:03:55Z"
+            dead_letter_reason: "DownstreamTimeout"
+            dead_letter_error_description: "Timed out after 30s waiting for tax-engine.internal/v2/quote."
+            body: r#"{"orderId":"ORD-9761","customerId":"cust-518","currency":"EUR","total":412.80,"taxRegion":"DE-BY"}"#
+            props: [
+                MessageProp { key: "source", value: "checkout-api" },
+                MessageProp { key: "traceId", value: "4bf92f3577b34da6a3ce929d0e0e4736" },
+            ]
+        },
+    ]
+
+    buckets.push(DemoBucket {
+        entity: EntityInfo {
+            kind: .Queue
+            name: "orders"
+            path: "orders"
+            active_count: orders_active.len()
+            dlq_count: orders_dlq.len()
+            scheduled_count: 1
+            max_size_mb: 5120
+        }
+        active: orders_active
+        dlq: orders_dlq
+        next_seq: 1045
+    })
+
+    // 2. payments queue
+    let payments_active: Vec<ServiceBusMessage> = [
+        ServiceBusMessage {
+            sequence_number: 410
+            message_id: "pay-88012"
+            correlation_id: "corr-checkout-88a1"
+            session_id: "acct-402"
+            content_type: "application/json"
+            subject: "PaymentCaptured"
+            delivery_count: 1
+            enqueued_time_utc: "2026-12-30T15:48:15Z"
+            body: r#"{"paymentId":"PAY-88012","orderId":"ORD-9841","provider":"stripe","amount":249.50,"currency":"EUR","status":"captured"}"#
+            props: [
+                MessageProp { key: "provider", value: "stripe" },
+                MessageProp { key: "idempotencyKey", value: "idem-9841-v1" },
+            ]
+        },
+    ]
+    let payments_dlq: Vec<ServiceBusMessage> = [
+        ServiceBusMessage {
+            sequence_number: 398
+            message_id: "pay-87904"
+            correlation_id: "corr-checkout-72d0"
+            session_id: "acct-891"
+            content_type: "application/json"
+            subject: "PaymentRefundRequested"
+            delivery_count: 5
+            enqueued_time_utc: "2026-12-30T13:19:44Z"
+            dead_letter_reason: "InvalidSignature"
+            dead_letter_error_description: "Webhook HMAC signature mismatch for key rotation slot #2."
+            body: r#"{"paymentId":"PAY-87904","refundAmount":59.95,"reason":"duplicate_charge","slot":2}"#
+            props: [
+                MessageProp { key: "provider", value: "adyen" },
+            ]
+        },
+    ]
+    buckets.push(DemoBucket {
+        entity: EntityInfo {
+            kind: .Queue
+            name: "payments"
+            path: "payments"
+            active_count: payments_active.len()
+            dlq_count: payments_dlq.len()
+            requires_session: true
+            max_size_mb: 1024
+        }
+        active: payments_active
+        dlq: payments_dlq
+        next_seq: 411
+    })
+
+    // 3. inventory-sync queue
+    let inv_active: Vec<ServiceBusMessage> = [
+        ServiceBusMessage {
+            sequence_number: 2201
+            message_id: "inv-2201"
+            content_type: "application/json"
+            subject: "StockAdjusted"
+            delivery_count: 1
+            enqueued_time_utc: "2026-12-30T15:40:00Z"
+            body: r#"{"warehouse":"EU-AMS-1","sku":"PRO-SUB-ANNUAL","delta":-1,"available":418}"#
+            props: [MessageProp { key: "warehouse", value: "EU-AMS-1" }]
+        },
+    ]
+    buckets.push(DemoBucket {
+        entity: EntityInfo {
+            kind: .Queue
+            name: "inventory-sync"
+            path: "inventory-sync"
+            active_count: inv_active.len()
+            dlq_count: 0
+            max_size_mb: 1024
+        }
+        active: inv_active
+        dlq: []
+        next_seq: 2202
+    })
+
+    // 4. order-events topic + two subscriptions
+    buckets.push(DemoBucket {
+        entity: EntityInfo {
+            kind: .Topic
+            name: "order-events"
+            path: "order-events"
+            active_count: 0
+            dlq_count: 0
+            max_size_mb: 2048
+        }
+        active: []
+        dlq: []
+        next_seq: 1
+    })
+
+    let billing_active: Vec<ServiceBusMessage> = [
+        ServiceBusMessage {
+            sequence_number: 5012
+            message_id: "evt-5012"
+            correlation_id: "corr-checkout-88a1"
+            content_type: "application/json"
+            subject: "OrderCreated"
+            delivery_count: 1
+            enqueued_time_utc: "2026-12-30T15:48:13Z"
+            body: r#"{"event":"OrderCreated","orderId":"ORD-9841","invoiceRequired":true}"#
+            props: [MessageProp { key: "subscriber", value: "billing" }]
+        },
+    ]
+    buckets.push(DemoBucket {
+        entity: EntityInfo {
+            kind: .Subscription
+            name: "billing-sub"
+            path: "order-events/Subscriptions/billing-sub"
+            parent_topic: "order-events"
+            active_count: billing_active.len()
+            dlq_count: 0
+        }
+        active: billing_active
+        dlq: []
+        next_seq: 5013
+    })
+
+    let ship_dlq: Vec<ServiceBusMessage> = [
+        ServiceBusMessage {
+            sequence_number: 4990
+            message_id: "evt-4990"
+            correlation_id: "corr-checkout-61a8"
+            content_type: "application/json"
+            subject: "OrderCreated"
+            delivery_count: 10
+            enqueued_time_utc: "2026-12-30T12:05:11Z"
+            dead_letter_reason: "CarrierValidationFailed"
+            dead_letter_error_description: "Postal code format rejected by DHL Express API for country NL."
+            body: r#"{"event":"OrderCreated","orderId":"ORD-9688","carrier":"dhl-express","postalCode":"0000"}"#
+            props: [MessageProp { key: "carrier", value: "dhl-express" }]
+        },
+    ]
+    buckets.push(DemoBucket {
+        entity: EntityInfo {
+            kind: .Subscription
+            name: "shipping-sub"
+            path: "order-events/Subscriptions/shipping-sub"
+            parent_topic: "order-events"
+            active_count: 0
+            dlq_count: ship_dlq.len()
+        }
+        active: []
+        dlq: ship_dlq
+        next_seq: 5014
+    })
+
+    MemStore { buckets }
+}
+
+pub fn MemStore.list_entities(s: MemStore) -> Vec<EntityInfo> {
+    let out: Vec<EntityInfo> = []
+    for b in s.buckets {
+        let info = b.entity.clone()
+        info.active_count = b.active.len()
+        info.dlq_count = b.dlq.len()
+        out.push(info)
+    }
+    out
+}
+
+pub fn MemStore.peek(
+    s: MemStore,
+    entity_path: str,
+    sub_queue: SubQueue,
+    from_seq: u64,
+    max_count: u32,
+) -> Vec<ServiceBusMessage> fails { SbError } {
+    for b in s.buckets {
+        if b.entity.path == entity_path {
+            let src = match sub_queue {
+                .Active => b.active
+                .DeadLetter => b.dlq
+            }
+            let out: Vec<ServiceBusMessage> = []
+            let limit = if max_count == 0 { 100u64 } else { max_count.to_u64() }
+            for m in src {
+                if m.sequence_number >= from_seq && out.len() < limit {
+                    out.push(m.clone())
+                }
+            }
+            return out
+        }
+    }
+    fail SbError.EntityNotFound { path: entity_path.clone() }
+}
+
+pub fn MemStore.send(mut s: MemStore, entity_path: str, draft: MessageDraft) -> u64 fails { SbError } {
+    for b in mut s.buckets {
+        if b.entity.path == entity_path {
+            let seq = b.next_seq
+            b.next_seq += 1
+            let mid = if draft.message_id.is_empty() {
+                "msg-$seq"
+            } else {
+                draft.message_id.clone()
+            }
+            b.active.push(ServiceBusMessage {
+                sequence_number: seq
+                message_id: mid
+                correlation_id: draft.correlation_id.clone()
+                session_id: draft.session_id.clone()
+                content_type: if draft.content_type.is_empty() { "application/json" } else { draft.content_type.clone() }
+                subject: draft.subject.clone()
+                delivery_count: 1
+                enqueued_time_utc: "2026-12-30T16:00:00Z"
+                body: draft.body.clone()
+                props: draft.props.clone()
+            })
+            b.entity.active_count = b.active.len()
+            return seq
+        }
+    }
+    fail SbError.EntityNotFound { path: entity_path.clone() }
+}
+
+pub fn MemStore.replay_dlq(
+    mut s: MemStore,
+    entity_path: str,
+    seq: u64,
+    modified: Option<MessageDraft>,
+) -> u64 fails { SbError } {
+    for b in mut s.buckets {
+        if b.entity.path == entity_path {
+            let found_idx: Option<u64> = .None
+            for i in 0..b.dlq.len() {
+                if b.dlq[i].sequence_number == seq {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found_idx else {
+                fail SbError.MessageNotFound { seq }
+            }
+            let orig = b.dlq[idx].clone()
+            let _ = try b.dlq.remove(idx)
+            let new_seq = b.next_seq
+            b.next_seq += 1
+            let replayed = match modified {
+                .Some(d) => ServiceBusMessage {
+                    sequence_number: new_seq
+                    message_id: if d.message_id.is_empty() { orig.message_id.clone() } else { d.message_id.clone() }
+                    correlation_id: if d.correlation_id.is_empty() { orig.correlation_id.clone() } else { d.correlation_id.clone() }
+                    session_id: d.session_id.clone()
+                    content_type: if d.content_type.is_empty() { orig.content_type.clone() } else { d.content_type.clone() }
+                    subject: if d.subject.is_empty() { orig.subject.clone() } else { d.subject.clone() }
+                    delivery_count: 1
+                    enqueued_time_utc: "2026-12-30T16:00:00Z"
+                    body: d.body.clone()
+                    props: d.props.clone()
+                }
+                .None => ServiceBusMessage {
+                    sequence_number: new_seq
+                    message_id: orig.message_id.clone()
+                    correlation_id: orig.correlation_id.clone()
+                    session_id: orig.session_id.clone()
+                    content_type: orig.content_type.clone()
+                    subject: orig.subject.clone()
+                    delivery_count: 1
+                    enqueued_time_utc: "2026-12-30T16:00:00Z"
+                    body: orig.body.clone()
+                    props: orig.props.clone()
+                }
+            }
+            b.active.push(replayed)
+            b.entity.active_count = b.active.len()
+            b.entity.dlq_count = b.dlq.len()
+            return new_seq
+        }
+    }
+    fail SbError.EntityNotFound { path: entity_path.clone() }
+}
+
+pub fn MemStore.purge_dlq(mut s: MemStore, entity_path: str, max_count: u32) -> u32 fails { SbError } {
+    for b in mut s.buckets {
+        if b.entity.path == entity_path {
+            let limit = if max_count == 0 { b.dlq.len() } else { max_count.to_u64() }
+            let removed: u32 = 0
+            while b.dlq.len() > 0 && removed.to_u64() < limit {
+                let _ = b.dlq.pop() catch { NotFound => break }
+                removed += 1
+            }
+            b.entity.dlq_count = b.dlq.len()
+            return removed
+        }
+    }
+    fail SbError.EntityNotFound { path: entity_path.clone() }
+}
+
+/// Snapshot-backed read-only layer for `ServiceBusRead`.
+pub layer MemRead(store: MemStore): ServiceBusRead {
+    fn list_entities() -> Vec<EntityInfo> fails { SbError } {
+        store.list_entities()
+    }
+    fn peek(entity_path: str, sub_queue: SubQueue, from_seq: u64, max_count: u32) -> Vec<ServiceBusMessage> fails { SbError } {
+        store.peek(entity_path, sub_queue, from_seq, max_count)?
+    }
+}

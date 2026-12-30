@@ -1,0 +1,60 @@
+namespace sb_client
+
+/// Lists all queues, topics, and subscriptions for an Azure Service Bus Cloud namespace
+/// using the Atom XML Management API over HTTPS and `sb_core.build_sas_token`.
+pub fn list_cloud_entities(
+    cfg: sb_core.ConnectionConfig,
+    expiry_unix_sec: u64,
+) -> Vec<sb_core.EntityInfo> needs { http.Client } fails { sb_core.SbError } {
+    let out: Vec<sb_core.EntityInfo> = []
+
+    let queues_url = "https://${cfg.endpoint_host}/$$Resources/Queues?api-version=2021-05"
+    let q_sas = sb_core.build_sas_token(
+        sb_core.sas_resource_uri(cfg.endpoint_host, ""),
+        cfg.shared_access_key_name,
+        cfg.shared_access_key,
+        expiry_unix_sec,
+    )
+    let q_xml = fetch_atom(queues_url, q_sas)?
+    let queues = sb_core.parse_atom_entities(q_xml, .Queue, "")?
+    for q in queues {
+        out.push(q.clone())
+    }
+
+    let topics_url = "https://${cfg.endpoint_host}/$$Resources/Topics?api-version=2021-05"
+    let t_xml = fetch_atom(topics_url, q_sas)?
+    let topics = sb_core.parse_atom_entities(t_xml, .Topic, "")?
+    for t in topics {
+        let tname = t.name.clone()
+        out.push(t.clone())
+        let subs_url = "https://${cfg.endpoint_host}/$tname/Subscriptions?api-version=2021-05"
+        let s_xml = fetch_atom(subs_url, q_sas)?
+        let subs = sb_core.parse_atom_entities(s_xml, .Subscription, tname)?
+        for sub in subs {
+            out.push(sub.clone())
+        }
+    }
+
+    out
+}
+
+priv fn fetch_atom(url: str, sas_token: str) -> str needs { http.Client } fails { sb_core.SbError } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { total_ms: 15_000 })
+        .with_max_response_bytes(4 * 1024 * 1024)
+        .with_header("Authorization", sas_token) catch {
+            e => fail sb_core.SbError.Protocol { detail: "invalid Authorization header: $e" }
+        }
+    let resp = http.Client.execute(req) catch {
+        e => fail sb_core.SbError.Transport { detail: "HTTPS management error: $e" }
+    }
+    if resp.status == 401 || resp.status == 403 {
+        fail sb_core.SbError.AuthFailed { detail: "Azure Service Bus returned HTTP ${resp.status}" }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail sb_core.SbError.Transport { detail: "Azure Service Bus management HTTP ${resp.status}" }
+    }
+    resp.text() catch {
+        e => fail sb_core.SbError.Protocol { detail: "failed to read XML body: $e" }
+    }
+}

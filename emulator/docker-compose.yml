@@ -1,0 +1,33 @@
+services:
+  sqledge:
+    image: mcr.microsoft.com/azure-sql-edge:latest
+    container_name: sbx-sqledge
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "SbEmulator!Password1"
+    networks:
+      sb-emulator:
+        aliases:
+          - sqledge
+
+  servicebus-emulator:
+    image: mcr.microsoft.com/azure-messaging/servicebus-emulator:latest
+    container_name: sbx-emulator
+    depends_on:
+      - sqledge
+    ports:
+      - "5672:5672"
+      - "5300:5300"
+    volumes:
+      - ./Config.json:/ServiceBus_Emulator/ConfigFiles/Config.json:ro
+    environment:
+      SQL_SERVER: sqledge
+      MSSQL_SA_PASSWORD: "SbEmulator!Password1"
+      ACCEPT_EULA: "Y"
+    networks:
+      sb-emulator:
+        aliases:
+          - sb-emulator
+
+networks:
+  sb-emulator:

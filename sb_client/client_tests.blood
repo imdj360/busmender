@@ -1,0 +1,90 @@
+namespace sb_client
+
+test "links qpid-proton via C FFI" {
+    provide { AmqpNative } {
+        let info = probe_proton()
+        assert info.starts_with("qpid-proton ")
+    }
+}
+
+test "amqp_peek handles unreachable host cleanly without crashing" {
+    let cfg = sb_core.ConnectionConfig {
+        mode: .Emulator
+        endpoint_host: "127.0.0.1"
+        port: 1u16
+        use_tls: false
+    }
+    provide { AmqpNative } {
+        let res = try amqp_peek(cfg, "orders", .Active, 0u64, 10u32, "", 300u32)
+        assert res.is_err()
+    }
+}
+
+test "decodes AMQP peek JSON array" {
+    let sample = r#"[{"sequence_number":77,"message_id":"m-77","correlation_id":"c-1","session_id":"","content_type":"application/json","subject":"OrderCreated","delivery_count":3,"enqueued_time_utc":"2026-12-30T15:00:00Z","dead_letter_reason":"MaxDeliveryCountExceeded","dead_letter_error_description":"boom","body":"{\"ok\":true}","props":[{"key":"env","value":"prod"}]}]"#
+    let msgs = decode_peek_json(sample)?
+    assert msgs.len() == 1
+    assert msgs[0].sequence_number == 77
+    assert msgs[0].message_id == "m-77"
+    assert msgs[0].delivery_count == 3
+    assert msgs[0].dead_letter_reason == "MaxDeliveryCountExceeded"
+    assert msgs[0].props.len() == 1
+    assert msgs[0].props[0].key == "env"
+    assert msgs[0].props[0].value == "prod"
+}
+
+test "parses local Service Bus Emulator Config.json" {
+    let cfg_json = r#"{
+  "UserConfig": {
+    "Namespaces": [
+      {
+        "Name": "sbemulatorns",
+        "Queues": [
+          { "Name": "orders", "Properties": { "RequiresSession": false } },
+          { "Name": "payments", "Properties": { "RequiresSession": true } }
+        ],
+        "Topics": [
+          {
+            "Name": "order-events",
+            "Subscriptions": [
+              { "Name": "billing-sub" },
+              { "Name": "shipping-sub" }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}"#
+    let entities = parse_emulator_config(cfg_json)?
+    assert entities.len() == 5
+    assert entities[0].name == "orders"
+    assert entities[1].requires_session
+    assert entities[2].kind == .Topic
+    assert entities[3].path == "order-events/Subscriptions/billing-sub"
+}
+
+test "lists cloud entities via HTTP Atom feed using Client.Stub" {
+    let q_xml = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>orders</title><content><QueueDescription><CountDetails><ActiveMessageCount>5</ActiveMessageCount><DeadLetterMessageCount>2</DeadLetterMessageCount></CountDetails></QueueDescription></content></entry></feed>"#
+    let t_xml = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>events</title><content><TopicDescription/></content></entry></feed>"#
+    let s_xml = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>sub1</title><content><SubscriptionDescription><CountDetails><ActiveMessageCount>1</ActiveMessageCount><DeadLetterMessageCount>0</DeadLetterMessageCount></CountDetails></SubscriptionDescription></content></entry></feed>"#
+    let cfg = sb_core.ConnectionConfig {
+        mode: .AzureCloud
+        endpoint_host: "test-ns.servicebus.windows.net"
+        port: 5671u16
+        use_tls: true
+        shared_access_key_name: "Root"
+        shared_access_key: "secret"
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/$$Resources/Queues", 200, q_xml)
+        http.ClientStubCtrl.on_get("/$$Resources/Topics", 200, t_xml)
+        http.ClientStubCtrl.on_get("/events/Subscriptions", 200, s_xml)
+        let entities = list_cloud_entities(cfg, 1800000000)?
+        assert entities.len() == 3
+        assert entities[0].name == "orders"
+        assert entities[0].dlq_count == 2
+        assert entities[1].kind == .Topic
+        assert entities[2].path == "events/Subscriptions/sub1"
+    }
+}

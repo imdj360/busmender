@@ -1,0 +1,628 @@
+namespace sb_app
+
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(col_bg()) })
+    v.col("app_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        draw_toolbar(s, mut v)
+        draw_divider_h(mut v, "top_div")
+        v.row("main_body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_sidebar(s, mut v)
+            draw_divider_v(mut v, "div_1")
+            draw_message_list(s, mut v)
+            draw_divider_v(mut v, "div_2")
+            draw_inspector(s, mut v)
+        }
+        draw_divider_h(mut v, "bot_div")
+        draw_status_bar(s, mut v)
+    }
+
+    match s.modal {
+        .Connect => draw_connect_modal(s, mut v)
+        .Send => draw_send_modal(s, mut v)
+        .None => ()
+    }
+}
+
+priv fn draw_divider_h(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(col_border()) })
+    v.spacer_styled(key, .Fill, ui.Sizing.fixed(1.0), st)
+}
+
+priv fn draw_divider_v(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(col_border()) })
+    v.spacer_styled(key, ui.Sizing.fixed(1.0), .Fill, st)
+}
+
+priv fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(col_bar())
+        pad: ui.Insets.xy(16.0, 10.0)
+    })
+    let logo_st = v.style(ui.Style {
+        bg: .Some(col_blue())
+        radius: 7.0
+        pad: ui.Insets.xy(8.0, 5.0)
+        color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0))
+        font: font_bold(12.0)
+    })
+    let title_st = text_style(mut v, col_text(), font_semibold(14.0))
+    let sub_st = text_style(mut v, col_text_muted(), font_regular(11.0))
+
+    let (conn_bg, conn_bdr, conn_fg) = match s.config.mode {
+        .Demo => (col_emerald_soft(), col_emerald_border(), col_emerald())
+        .Emulator => (col_amber_soft(), col_amber_border(), col_amber())
+        .AzureCloud => (col_blue_soft(), col_blue_border(), col_blue())
+    }
+    let conn_pill = pill_style(mut v, conn_bg, conn_bdr, conn_fg, 11.5)
+    let ro_pill = if s.read_only {
+        pill_style(mut v, col_emerald_soft(), col_emerald_border(), col_emerald(), 11.5)
+    } else {
+        pill_style(mut v, col_amber_soft(), col_amber_border(), col_amber(), 11.5)
+    }
+
+    v.row("toolbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(52.0), gap: 12.0, align: .Center, style: bar_st }) { mut v =>
+        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.row("logo_pill", ui.Box { w: .Hug, h: .Hug, style: logo_st }) { mut v =>
+                v.text("logo", "SBX", text_style(mut v, ui.Color.from_rgb(0xFFFFFF, 1.0), font_bold(12.0)))
+            }
+            v.col("brand_titles", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("app_title", "Blood SBX", title_st)
+                v.text("app_sub", "Azure Service Bus Explorer", sub_st)
+            }
+        }
+
+        let target_label = "${s.config.mode.label()}  •  ${s.config.display_target()}"
+        v.row("conn_pill_box", ui.Box { w: .Hug, h: .Hug, style: conn_pill }) { mut v =>
+            v.text("conn_pill", target_label, text_style(mut v, conn_fg, font_medium(11.5)))
+        }
+
+        v.spacer("tb_spacer", .Fill, .Hug)
+
+        let ro_label = if s.read_only { "🔒 Read-Only ON" } else { "⚠ Write Unlocked" }
+        v.button_styled("ro_toggle", ro_label, ro_pill, .ToggleReadOnly)
+        v.button_styled("btn_connect", "Connect", btn_secondary_style(mut v), .OpenConnectModal)
+        v.button_styled("btn_refresh", "Refresh", btn_secondary_style(mut v), .Refresh)
+        v.button_styled("btn_send", "+ Send", btn_primary_style(mut v, !s.read_only), .OpenSendModal)
+    }
+}
+
+priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
+    let pane_st = v.style(ui.Style {
+        bg: .Some(col_pane())
+        pad: ui.Insets.all(12.0)
+    })
+    let sec_st = text_style(mut v, col_text_muted(), font_semibold(10.5))
+    let search_st = input_style(mut v)
+
+    v.col("sidebar", ui.Box { w: ui.Sizing.fixed(250.0), h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
+        v.field(
+            "entity_search",
+            "Filter entities",
+            s.entity_filter,
+            ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(30.0), style: search_st },
+            { move text => Msg.SetEntityFilter { text } },
+        )
+
+        v.scroll("entity_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+            v.col("queues_sec", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("queues_hdr", "QUEUES", sec_st)
+                for i in 0..s.entities.len() {
+                    let e = s.entities[i]
+                    if e.kind == .Queue && sb_core.entity_matches(e, s.entity_filter) {
+                        draw_entity_row(s, e, mut v, i, false)
+                    }
+                }
+            }
+
+            v.col("topics_sec", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("topics_hdr", "TOPICS & SUBSCRIPTIONS", sec_st)
+                for i in 0..s.entities.len() {
+                    let e = s.entities[i]
+                    if e.kind == .Topic && sb_core.entity_matches(e, s.entity_filter) {
+                        let t_name = e.name.clone()
+                        let topic_st = text_style(mut v, col_text_secondary(), font_medium(12.0))
+                        v.row_ix(1000 + i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 5.0), gap: 6.0, align: .Center }) { mut v =>
+                            v.text("t_lbl", "▸  $t_name", topic_st)
+                        }
+                        for j in 0..s.entities.len() {
+                            let sub = s.entities[j]
+                            if sub.kind == .Subscription && sub.parent_topic == t_name && sb_core.entity_matches(sub, s.entity_filter) {
+                                draw_entity_row(s, sub, mut v, 2000 + j, true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_entity_row(
+    s: AppState,
+    e: sb_core.EntityInfo,
+    mut v: ui.View<Msg>,
+    ix: u64,
+    indented: bool,
+) {
+    let selected = s.selected_entity == e.path
+    let left_pad = if indented { 20.0 } else { 8.0 }
+    let row_st = if selected {
+        v.style(ui.Style {
+            bg: .Some(col_card_selected())
+            border: .Some(col_blue_border())
+            border_w: 1.0
+            radius: 6.0
+            pad: ui.Insets { left: left_pad, right: 8.0, top: 7.0, bottom: 7.0 }
+        })
+    } else {
+        v.style(ui.Style {
+            hover_bg: .Some(col_card())
+            radius: 6.0
+            pad: ui.Insets { left: left_pad, right: 8.0, top: 7.0, bottom: 7.0 }
+        })
+    }
+    let name_st = text_style(
+        mut v,
+        if selected { col_text() } else { col_text_secondary() },
+        if selected { font_semibold(12.5) } else { font_regular(12.5) },
+    )
+    let act_st = v.style(ui.Style {
+        bg: .Some(col_card())
+        radius: 4.0
+        pad: ui.Insets.xy(5.0, 2.0)
+        color: .Some(col_text_secondary())
+        font: font_tabular(10.5)
+    })
+    let dlq_st = v.style(ui.Style {
+        bg: .Some(col_red_soft())
+        border: .Some(col_red_border())
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets.xy(5.0, 2.0)
+        color: .Some(col_red())
+        font: font_tabular(10.5)
+    })
+    let sess_st = text_style(mut v, col_amber(), font_medium(9.5))
+    let path = e.path.clone()
+
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: row_st }) { mut v =>
+        v.text("e_name", e.name, name_st)
+        if e.requires_session {
+            v.text("e_sess", "S", sess_st)
+        }
+        v.spacer("e_sp", .Fill, .Hug)
+        if e.active_count > 0 {
+            v.row("e_act_box", ui.Box { w: .Hug, h: .Hug, style: act_st }) { mut v =>
+                v.text("e_act", "${e.active_count}", text_style(mut v, col_text_secondary(), font_tabular(10.5)))
+            }
+        }
+        if e.dlq_count > 0 {
+            v.row("e_dlq_box", ui.Box { w: .Hug, h: .Hug, style: dlq_st }) { mut v =>
+                v.text("e_dlq", "${e.dlq_count}", text_style(mut v, col_red(), font_tabular(10.5)))
+            }
+        }
+        v.on_click(.SelectEntity { path })
+    }
+}
+
+priv fn draw_message_list(s: AppState, mut v: ui.View<Msg>) {
+    let pane_st = v.style(ui.Style {
+        bg: .Some(col_bg())
+        pad: ui.Insets.all(12.0)
+    })
+    let hdr_st = text_style(mut v, col_text(), font_semibold(14.0))
+    let meta_st = text_style(mut v, col_text_muted(), font_regular(11.0))
+
+    let (active_cnt, dlq_cnt, max_mb) = match s.selected_entity_info() {
+        .Some(info) => (info.active_count, info.dlq_count, info.max_size_mb)
+        .None => (0u64, 0u64, 0u64)
+    }
+
+    let tab_active_st = if s.sub_queue == .Active {
+        v.style(ui.Style {
+            bg: .Some(col_blue_soft())
+            border: .Some(col_blue_border())
+            border_w: 1.0
+            radius: 6.0
+            pad: ui.Insets.xy(10.0, 5.0)
+            color: .Some(col_blue())
+            font: font_semibold(12.0)
+        })
+    } else {
+        btn_secondary_style(mut v)
+    }
+    let tab_dlq_st = if s.sub_queue == .DeadLetter {
+        v.style(ui.Style {
+            bg: .Some(col_red_soft())
+            border: .Some(col_red_border())
+            border_w: 1.0
+            radius: 6.0
+            pad: ui.Insets.xy(10.0, 5.0)
+            color: .Some(col_red())
+            font: font_semibold(12.0)
+        })
+    } else {
+        btn_secondary_style(mut v)
+    }
+
+    let filtered = sb_core.filter_messages(s.messages, s.message_filter)
+    let search_st = input_style(mut v)
+
+    v.col("msg_pane", ui.Box { w: ui.Sizing.fixed(400.0), h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
+        v.col("msg_hdr_grp", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("ent_title", s.selected_entity, hdr_st)
+            v.text("ent_meta", "AMQP 1.0  •  Max ${max_mb} MB  •  ${filtered.len()} shown", meta_st)
+        }
+
+        v.row("subq_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.button_styled("tab_active", "Active ($active_cnt)", tab_active_st, .SelectSubQueue { sq: .Active })
+            v.button_styled("tab_dlq", "Dead-Letter ($dlq_cnt)", tab_dlq_st, .SelectSubQueue { sq: .DeadLetter })
+        }
+
+        v.field(
+            "msg_search",
+            "Filter by ID, body, DLQ reason…",
+            s.message_filter,
+            ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(30.0), style: search_st },
+            { move text => Msg.SetMessageFilter { text } },
+        )
+
+        v.scroll("msg_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            if filtered.len() == 0 {
+                let empty_st = text_style(mut v, col_text_muted(), font_regular(12.5))
+                v.col("empty_msgs", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0), align: .Center }) { mut v =>
+                    v.text("empty_txt", "No messages in ${s.sub_queue.label()}.", empty_st)
+                }
+            } else {
+                for i in 0..filtered.len() {
+                    let m = filtered[i]
+                    draw_message_card(s, m, mut v, i)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_message_card(s: AppState, m: sb_core.ServiceBusMessage, mut v: ui.View<Msg>, ix: u64) {
+    let selected = s.selected_seq == m.sequence_number
+    let card_st = if selected {
+        v.style(ui.Style {
+            bg: .Some(col_card_selected())
+            border: .Some(col_blue())
+            border_w: 1.0
+            radius: 8.0
+            pad: ui.Insets.all(10.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(col_card())
+            hover_bg: .Some(col_card_hover())
+            border: .Some(col_border())
+            border_w: 1.0
+            radius: 8.0
+            pad: ui.Insets.all(10.0)
+        })
+    }
+    let id_st = text_style(mut v, col_text(), font_semibold(12.5))
+    let seq_st = text_style(mut v, col_text_muted(), font_tabular(11.0))
+    let preview_st = text_style(mut v, col_text_secondary(), font_mono(11.0))
+    let dlq_pill = v.style(ui.Style {
+        bg: .Some(col_red_soft())
+        border: .Some(col_red_border())
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.0)
+        color: .Some(col_red())
+        font: font_medium(10.5)
+    })
+    let dc_st = if m.delivery_count >= 5 {
+        text_style(mut v, col_amber(), font_tabular(10.5))
+    } else {
+        text_style(mut v, col_text_muted(), font_tabular(10.5))
+    }
+    let seq = m.sequence_number
+    let preview = sb_core.message_preview(m.body, 46)
+
+    v.col_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: card_st }) { mut v =>
+        v.row("mc_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("mc_seq", "#$seq", seq_st)
+            v.text("mc_id", if m.message_id.is_empty() { "(no message id)" } else { m.message_id }, id_st)
+            v.spacer("mc_sp", .Fill, .Hug)
+            v.text("mc_dc", "${m.delivery_count}x", dc_st)
+        }
+        v.text("mc_prev", preview, preview_st)
+        if !m.dead_letter_reason.is_empty() {
+            v.row("mc_bot", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.row("mc_dlq_box", ui.Box { w: .Hug, h: .Hug, style: dlq_pill }) { mut v =>
+                    v.text("mc_dlq", m.dead_letter_reason, text_style(mut v, col_red(), font_medium(10.5)))
+                }
+                if !m.subject.is_empty() {
+                    v.text("mc_subj", m.subject, seq_st)
+                }
+            }
+        } else if !m.subject.is_empty() {
+            v.text("mc_subj2", "${m.subject}  •  ${m.enqueued_time_utc}", seq_st)
+        }
+        v.on_click(.SelectMessage { seq })
+    }
+}
+
+priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>) {
+    let pane_st = v.style(ui.Style {
+        bg: .Some(col_pane())
+        pad: ui.Insets.all(16.0)
+    })
+
+    let .Some(m) = s.selected_message() else {
+        let empty_st = text_style(mut v, col_text_muted(), font_regular(13.0))
+        v.col("insp_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: pane_st }) { mut v =>
+            v.text("insp_empty_lbl", "Select a message to inspect its payload and properties.", empty_st)
+        }
+        return
+    }
+
+    let title_st = text_style(mut v, col_text(), font_bold(16.0))
+    let meta_key_st = text_style(mut v, col_text_muted(), font_regular(11.5))
+    let meta_val_st = text_style(mut v, col_text_secondary(), font_tabular(11.5))
+    let seq_pill = pill_style(mut v, col_card(), col_border_strong(), col_text(), 11.5)
+    let code_st = v.style(ui.Style {
+        bg: .Some(col_code_bg())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(14.0)
+        color: .Some(col_text())
+        font: font_mono(12.0)
+    })
+    let dlq_banner_st = v.style(ui.Style {
+        bg: .Some(col_red_soft())
+        border: .Some(col_red_border())
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(12.0)
+    })
+    let dlq_title_st = text_style(mut v, col_red(), font_semibold(12.5))
+    let dlq_desc_st = text_style(mut v, ui.Color.from_rgb(0xFECACA, 1.0), font_regular(12.0))
+
+    let tab_body_st = if s.inspector_tab == .Body {
+        pill_style(mut v, col_blue_soft(), col_blue_border(), col_blue(), 12.0)
+    } else {
+        btn_secondary_style(mut v)
+    }
+    let tab_props_st = if s.inspector_tab == .Properties {
+        pill_style(mut v, col_blue_soft(), col_blue_border(), col_blue(), 12.0)
+    } else {
+        btn_secondary_style(mut v)
+    }
+
+    v.col("inspector", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: pane_st }) { mut v =>
+        // Header row
+        v.row("insp_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.text("insp_id", if m.message_id.is_empty() { "(no message id)" } else { m.message_id }, title_st)
+            v.row("insp_seq_box", ui.Box { w: .Hug, h: .Hug, style: seq_pill }) { mut v =>
+                v.text("insp_seq", "Seq #${m.sequence_number}", text_style(mut v, col_text_secondary(), font_tabular(11.0)))
+            }
+            v.spacer("insp_sp", .Fill, .Hug)
+            v.text("insp_ct", m.content_type, meta_val_st)
+        }
+
+        // Metadata strip
+        v.row("insp_meta", ui.Box { w: .Fill, h: .Hug, gap: 18.0, align: .Center }) { mut v =>
+            v.row("im_enq", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
+                v.text("k1", "Enqueued", meta_key_st)
+                v.text("v1", if m.enqueued_time_utc.is_empty() { "—" } else { m.enqueued_time_utc }, meta_val_st)
+            }
+            v.row("im_dc", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
+                v.text("k2", "Deliveries", meta_key_st)
+                v.text("v2", "${m.delivery_count}", meta_val_st)
+            }
+            if !m.correlation_id.is_empty() {
+                v.row("im_cid", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
+                    v.text("k3", "Correlation", meta_key_st)
+                    v.text("v3", m.correlation_id, meta_val_st)
+                }
+            }
+        }
+
+        // Dead-Letter Callout Banner
+        if !m.dead_letter_reason.is_empty() {
+            v.col("dlq_banner", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: dlq_banner_st }) { mut v =>
+                v.text("dlq_bt", "Dead-Letter Reason: ${m.dead_letter_reason}", dlq_title_st)
+                if !m.dead_letter_error_description.is_empty() {
+                    v.text("dlq_bd", m.dead_letter_error_description, dlq_desc_st)
+                }
+            }
+        }
+
+        // Tabs + Pretty JSON toggle
+        v.row("insp_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.button_styled("tab_body", "Body", tab_body_st, .SetInspectorTab { tab: .Body })
+            v.button_styled("tab_props", "Properties (${m.props.len()})", tab_props_st, .SetInspectorTab { tab: .Properties })
+            v.spacer("it_sp", .Fill, .Hug)
+            if s.inspector_tab == .Body {
+                let pj_lbl = if s.pretty_json { "Pretty JSON: ON" } else { "Raw Body" }
+                v.button_styled("btn_pretty", pj_lbl, btn_secondary_style(mut v), .TogglePrettyJson)
+            }
+        }
+
+        // Body or Properties content
+        v.scroll("insp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            match s.inspector_tab {
+                .Body => {
+                    let rendered = if s.pretty_json { sb_core.pretty_json_or_raw(m.body) } else { m.body.clone() }
+                    v.col("body_box", ui.Box { w: .Fill, h: .Hug, style: code_st }) { mut v =>
+                        v.text("body_txt", rendered, text_style(mut v, col_text(), font_mono(12.0)))
+                    }
+                }
+                .Properties => {
+                    draw_prop_row(mut v, 0, "SequenceNumber", "${m.sequence_number}")
+                    draw_prop_row(mut v, 1, "MessageId", m.message_id)
+                    draw_prop_row(mut v, 2, "CorrelationId", m.correlation_id)
+                    draw_prop_row(mut v, 3, "SessionId", m.session_id)
+                    draw_prop_row(mut v, 4, "ContentType", m.content_type)
+                    draw_prop_row(mut v, 5, "Subject", m.subject)
+                    draw_prop_row(mut v, 6, "DeliveryCount", "${m.delivery_count}")
+                    draw_prop_row(mut v, 7, "EnqueuedTimeUtc", m.enqueued_time_utc)
+                    for i in 0..m.props.len() {
+                        draw_prop_row(mut v, 100 + i, m.props[i].key, m.props[i].value)
+                    }
+                }
+            }
+        }
+
+        draw_divider_h(mut v, "insp_act_div")
+
+        // Action Bar
+        v.row("insp_actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            let unlocked = !s.read_only
+            let edit_st = if unlocked {
+                btn_secondary_style(mut v)
+            } else {
+                btn_primary_style(mut v, false)
+            }
+            if s.sub_queue.is_dlq() {
+                v.button_styled("btn_replay", "Replay to Active Queue", btn_primary_style(mut v, unlocked), .ReplaySelected)
+                v.button_styled("btn_edit_resend", "Edit & Resend", edit_st, .OpenEditResend)
+                v.spacer("ia_sp", .Fill, .Hug)
+                v.button_styled("btn_purge", "Purge DLQ", btn_danger_style(mut v, unlocked), .PurgeDlq)
+            } else {
+                v.button_styled("btn_clone_send", "Edit & Resend", btn_primary_style(mut v, unlocked), .OpenEditResend)
+                v.spacer("ia_sp2", .Fill, .Hug)
+                if s.read_only {
+                    v.text("ro_hint", "Unlock Read-Only Mode in toolbar to modify queues", text_style(mut v, col_text_muted(), font_regular(11.5)))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_prop_row(mut v: ui.View<Msg>, ix: u64, key: str, value: str) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(col_card())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 7.0)
+    })
+    let k_st = text_style(mut v, col_text_muted(), font_mono(11.5))
+    let v_st = text_style(mut v, col_text(), font_mono(11.5))
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
+        v.text_box("pk", key, ui.Sizing.fixed(180.0), .Hug, k_st)
+        v.text("pv", if value.is_empty() { "—" } else { value }, v_st)
+    }
+}
+
+priv fn draw_status_bar(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(col_bar())
+        pad: ui.Insets.xy(16.0, 6.0)
+    })
+    let msg_color = if s.status_is_error { col_red() } else { col_text_secondary() }
+    let status_st = text_style(mut v, msg_color, font_regular(11.5))
+    let meta_st = text_style(mut v, col_text_muted(), font_mono(11.0))
+
+    v.row("status_bar", ui.Box { w: .Fill, h: ui.Sizing.fixed(30.0), gap: 12.0, align: .Center, style: bar_st }) { mut v =>
+        v.text("st_msg", s.status_text, status_st)
+        v.spacer("st_sp", .Fill, .Hug)
+        v.text("st_cap", "caps: ServiceBusRead  •", meta_st)
+        v.text("st_ver", "Blood 0.0.28  •  ${s.proton_version}", meta_st)
+    }
+}
+
+priv fn draw_connect_modal(s: AppState, mut v: ui.View<Msg>) {
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000, 0.65))
+        overlay: true
+        blocks_input: true
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_pane())
+        border: .Some(col_border_strong())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.45
+    })
+    let title_st = text_style(mut v, col_text(), font_bold(15.0))
+    let sub_st = text_style(mut v, col_text_muted(), font_regular(12.0))
+
+    v.col("conn_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("conn_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("cm_title", "Connect to Azure Service Bus", title_st)
+            v.text("cm_sub", "Paste a connection string, launch the local Docker emulator, or stay in Demo Mode.", sub_st)
+            v.field(
+                "cm_input",
+                "Endpoint=sb://namespace.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=...",
+                s.conn_input,
+                ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(36.0), style: input_style(mut v) },
+                { move text => Msg.SetConnInput { text } },
+            )
+            v.row("cm_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.button_styled("cm_demo", "Demo Mode", btn_secondary_style(mut v), .ConnectDemo)
+                v.button_styled("cm_emu", "Local Emulator (:5672)", btn_secondary_style(mut v), .ConnectEmulator)
+                v.spacer("cm_sp", .Fill, .Hug)
+                v.button_styled("cm_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
+                v.button_styled("cm_go", "Connect", btn_primary_style(mut v, true), .ConnectCloud)
+            }
+        }
+    }
+}
+
+priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000, 0.65))
+        overlay: true
+        blocks_input: true
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_pane())
+        border: .Some(col_border_strong())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.45
+    })
+    let title_st = text_style(mut v, col_text(), font_bold(15.0))
+    let lbl_st = text_style(mut v, col_text_secondary(), font_medium(11.5))
+    let title = if s.send_is_replay_edit {
+        "Edit & Replay DLQ #${s.replay_source_seq}"
+    } else {
+        "Send Message"
+    }
+
+    v.col("send_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("send_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.text("sm_title", title, title_st)
+
+            v.text("sm_el", "Target Entity Path", lbl_st)
+            v.field("sm_ent", "orders", s.send_entity, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendEntity { text } })
+
+            v.row("sm_ids", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                v.col("sm_mid_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("sm_mid_l", "Message ID", lbl_st)
+                    v.field("sm_mid", "optional", s.send_msg_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendMsgId { text } })
+                }
+                v.col("sm_cid_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("sm_cid_l", "Correlation ID", lbl_st)
+                    v.field("sm_cid", "optional", s.send_corr_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendCorrId { text } })
+                }
+            }
+
+            v.text("sm_ctl", "Content-Type", lbl_st)
+            v.field("sm_ct", "application/json", s.send_content_type, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendContentType { text } })
+
+            v.text("sm_bl", "Payload Body", lbl_st)
+            v.field("sm_body", "JSON payload", s.send_body, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(38.0), style: input_style(mut v) }, { move text => Msg.SetSendBody { text } })
+
+            v.row("sm_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("sm_sp", .Fill, .Hug)
+                v.button_styled("sm_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
+                v.button_styled("sm_submit", if s.send_is_replay_edit { "Replay Message" } else { "Send Message" }, btn_primary_style(mut v, true), .SubmitSend)
+            }
+        }
+    }
+}

@@ -1,0 +1,175 @@
+namespace sb_app
+
+@derive(Copy, Eq, Hash)
+pub enum WinId {
+    Main
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, tls.Unaudited, sb_client.AmqpNative, ui.WindowHost } {
+        let args = std.os.args()
+        let cfg = sb_core.ConnectionConfig.demo()
+        let read_only = true
+        let headless = false
+
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            match arg {
+                "--emulator" => {
+                    cfg = sb_core.ConnectionConfig.emulator("emulator/Config.json")
+                    read_only = false
+                }
+                "--read-only" => {
+                    read_only = true
+                }
+                "--headless-render" => {
+                    headless = true
+                }
+                "--connection-string" => {
+                    if i + 1 < args.len() {
+                        let raw = args[i + 1]
+                        cfg = sb_core.parse_connection_string(raw) catch {
+                            e => {
+                                std.sys.Stdio.eprintln("error: $e")
+                                return 1u8
+                            }
+                        }
+                        read_only = (cfg.mode == .AzureCloud)
+                        i += 1
+                    }
+                }
+                _ => ()
+            }
+            i += 1
+        }
+
+        let proton_ver = sb_client.probe_proton()
+        let state = AppState.initial(cfg, read_only, proton_ver)
+
+        if headless {
+            return ui.app.run("Blood SBX — Azure Service Bus Explorer", 1280.0, 800.0, move state, draw_app, apply_msg)
+        }
+
+        let r = ui.app.Runner.open<WinId, Msg>()
+        defer r.close()
+        let running = true
+        while running {
+            running = r.next(
+                mut state,
+                { st, mut shell =>
+                    let _ = st.read_only
+                    shell.window(.Main, "Blood SBX — Azure Service Bus Explorer", 1280.0, 800.0)
+                    shell.on_close(.Quit)
+                },
+                { _wid, st, mut v => draw_app(st, mut v) },
+                apply_msg,
+            )
+            if state.pending_op != .None {
+                let op = state.pending_op
+                state.pending_op = .None
+                run_live_op(mut state, op)
+                r.invalidate(.Main)
+            }
+        }
+        0u8
+    }
+}
+
+priv fn run_live_op(
+    mut s: AppState,
+    op: PendingOp,
+) needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock } {
+    match op {
+        .None => ()
+        .RefreshAll => {
+            let ents = sb_client.live_list_entities(s.config) catch {
+                e => {
+                    s.status_text = "Failed to list entities: $e"
+                    s.status_is_error = true
+                    return
+                }
+            }
+            s.entities = ents
+            if s.selected_entity.is_empty() && s.entities.len() > 0 {
+                s.selected_entity = s.entities[0].path.clone()
+            }
+            if !s.selected_entity.is_empty() {
+                let msgs = sb_client.live_peek(s.config, s.selected_entity, s.sub_queue, 50u32) catch {
+                    e => {
+                        s.status_text = "Listed ${s.entities.len()} entities; peek error: $e"
+                        s.status_is_error = true
+                        return
+                    }
+                }
+                s.messages = msgs
+                s.ensure_selection_valid()
+            }
+            s.status_text = "Connected to ${s.config.display_target()} — ${s.entities.len()} entities"
+            s.status_is_error = false
+        }
+        .PeekSelected => {
+            let msgs = sb_client.live_peek(s.config, s.selected_entity, s.sub_queue, 50u32) catch {
+                e => {
+                    s.status_text = "AMQP peek failed: $e"
+                    s.status_is_error = true
+                    return
+                }
+            }
+            s.messages = msgs
+            s.ensure_selection_valid()
+            s.status_text = "Peeked ${s.messages.len()} messages from ${s.selected_entity} (${s.sub_queue.label()})"
+            s.status_is_error = false
+        }
+        .SendDraft => {
+            let draft = sb_core.MessageDraft {
+                message_id: s.send_msg_id.clone()
+                correlation_id: s.send_corr_id.clone()
+                content_type: s.send_content_type.clone()
+                body: s.send_body.clone()
+            }
+            let ok = try {
+                sb_client.live_send(s.config, s.send_entity, draft)?
+                true
+            } catch {
+                e => {
+                    s.status_text = "AMQP send failed: $e"
+                    s.status_is_error = true
+                    false
+                }
+            }
+            if ok {
+                s.status_text = "Sent message to ${s.send_entity} via AMQP 1.0"
+                s.status_is_error = false
+                s.pending_op = .PeekSelected
+            }
+        }
+        .ReplaySelected => {
+            let mod_opt: Option<sb_core.MessageDraft> = if s.send_is_replay_edit {
+                .Some(sb_core.MessageDraft {
+                    message_id: s.send_msg_id.clone()
+                    correlation_id: s.send_corr_id.clone()
+                    content_type: s.send_content_type.clone()
+                    body: s.send_body.clone()
+                })
+            } else {
+                .None
+            }
+            let ok = try {
+                sb_client.live_replay_dlq(s.config, s.selected_entity, s.replay_source_seq, mod_opt)?
+                true
+            } catch {
+                e => {
+                    s.status_text = "DLQ replay failed: $e"
+                    s.status_is_error = true
+                    false
+                }
+            }
+            if ok {
+                s.status_text = "Replayed DLQ #${s.replay_source_seq} to ${s.selected_entity}"
+                s.status_is_error = false
+                s.pending_op = .PeekSelected
+            }
+        }
+    }
+}

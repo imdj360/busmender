@@ -1,0 +1,150 @@
+namespace sb_core
+
+/// Kind of Azure Service Bus entity.
+@derive(Copy, Eq, Hash, Show)
+pub enum EntityKind {
+    Queue
+    Topic
+    Subscription
+}
+
+/// Active queue vs dead-letter subqueue (`$DeadLetterQueue`).
+@derive(Copy, Eq, Hash, Show)
+pub enum SubQueue {
+    Active
+    DeadLetter
+}
+
+pub fn SubQueue.label(sq: SubQueue) -> str {
+    match sq {
+        .Active => "Active"
+        .DeadLetter => "Dead-Letter"
+    }
+}
+
+pub fn SubQueue.is_dlq(sq: SubQueue) -> bool {
+    sq is .DeadLetter
+}
+
+/// Entity metadata shown in the sidebar and toolbar.
+@derive(Eq)
+pub struct EntityInfo {
+    kind: EntityKind
+    name: str
+    /// Full AMQP entity path (e.g. `orders` or `order-events/Subscriptions/billing-sub`).
+    path: str
+    /// Parent topic name when `kind` is `EntityKind.Subscription`.
+    parent_topic: str = ""
+    active_count: u64 = 0
+    dlq_count: u64 = 0
+    scheduled_count: u64 = 0
+    requires_session: bool = false
+    max_size_mb: u64 = 1024
+}
+
+/// Key/value application property on a Service Bus message.
+@derive(Eq)
+pub struct MessageProp {
+    key: str
+    value: str
+}
+
+/// A peeked or stored Azure Service Bus message.
+@derive(Eq)
+pub struct ServiceBusMessage {
+    sequence_number: u64
+    message_id: str = ""
+    correlation_id: str = ""
+    session_id: str = ""
+    content_type: str = "application/json"
+    subject: str = ""
+    delivery_count: u32 = 1
+    enqueued_time_utc: str = ""
+    dead_letter_reason: str = ""
+    dead_letter_error_description: str = ""
+    body: str = ""
+    props: Vec<MessageProp> = []
+}
+
+/// Draft payload for sending or replaying a message.
+@derive(Eq)
+pub struct MessageDraft {
+    message_id: str = ""
+    correlation_id: str = ""
+    session_id: str = ""
+    content_type: str = "application/json"
+    subject: str = ""
+    body: str = ""
+    props: Vec<MessageProp> = []
+}
+
+/// Active backend connection mode.
+@derive(Copy, Eq, Hash, Show)
+pub enum ConnectionMode {
+    Demo
+    Emulator
+    AzureCloud
+}
+
+pub fn ConnectionMode.label(mode: ConnectionMode) -> str {
+    match mode {
+        .Demo => "Demo Mode"
+        .Emulator => "Local Emulator"
+        .AzureCloud => "Azure Cloud"
+    }
+}
+
+/// Parsed connection settings shared across core, client, and UI.
+@derive(Eq)
+pub struct ConnectionConfig {
+    mode: ConnectionMode = .Demo
+    endpoint_host: str = ""
+    port: u16 = 5671
+    use_tls: bool = true
+    shared_access_key_name: str = ""
+    shared_access_key: str = ""
+    entity_path: str = ""
+    emulator_config_path: str = "emulator/Config.json"
+}
+
+pub fn ConnectionConfig.demo() -> ConnectionConfig {
+    ConnectionConfig {
+        mode: .Demo
+        endpoint_host: "demo.servicebus.local"
+        port: 5671
+        use_tls: false
+    }
+}
+
+pub fn ConnectionConfig.emulator(config_path: str) -> ConnectionConfig {
+    ConnectionConfig {
+        mode: .Emulator
+        endpoint_host: "localhost"
+        port: 5672
+        use_tls: false
+        shared_access_key_name: "RootManageSharedAccessKey"
+        shared_access_key: "SAS_KEY_VALUE"
+        emulator_config_path: config_path.clone()
+    }
+}
+
+pub fn ConnectionConfig.display_target(cfg: ConnectionConfig) -> str {
+    match cfg.mode {
+        .Demo => "demo.servicebus.local"
+        .Emulator => "${cfg.endpoint_host}:${cfg.port}"
+        .AzureCloud => cfg.endpoint_host.clone()
+    }
+}
+
+/// Structured errors returned by Service Bus operations and parsers.
+@derive(Eq, Show)
+pub enum SbError {
+    InvalidConnectionString { reason: str }
+    EntityNotFound { path: str }
+    MessageNotFound { seq: u64 }
+    ReadOnlyViolation { action: str }
+    AuthFailed { detail: str }
+    Transport { detail: str }
+    Protocol { detail: str }
+    XmlParse { detail: str }
+}

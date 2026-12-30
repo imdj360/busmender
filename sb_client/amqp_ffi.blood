@@ -1,0 +1,253 @@
+namespace sb_client
+
+extern service AmqpNative {
+    fn probe(mut out_buf: [u8], mut out_len: u32) -> i32 = "sb_amqp_probe"
+    fn peek(
+        host: std.ffi.CStr,
+        port: u16,
+        use_tls: i32,
+        sas_token: std.ffi.CStr,
+        sas_key_name: std.ffi.CStr,
+        sas_key_value: std.ffi.CStr,
+        entity_path: std.ffi.CStr,
+        is_dlq: i32,
+        from_seq: u64,
+        max_count: u32,
+        timeout_ms: u32,
+        mut out_buf: [u8],
+        mut out_len: u32,
+    ) -> i32 = "sb_amqp_peek"
+    fn send(
+        host: std.ffi.CStr,
+        port: u16,
+        use_tls: i32,
+        sas_token: std.ffi.CStr,
+        sas_key_name: std.ffi.CStr,
+        sas_key_value: std.ffi.CStr,
+        entity_path: std.ffi.CStr,
+        message_id: std.ffi.CStr,
+        correlation_id: std.ffi.CStr,
+        session_id: std.ffi.CStr,
+        content_type: std.ffi.CStr,
+        body: [u8],
+        props_json: std.ffi.CStr,
+        timeout_ms: u32,
+        mut err_buf: [u8],
+        mut err_len: u32,
+    ) -> i32 = "sb_amqp_send"
+    fn replay_dlq(
+        host: std.ffi.CStr,
+        port: u16,
+        use_tls: i32,
+        sas_token: std.ffi.CStr,
+        sas_key_name: std.ffi.CStr,
+        sas_key_value: std.ffi.CStr,
+        entity_path: std.ffi.CStr,
+        target_seq: u64,
+        has_override: i32,
+        override_message_id: std.ffi.CStr,
+        override_correlation_id: std.ffi.CStr,
+        override_session_id: std.ffi.CStr,
+        override_content_type: std.ffi.CStr,
+        override_body: [u8],
+        override_props_json: std.ffi.CStr,
+        timeout_ms: u32,
+        mut err_buf: [u8],
+        mut err_len: u32,
+    ) -> i32 = "sb_amqp_replay_dlq"
+}
+
+pub fn probe_proton() -> str needs { AmqpNative } {
+    let buf: Vec<u8> = Vec.filled(128, 0u8)
+    let out_len: u32 = 0
+    let rc = AmqpNative.probe(mut buf.items.slice_mut(0, buf.len()), mut out_len)
+    if rc == 0 {
+        std.text.from_utf8_slice(buf.view_of()[0..out_len.to_u64()]) ?? "proton utf8 err"
+    } else {
+        "proton error"
+    }
+}
+
+/// Non-destructively peeks messages from an Azure Service Bus queue, topic subscription,
+/// or dead-letter queue over AMQP 1.0 (`$management` `com.microsoft:peek-message`).
+pub fn amqp_peek(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    sub_queue: sb_core.SubQueue,
+    from_seq: u64,
+    max_count: u32,
+    sas_token: str,
+    timeout_ms: u32,
+) -> Vec<sb_core.ServiceBusMessage> needs { AmqpNative } fails { sb_core.SbError } {
+    let buf: Vec<u8> = Vec.filled(2 * 1024 * 1024, 0u8)
+    let out_len: u32 = 0
+    let is_dlq: i32 = if sub_queue.is_dlq() { 1 } else { 0 }
+    let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
+
+    let rc = provide { std.mem.Arena } {
+        let c_host = cstr(cfg.endpoint_host)?
+        let c_sas = cstr(sas_token)?
+        let c_skn = cstr(cfg.shared_access_key_name)?
+        let c_skv = cstr(cfg.shared_access_key)?
+        let c_ent = cstr(entity_path)?
+        AmqpNative.peek(
+            c_host, cfg.port, use_tls,
+            c_sas, c_skn, c_skv, c_ent,
+            is_dlq, from_seq, max_count, timeout_ms,
+            mut buf.items.slice_mut(0, buf.len()), mut out_len,
+        )
+    }
+
+    let text = std.text.from_utf8_slice(buf.view_of()[0..out_len.to_u64()]) ?? "invalid UTF-8 from AMQP layer"
+    if rc != 0 {
+        fail sb_core.SbError.Transport { detail: text }
+    }
+    decode_peek_json(text)?
+}
+
+/// Sends a single AMQP 1.0 message to the target entity path.
+pub fn amqp_send(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    draft: sb_core.MessageDraft,
+    sas_token: str,
+    timeout_ms: u32,
+) needs { AmqpNative } fails { sb_core.SbError } {
+    let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let err_len: u32 = 0
+    let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
+    let body_bytes = std.bytes.of_str(draft.body)
+
+    let rc = provide { std.mem.Arena } {
+        let c_host = cstr(cfg.endpoint_host)?
+        let c_sas = cstr(sas_token)?
+        let c_skn = cstr(cfg.shared_access_key_name)?
+        let c_skv = cstr(cfg.shared_access_key)?
+        let c_ent = cstr(entity_path)?
+        let c_mid = cstr(draft.message_id)?
+        let c_cid = cstr(draft.correlation_id)?
+        let c_sid = cstr(draft.session_id)?
+        let c_ct = cstr(draft.content_type)?
+        let c_props = cstr("[]")?
+        AmqpNative.send(
+            c_host, cfg.port, use_tls,
+            c_sas, c_skn, c_skv, c_ent,
+            c_mid, c_cid, c_sid, c_ct,
+            body_bytes.view_of(), c_props, timeout_ms,
+            mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
+        )
+    }
+
+    if rc != 0 {
+        let msg = std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "AMQP send failed"
+        fail sb_core.SbError.Transport { detail: msg }
+    }
+}
+
+/// Receives the matching DLQ message, replays it (optionally modified) to the active entity,
+/// and settles the original DLQ delivery as accepted.
+pub fn amqp_replay_dlq(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    target_seq: u64,
+    modified: Option<sb_core.MessageDraft>,
+    sas_token: str,
+    timeout_ms: u32,
+) needs { AmqpNative } fails { sb_core.SbError } {
+    let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let err_len: u32 = 0
+    let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
+
+    let has_ovr: i32 = if modified.is_some() { 1 } else { 0 }
+    let d = modified ?? sb_core.MessageDraft {}
+    let body_bytes = std.bytes.of_str(d.body)
+
+    let rc = provide { std.mem.Arena } {
+        let c_host = cstr(cfg.endpoint_host)?
+        let c_sas = cstr(sas_token)?
+        let c_skn = cstr(cfg.shared_access_key_name)?
+        let c_skv = cstr(cfg.shared_access_key)?
+        let c_ent = cstr(entity_path)?
+        let c_mid = cstr(d.message_id)?
+        let c_cid = cstr(d.correlation_id)?
+        let c_sid = cstr(d.session_id)?
+        let c_ct = cstr(d.content_type)?
+        let c_props = cstr("[]")?
+        AmqpNative.replay_dlq(
+            c_host, cfg.port, use_tls,
+            c_sas, c_skn, c_skv, c_ent,
+            target_seq, has_ovr,
+            c_mid, c_cid, c_sid, c_ct,
+            body_bytes.view_of(), c_props, timeout_ms,
+            mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
+        )
+    }
+
+    if rc != 0 {
+        let msg = std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "AMQP replay failed"
+        fail sb_core.SbError.Transport { detail: msg }
+    }
+}
+
+priv fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { sb_core.SbError } {
+    std.ffi.CStr.from_str(s) catch {
+        _ => fail sb_core.SbError.Protocol { detail: "string contains embedded NUL byte" }
+    }
+}
+
+/// Decodes the JSON array produced by `sb_amqp_peek` into typed `ServiceBusMessage` values.
+pub fn decode_peek_json(raw: str) -> Vec<sb_core.ServiceBusMessage> fails { sb_core.SbError } {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let out: Vec<sb_core.ServiceBusMessage> = []
+    loop {
+        let elem = cur.next_elem() catch {
+            e => fail sb_core.SbError.Protocol { detail: "invalid AMQP JSON: $e" }
+        }
+        let .Some(mc) = elem else { break }
+        let seq = mc.u64_or("sequence_number", 0) catch {
+            e => fail sb_core.SbError.Protocol { detail: "$e" }
+        }
+        let mid = mc.str_or("message_id", "") catch { _ => "" }
+        let cid = mc.str_or("correlation_id", "") catch { _ => "" }
+        let sid = mc.str_or("session_id", "") catch { _ => "" }
+        let ct = mc.str_or("content_type", "application/json") catch { _ => "application/json" }
+        let subj = mc.str_or("subject", "") catch { _ => "" }
+        let dc = (mc.u64_or("delivery_count", 1) catch { _ => 1 }).to_u32()
+        let enq = mc.str_or("enqueued_time_utc", "") catch { _ => "" }
+        let dlq_r = mc.str_or("dead_letter_reason", "") catch { _ => "" }
+        let dlq_d = mc.str_or("dead_letter_error_description", "") catch { _ => "" }
+        let body = mc.str_or("body", "") catch { _ => "" }
+
+        let props: Vec<sb_core.MessageProp> = []
+        let props_opt = mc.opt_field("props") catch { _ => .None }
+        if props_opt is .Some(pc) {
+            let pcur = pc
+            loop {
+                let pe = pcur.next_elem() catch { _ => .None }
+                let .Some(item) = pe else { break }
+                let pk = item.str_or("key", "") catch { _ => "" }
+                let pv = item.str_or("value", "") catch { _ => "" }
+                if !pk.is_empty() {
+                    props.push(sb_core.MessageProp { key: pk, value: pv })
+                }
+            }
+        }
+
+        out.push(sb_core.ServiceBusMessage {
+            sequence_number: seq
+            message_id: mid
+            correlation_id: cid
+            session_id: sid
+            content_type: ct
+            subject: subj
+            delivery_count: dc
+            enqueued_time_utc: enq
+            dead_letter_reason: dlq_r
+            dead_letter_error_description: dlq_d
+            body
+            props
+        })
+    }
+    out
+}

@@ -1,0 +1,75 @@
+namespace sb_client
+
+/// Default SAS token lifetime in seconds (1 hour).
+const SAS_TTL_SECS: u64 = 3600
+
+/// Reads the current Unix timestamp in seconds from `std.sys.Clock`.
+fn unix_now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+}
+
+fn sas_for(cfg: sb_core.ConnectionConfig, entity_path: str) -> str needs { std.sys.Clock } {
+    if cfg.shared_access_key_name.is_empty() || cfg.shared_access_key.is_empty() {
+        return ""
+    }
+    let exp = unix_now_secs() + SAS_TTL_SECS
+    let uri = sb_core.sas_resource_uri(cfg.endpoint_host, entity_path)
+    sb_core.build_sas_token(uri, cfg.shared_access_key_name, cfg.shared_access_key, exp)
+}
+
+/// Lists entities from Azure Cloud (Atom HTTPS) or local Service Bus Emulator (`Config.json`).
+pub fn live_list_entities(
+    cfg: sb_core.ConnectionConfig,
+) -> Vec<sb_core.EntityInfo> needs { http.Client, std.sys.Fs, std.sys.Clock } fails { sb_core.SbError } {
+    match cfg.mode {
+        .Demo => []
+        .Emulator => {
+            let text = std.sys.Fs.read_text(cfg.emulator_config_path) catch {
+                std.sys.IoError { kind, .. } => fail sb_core.SbError.Transport {
+                    detail: "could not read emulator config '${cfg.emulator_config_path}': $kind"
+                }
+                std.Malformed { at } => fail sb_core.SbError.Protocol {
+                    detail: "invalid UTF-8 in emulator config at byte $at"
+                }
+            }
+            parse_emulator_config(text)?
+        }
+        .AzureCloud => {
+            let exp = unix_now_secs() + SAS_TTL_SECS
+            list_cloud_entities(cfg, exp)?
+        }
+    }
+}
+
+/// Non-destructively peeks messages over AMQP 1.0 using `qpid-proton`.
+pub fn live_peek(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    sub_queue: sb_core.SubQueue,
+    max_count: u32,
+) -> Vec<sb_core.ServiceBusMessage> needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
+    let sas = sas_for(cfg, entity_path)
+    amqp_peek(cfg, entity_path, sub_queue, 0u64, max_count, sas, 10_000u32)?
+}
+
+/// Sends a message over AMQP 1.0 using `qpid-proton`.
+pub fn live_send(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    draft: sb_core.MessageDraft,
+) needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
+    let sas = sas_for(cfg, entity_path)
+    amqp_send(cfg, entity_path, draft, sas, 10_000u32)?
+}
+
+/// Replays a dead-letter message to the active entity over AMQP 1.0.
+pub fn live_replay_dlq(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    target_seq: u64,
+    modified: Option<sb_core.MessageDraft>,
+) needs { AmqpNative, std.sys.Clock } fails { sb_core.SbError } {
+    let sas = sas_for(cfg, entity_path)
+    amqp_replay_dlq(cfg, entity_path, target_seq, modified, sas, 10_000u32)?
+}

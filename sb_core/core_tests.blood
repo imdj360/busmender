@@ -1,0 +1,111 @@
+namespace sb_core
+
+test "parses cloud connection string" {
+    let cs = "Endpoint=sb://acme-prod.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=AbCd1234=;EntityPath=orders"
+    let cfg = parse_connection_string(cs)?
+    assert cfg.mode == .AzureCloud
+    assert cfg.endpoint_host == "acme-prod.servicebus.windows.net"
+    assert cfg.port == 5671u16
+    assert cfg.use_tls
+    assert cfg.shared_access_key_name == "RootManageSharedAccessKey"
+    assert cfg.shared_access_key == "AbCd1234="
+    assert cfg.entity_path == "orders"
+}
+
+test "parses local emulator connection string" {
+    let cs = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;"
+    let cfg = parse_connection_string(cs)?
+    assert cfg.mode == .Emulator
+    assert cfg.endpoint_host == "localhost"
+    assert cfg.port == 5672u16
+    assert !cfg.use_tls
+}
+
+test "rejects malformed connection strings" {
+    let bad = try parse_connection_string("not a connection string")
+    assert bad.is_err()
+    let empty = try parse_connection_string("   ")
+    assert empty.is_err()
+}
+
+test "generates deterministic SAS token" {
+    let uri = sas_resource_uri("contoso.servicebus.windows.net", "/orders")
+    assert uri == "https://contoso.servicebus.windows.net/orders"
+    let tok = build_sas_token(uri, "RootManageSharedAccessKey", "test-secret-key", 1767110400)
+    assert tok.starts_with("SharedAccessSignature sr=https%3A%2F%2Fcontoso.servicebus.windows.net%2Forders&sig=")
+    assert tok.contains("&se=1767110400&skn=RootManageSharedAccessKey")
+    let tok2 = build_sas_token(uri, "RootManageSharedAccessKey", "test-secret-key", 1767110400)
+    assert tok == tok2
+}
+
+test "parses Azure Service Bus Atom XML queue feed" {
+    let xml_feed = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title type="text">orders</title>
+    <content type="application/xml">
+      <QueueDescription xmlns="http://schemas.microsoft.com/netservices/2010/10/servicebus/connect">
+        <MaxSizeInMegabytes>5120</MaxSizeInMegabytes>
+        <RequiresSession>true</RequiresSession>
+        <CountDetails xmlns:d2p1="http://schemas.microsoft.com/netservices/2011/06/servicebus">
+          <d2p1:ActiveMessageCount>42</d2p1:ActiveMessageCount>
+          <d2p1:DeadLetterMessageCount>7</d2p1:DeadLetterMessageCount>
+          <d2p1:ScheduledMessageCount>3</d2p1:ScheduledMessageCount>
+        </CountDetails>
+      </QueueDescription>
+    </content>
+  </entry>
+</feed>"#
+    let entities = parse_atom_entities(xml_feed, .Queue, "")?
+    assert entities.len() == 1
+    assert entities[0].name == "orders"
+    assert entities[0].path == "orders"
+    assert entities[0].active_count == 42
+    assert entities[0].dlq_count == 7
+    assert entities[0].scheduled_count == 3
+    assert entities[0].requires_session
+    assert entities[0].max_size_mb == 5120
+}
+
+test "formats JSON pretty and falls back on plain text" {
+    let pretty = pretty_json_or_raw(r#"{"a":1,"b":[2,3]}"#)
+    assert pretty.contains("\n")
+    assert pretty.contains("\"a\": 1")
+    let raw = pretty_json_or_raw("plain text payload")
+    assert raw == "plain text payload"
+}
+
+test "read-only effect layer browses and filters without write authority" {
+    let store = MemStore.seeded()
+    provide { MemRead(store) } {
+        let dlq = browse_and_filter("orders", .DeadLetter, 20, "erp")?
+        assert dlq.len() == 1
+        assert dlq[0].dead_letter_reason == "MaxDeliveryCountExceeded"
+    }
+}
+
+test "mem store send and replay dlq update counts" {
+    let store = MemStore.seeded()
+    let before = store.peek("orders", .DeadLetter, 0, 50)?
+    let target_seq = before[0].sequence_number
+    let new_seq = store.replay_dlq("orders", target_seq, .None)?
+    assert new_seq > target_seq
+    let after_dlq = store.peek("orders", .DeadLetter, 0, 50)?
+    assert after_dlq.len() == before.len() - 1
+    let sent_seq = store.send("orders", MessageDraft { message_id: "new-1", body: r#"{"ok":true}"# })?
+    assert sent_seq > new_seq
+}
+
+test "property: connection string parser never traps on arbitrary input" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n = random.pick(64)
+    let s: str = ""
+    let alphabet = "abc=;/ :.sb123\n"
+    for _i in 0..n {
+        let idx = random.pick(alphabet.len())
+        let ch: view str = alphabet[idx..(idx + 1)]
+        s.push(ch)
+    }
+    let _ = try parse_connection_string(s)
+    assert true
+}

@@ -1,0 +1,140 @@
+namespace sb_app
+
+// Cohesive dark Azure / developer-tool palette (Linear / Fumiq inspired).
+pub fn col_bg() -> ui.Color { ui.Color.from_rgb(0x0D1117, 1.0) }
+pub fn col_bar() -> ui.Color { ui.Color.from_rgb(0x0F141B, 1.0) }
+pub fn col_pane() -> ui.Color { ui.Color.from_rgb(0x131820, 1.0) }
+pub fn col_card() -> ui.Color { ui.Color.from_rgb(0x181E29, 1.0) }
+pub fn col_card_hover() -> ui.Color { ui.Color.from_rgb(0x1F2735, 1.0) }
+pub fn col_card_selected() -> ui.Color { ui.Color.from_rgb(0x182A44, 1.0) }
+pub fn col_code_bg() -> ui.Color { ui.Color.from_rgb(0x0A0E14, 1.0) }
+pub fn col_border() -> ui.Color { ui.Color.from_rgb(0x242C38, 1.0) }
+pub fn col_border_strong() -> ui.Color { ui.Color.from_rgb(0x344052, 1.0) }
+
+pub fn col_text() -> ui.Color { ui.Color.from_rgb(0xE6EDF3, 1.0) }
+pub fn col_text_secondary() -> ui.Color { ui.Color.from_rgb(0x9BA6B6, 1.0) }
+pub fn col_text_muted() -> ui.Color { ui.Color.from_rgb(0x6D7787, 1.0) }
+
+pub fn col_blue() -> ui.Color { ui.Color.from_rgb(0x3B82F6, 1.0) }
+pub fn col_blue_hover() -> ui.Color { ui.Color.from_rgb(0x5294FF, 1.0) }
+pub fn col_blue_soft() -> ui.Color { ui.Color.from_rgb(0x162844, 1.0) }
+pub fn col_blue_border() -> ui.Color { ui.Color.from_rgb(0x2F5FA8, 1.0) }
+
+pub fn col_emerald() -> ui.Color { ui.Color.from_rgb(0x10B981, 1.0) }
+pub fn col_emerald_soft() -> ui.Color { ui.Color.from_rgb(0x0D2B22, 1.0) }
+pub fn col_emerald_border() -> ui.Color { ui.Color.from_rgb(0x1B5E48, 1.0) }
+
+pub fn col_red() -> ui.Color { ui.Color.from_rgb(0xF87171, 1.0) }
+pub fn col_red_solid() -> ui.Color { ui.Color.from_rgb(0xDC2626, 1.0) }
+pub fn col_red_soft() -> ui.Color { ui.Color.from_rgb(0x2D1518, 1.0) }
+pub fn col_red_border() -> ui.Color { ui.Color.from_rgb(0x6E272D, 1.0) }
+
+pub fn col_amber() -> ui.Color { ui.Color.from_rgb(0xF59E0B, 1.0) }
+pub fn col_amber_soft() -> ui.Color { ui.Color.from_rgb(0x2D200C, 1.0) }
+pub fn col_amber_border() -> ui.Color { ui.Color.from_rgb(0x705116, 1.0) }
+
+pub fn font_regular(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
+pub fn font_medium(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
+pub fn font_semibold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_SEMIBOLD) }
+pub fn font_bold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_BOLD) }
+pub fn font_mono(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
+pub fn font_tabular(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_TABULAR_MONO) }
+
+pub fn pill_style(
+    mut v: ui.View<Msg>,
+    bg: ui.Color,
+    border: ui.Color,
+    fg: ui.Color,
+    pt: f32,
+) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        color: .Some(fg)
+        font: font_medium(pt)
+    })
+}
+
+pub fn text_style(mut v: ui.View<Msg>, fg: ui.Color, font: ui.Font) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(fg)
+        font
+    })
+}
+
+pub fn btn_primary_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId {
+    if enabled {
+        v.style(ui.Style {
+            bg: .Some(col_blue())
+            hover_bg: .Some(col_blue_hover())
+            pressed_bg: .Some(ui.Color.from_rgb(0x2563EB, 1.0))
+            radius: 6.0
+            pad: ui.Insets.xy(12.0, 6.0)
+            color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0))
+            font: font_semibold(12.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(col_card())
+            border: .Some(col_border())
+            border_w: 1.0
+            radius: 6.0
+            pad: ui.Insets.xy(12.0, 6.0)
+            color: .Some(col_text_muted())
+            font: font_medium(12.0)
+        })
+    }
+}
+
+pub fn btn_secondary_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(col_card())
+        hover_bg: .Some(col_card_hover())
+        border: .Some(col_border_strong())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        color: .Some(col_text())
+        font: font_medium(12.0)
+    })
+}
+
+pub fn btn_danger_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId {
+    if enabled {
+        v.style(ui.Style {
+            bg: .Some(col_red_soft())
+            hover_bg: .Some(ui.Color.from_rgb(0x3E1C20, 1.0))
+            border: .Some(col_red_border())
+            border_w: 1.0
+            radius: 6.0
+            pad: ui.Insets.xy(10.0, 6.0)
+            color: .Some(col_red())
+            font: font_medium(12.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(col_card())
+            border: .Some(col_border())
+            border_w: 1.0
+            radius: 6.0
+            pad: ui.Insets.xy(10.0, 6.0)
+            color: .Some(col_text_muted())
+            font: font_medium(12.0)
+        })
+    }
+}
+
+pub fn input_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(col_code_bg())
+        border: .Some(col_border_strong())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        color: .Some(col_text())
+        font: font_regular(12.5)
+    })
+}

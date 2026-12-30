@@ -1,0 +1,388 @@
+namespace sb_app
+
+@derive(Copy, Eq, Hash)
+pub enum InspectorTab {
+    Body
+    Properties
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ModalKind {
+    None
+    Connect
+    Send
+}
+
+/// Deferred live-backend action executed by the Runner loop (which holds `Host` / `AmqpNative`).
+@derive(Copy, Eq, Hash)
+pub enum PendingOp {
+    None
+    RefreshAll
+    PeekSelected
+    SendDraft
+    ReplaySelected
+}
+
+pub enum Msg {
+    SelectEntity { path: str }
+    SelectSubQueue { sq: sb_core.SubQueue }
+    SelectMessage { seq: u64 }
+    SetEntityFilter { text: str }
+    SetMessageFilter { text: str }
+    SetInspectorTab { tab: InspectorTab }
+    TogglePrettyJson
+    ToggleReadOnly
+    Refresh
+    OpenConnectModal
+    CloseModal
+    SetConnInput { text: str }
+    ConnectDemo
+    ConnectEmulator
+    ConnectCloud
+    OpenSendModal
+    OpenEditResend
+    SetSendEntity { text: str }
+    SetSendMsgId { text: str }
+    SetSendCorrId { text: str }
+    SetSendContentType { text: str }
+    SetSendBody { text: str }
+    SubmitSend
+    ReplaySelected
+    PurgeDlq
+    Quit
+}
+
+pub struct AppState {
+    config: sb_core.ConnectionConfig
+    mem_store: sb_core.MemStore
+    entities: Vec<sb_core.EntityInfo> = []
+    messages: Vec<sb_core.ServiceBusMessage> = []
+    selected_entity: str = "orders"
+    sub_queue: sb_core.SubQueue = .DeadLetter
+    selected_seq: u64 = 0
+    entity_filter: str = ""
+    message_filter: str = ""
+    inspector_tab: InspectorTab = .Body
+    pretty_json: bool = true
+    read_only: bool = true
+    modal: ModalKind = .None
+    conn_input: str = ""
+    send_entity: str = "orders"
+    send_msg_id: str = ""
+    send_corr_id: str = ""
+    send_content_type: str = "application/json"
+    send_body: str = r#"{"orderId":"ORD-9999","total":149.00}"#
+    send_is_replay_edit: bool = false
+    replay_source_seq: u64 = 0
+    status_text: str = "Connected to demo namespace — Safe Read-Only Mode active"
+    status_is_error: bool = false
+    proton_version: str = "qpid-proton"
+    pending_op: PendingOp = .None
+}
+
+pub fn AppState.initial(cfg: sb_core.ConnectionConfig, read_only: bool, proton_ver: str) -> AppState {
+    let mem = sb_core.MemStore.seeded()
+    let s = AppState {
+        config: cfg.clone()
+        mem_store: mem
+        read_only
+        proton_version: proton_ver.clone()
+    }
+    if s.config.mode == .Demo {
+        s.reload_demo_entities()
+        s.reload_demo_messages()
+        s.status_text = "Demo Mode ready — showing orders/$$DeadLetterQueue (Safe Read-Only ON)"
+    } else {
+        s.pending_op = .RefreshAll
+        s.status_text = "Connecting to ${s.config.display_target()}..."
+    }
+    s
+}
+
+pub fn AppState.reload_demo_entities(mut s: AppState) {
+    s.entities = s.mem_store.list_entities()
+}
+
+pub fn AppState.reload_demo_messages(mut s: AppState) {
+    if s.selected_entity.is_empty() {
+        s.messages = []
+        s.selected_seq = 0
+        return
+    }
+    let loaded = s.mem_store.peek(s.selected_entity, s.sub_queue, 0u64, 100u32) catch {
+        _ => []
+    }
+    s.messages = loaded
+    s.ensure_selection_valid()
+}
+
+pub fn AppState.ensure_selection_valid(mut s: AppState) {
+    let filtered = sb_core.filter_messages(s.messages, s.message_filter)
+    for m in filtered {
+        if m.sequence_number == s.selected_seq {
+            return
+        }
+    }
+    s.selected_seq = if filtered.len() > 0 { filtered[0].sequence_number } else { 0 }
+}
+
+pub fn AppState.selected_entity_info(s: AppState) -> Option<sb_core.EntityInfo> {
+    for e in s.entities {
+        if e.path == s.selected_entity {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+pub fn AppState.selected_message(s: AppState) -> Option<sb_core.ServiceBusMessage> {
+    for m in s.messages {
+        if m.sequence_number == s.selected_seq {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .SelectEntity { path } => {
+            s.selected_entity = path.clone()
+            s.selected_seq = 0
+            if s.config.mode == .Demo {
+                s.reload_demo_messages()
+                s.status_text = "Peeked ${s.messages.len()} messages from $path (${s.sub_queue.label()})"
+                s.status_is_error = false
+            } else {
+                s.pending_op = .PeekSelected
+                s.status_text = "Peeking $path..."
+            }
+        }
+        .SelectSubQueue { sq } => {
+            s.sub_queue = sq
+            s.selected_seq = 0
+            if s.config.mode == .Demo {
+                s.reload_demo_messages()
+                s.status_text = "Viewing ${s.selected_entity} — ${sq.label()} (${s.messages.len()})"
+                s.status_is_error = false
+            } else {
+                s.pending_op = .PeekSelected
+                s.status_text = "Peeking ${s.selected_entity} (${sq.label()})..."
+            }
+        }
+        .SelectMessage { seq } => {
+            s.selected_seq = seq
+        }
+        .SetEntityFilter { text } => {
+            s.entity_filter = text
+        }
+        .SetMessageFilter { text } => {
+            s.message_filter = text
+            s.ensure_selection_valid()
+        }
+        .SetInspectorTab { tab } => {
+            s.inspector_tab = tab
+        }
+        .TogglePrettyJson => {
+            s.pretty_json = !s.pretty_json
+        }
+        .ToggleReadOnly => {
+            s.read_only = !s.read_only
+            if s.read_only {
+                s.status_text = "Safe Read-Only Mode ENABLED — write actions locked"
+            } else {
+                s.status_text = "Write Mode unlocked — Send, Replay & Purge enabled"
+            }
+            s.status_is_error = false
+        }
+        .Refresh => {
+            if s.config.mode == .Demo {
+                s.reload_demo_entities()
+                s.reload_demo_messages()
+                s.status_text = "Refreshed ${s.entities.len()} entities (${s.messages.len()} messages loaded)"
+                s.status_is_error = false
+            } else {
+                s.pending_op = .RefreshAll
+                s.status_text = "Refreshing ${s.config.display_target()}..."
+            }
+        }
+        .OpenConnectModal => {
+            s.modal = .Connect
+        }
+        .CloseModal => {
+            s.modal = .None
+        }
+        .SetConnInput { text } => {
+            s.conn_input = text
+        }
+        .ConnectDemo => {
+            s.config = sb_core.ConnectionConfig.demo()
+            s.read_only = true
+            s.selected_entity = "orders"
+            s.sub_queue = .DeadLetter
+            s.modal = .None
+            s.reload_demo_entities()
+            s.reload_demo_messages()
+            s.status_text = "Switched to Demo Mode (Safe Read-Only ON)"
+            s.status_is_error = false
+        }
+        .ConnectEmulator => {
+            s.config = sb_core.ConnectionConfig.emulator("emulator/Config.json")
+            s.read_only = false
+            s.modal = .None
+            s.pending_op = .RefreshAll
+            s.status_text = "Connecting to Local Service Bus Emulator (localhost:5672)..."
+            s.status_is_error = false
+        }
+        .ConnectCloud => {
+            let parsed = sb_core.parse_connection_string(s.conn_input) catch {
+                e => {
+                    s.status_text = "Connection string error: $e"
+                    s.status_is_error = true
+                    return
+                }
+            }
+            s.config = parsed
+            // Safety-first: default to Read-Only Mode whenever connecting to Azure Cloud.
+            s.read_only = (s.config.mode == .AzureCloud)
+            if !s.config.entity_path.is_empty() {
+                s.selected_entity = s.config.entity_path.clone()
+            }
+            s.modal = .None
+            s.pending_op = .RefreshAll
+            s.status_text = "Connecting to ${s.config.display_target()}..."
+            s.status_is_error = false
+        }
+        .OpenSendModal => {
+            if s.read_only {
+                s.status_text = "Read-Only Mode is ON — disable it to send messages"
+                s.status_is_error = true
+                return
+            }
+            s.send_entity = s.selected_entity.clone()
+            s.send_msg_id = ""
+            s.send_corr_id = ""
+            s.send_content_type = "application/json"
+            s.send_body = r#"{"orderId":"ORD-9901","total":199.00,"currency":"EUR"}"#
+            s.send_is_replay_edit = false
+            s.replay_source_seq = 0
+            s.modal = .Send
+        }
+        .OpenEditResend => {
+            if s.read_only {
+                s.status_text = "Read-Only Mode is ON — disable it to edit & resend"
+                s.status_is_error = true
+                return
+            }
+            let .Some(m) = s.selected_message() else { return }
+            s.send_entity = s.selected_entity.clone()
+            s.send_msg_id = m.message_id.clone()
+            s.send_corr_id = m.correlation_id.clone()
+            s.send_content_type = m.content_type.clone()
+            s.send_body = m.body.clone()
+            s.send_is_replay_edit = s.sub_queue.is_dlq()
+            s.replay_source_seq = m.sequence_number
+            s.modal = .Send
+        }
+        .SetSendEntity { text } => { s.send_entity = text }
+        .SetSendMsgId { text } => { s.send_msg_id = text }
+        .SetSendCorrId { text } => { s.send_corr_id = text }
+        .SetSendContentType { text } => { s.send_content_type = text }
+        .SetSendBody { text } => { s.send_body = text }
+        .SubmitSend => {
+            if s.read_only {
+                s.status_text = "Blocked by Safe Read-Only Mode"
+                s.status_is_error = true
+                s.modal = .None
+                return
+            }
+            if s.config.mode == .Demo {
+                let draft = sb_core.MessageDraft {
+                    message_id: s.send_msg_id.clone()
+                    correlation_id: s.send_corr_id.clone()
+                    content_type: s.send_content_type.clone()
+                    body: s.send_body.clone()
+                }
+                if s.send_is_replay_edit && s.replay_source_seq > 0 {
+                    let new_seq = s.mem_store.replay_dlq(s.send_entity, s.replay_source_seq, .Some(draft)) catch {
+                        e => {
+                            s.status_text = "Replay failed: $e"
+                            s.status_is_error = true
+                            return
+                        }
+                    }
+                    s.status_text = "Edited & replayed DLQ #${s.replay_source_seq} -> active #$new_seq"
+                } else {
+                    let seq = s.mem_store.send(s.send_entity, draft) catch {
+                        e => {
+                            s.status_text = "Send failed: $e"
+                            s.status_is_error = true
+                            return
+                        }
+                    }
+                    s.status_text = "Sent message #$seq to ${s.send_entity}"
+                }
+                s.status_is_error = false
+                s.modal = .None
+                s.reload_demo_entities()
+                s.reload_demo_messages()
+            } else {
+                s.modal = .None
+                s.pending_op = if s.send_is_replay_edit { .ReplaySelected } else { .SendDraft }
+                s.status_text = "Sending via AMQP 1.0..."
+            }
+        }
+        .ReplaySelected => {
+            if s.read_only {
+                s.status_text = "Blocked by Safe Read-Only Mode"
+                s.status_is_error = true
+                return
+            }
+            if s.selected_seq == 0 || !s.sub_queue.is_dlq() { return }
+            if s.config.mode == .Demo {
+                let new_seq = s.mem_store.replay_dlq(s.selected_entity, s.selected_seq, .None) catch {
+                    e => {
+                        s.status_text = "Replay failed: $e"
+                        s.status_is_error = true
+                        return
+                    }
+                }
+                s.status_text = "Replayed DLQ #${s.selected_seq} -> ${s.selected_entity} (#$new_seq)"
+                s.status_is_error = false
+                s.reload_demo_entities()
+                s.reload_demo_messages()
+            } else {
+                s.send_is_replay_edit = false
+                s.replay_source_seq = s.selected_seq
+                s.pending_op = .ReplaySelected
+                s.status_text = "Replaying #${s.selected_seq} via AMQP 1.0..."
+            }
+        }
+        .PurgeDlq => {
+            if s.read_only {
+                s.status_text = "Blocked by Safe Read-Only Mode"
+                s.status_is_error = true
+                return
+            }
+            if s.config.mode == .Demo {
+                let removed = s.mem_store.purge_dlq(s.selected_entity, 0u32) catch {
+                    e => {
+                        s.status_text = "Purge failed: $e"
+                        s.status_is_error = true
+                        return
+                    }
+                }
+                s.status_text = "Purged $removed dead-letter messages from ${s.selected_entity}"
+                s.status_is_error = false
+                s.reload_demo_entities()
+                s.reload_demo_messages()
+            } else {
+                s.status_text = "Purge DLQ is currently Demo-only; use Replay for live queues"
+                s.status_is_error = false
+            }
+        }
+        .Quit => {
+            cmds.quit()
+        }
+    }
+}

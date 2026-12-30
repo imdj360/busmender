@@ -1,0 +1,112 @@
+namespace sb_core
+
+/// Parses an Azure Service Bus Atom XML feed (`/$Resources/Queues`, `/$Resources/Topics`,
+/// or `/{topic}/Subscriptions`) into a list of `EntityInfo`.
+pub fn parse_atom_entities(
+    xml_text: str,
+    kind: EntityKind,
+    parent_topic: str,
+) -> Vec<EntityInfo> fails { SbError } {
+    let scanner = xml.Scanner.new()
+    let xml_bytes = std.bytes.of_str(xml_text)
+    scanner.push(xml_bytes.view_of())
+    scanner.finish()
+
+    let results: Vec<EntityInfo> = []
+    let in_entry: bool = false
+    let cur_tag: str = ""
+    let cur_text: str = ""
+
+    let title: str = ""
+    let active_count: u64 = 0
+    let dlq_count: u64 = 0
+    let scheduled_count: u64 = 0
+    let requires_session: bool = false
+    let max_size_mb: u64 = 1024
+
+    loop {
+        let step = scanner.next() catch {
+            e => fail SbError.XmlParse { detail: "$e" }
+        }
+        match step {
+            .NeedMore => break
+            .Eof => break
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name = local_name_str(token.local(buf))
+                        if name == "entry" {
+                            in_entry = true
+                            title = ""
+                            active_count = 0
+                            dlq_count = 0
+                            scheduled_count = 0
+                            requires_session = false
+                            max_size_mb = 1024
+                        } else if in_entry {
+                            cur_tag = name
+                            cur_text = ""
+                        }
+                    }
+                    .Text => {
+                        if in_entry && !cur_tag.is_empty() {
+                            cur_text.push(xml.decode(token.content(buf)))
+                        }
+                    }
+                    .Cdata => {
+                        if in_entry && !cur_tag.is_empty() {
+                            let s = std.text.from_utf8_slice(token.content(buf)) ?? ""
+                            cur_text.push(s)
+                        }
+                    }
+                    .EndTag => {
+                        let name = local_name_str(token.local(buf))
+                        if in_entry && name == "entry" {
+                            if !title.is_empty() {
+                                let full_path = match kind {
+                                    .Subscription => "$parent_topic/Subscriptions/$title"
+                                    _ => title.clone()
+                                }
+                                results.push(EntityInfo {
+                                    kind
+                                    name: title.clone()
+                                    path: full_path
+                                    parent_topic: parent_topic.clone()
+                                    active_count
+                                    dlq_count
+                                    scheduled_count
+                                    requires_session
+                                    max_size_mb
+                                })
+                            }
+                            in_entry = false
+                            cur_tag = ""
+                            cur_text = ""
+                        } else if in_entry && name == cur_tag {
+                            let val = cur_text.trim()
+                            match cur_tag {
+                                "title" => title = val.clone()
+                                "ActiveMessageCount" => active_count = std.num.parse_u64(val) ?? 0
+                                "DeadLetterMessageCount" => dlq_count = std.num.parse_u64(val) ?? 0
+                                "ScheduledMessageCount" => scheduled_count = std.num.parse_u64(val) ?? 0
+                                "RequiresSession" => requires_session = std.text.eq_ignore_ascii_case(val, "true")
+                                "MaxSizeInMegabytes" => max_size_mb = std.num.parse_u64(val) ?? 1024
+                                _ => ()
+                            }
+                            cur_tag = ""
+                            cur_text = ""
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+
+    results
+}
+
+priv fn local_name_str(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) ?? ""
+}

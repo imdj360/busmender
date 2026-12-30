@@ -1,0 +1,83 @@
+namespace sb_core
+
+/// Pretty-prints a JSON payload using `std.json.format_pretty`, falling back to raw text.
+pub fn pretty_json_or_raw(body: str) -> str {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let first = trimmed.byte(0)
+    if first != '{' && first != '[' {
+        return body.clone()
+    }
+    std.json.format_pretty(trimmed) catch {
+        _ => body.clone()
+    }
+}
+
+/// Returns a single-line preview snippet capped at `max_bytes` UTF-8-safe bytes.
+pub fn message_preview(body: str, max_bytes: u64) -> str {
+    let cleaned = body.replace("\r\n", " ").replace("\n", " ").replace("\t", " ").trim()
+    if cleaned.len() <= max_bytes {
+        return cleaned
+    }
+    let cut = cleaned.floor_char_boundary(max_bytes)
+    let head: view str = cleaned[0..cut]
+    let out = head.to_owned()
+    out.push("…")
+    out
+}
+
+/// Case-insensitive check whether a message matches a user search query.
+pub fn message_matches(msg: ServiceBusMessage, query: str) -> bool {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() {
+        return true
+    }
+    if contains_ci(msg.message_id, q) { return true }
+    if contains_ci(msg.correlation_id, q) { return true }
+    if contains_ci(msg.session_id, q) { return true }
+    if contains_ci(msg.subject, q) { return true }
+    if contains_ci(msg.dead_letter_reason, q) { return true }
+    if contains_ci(msg.dead_letter_error_description, q) { return true }
+    if contains_ci(msg.body, q) { return true }
+    let seq_str = "${msg.sequence_number}"
+    if seq_str.contains(q) { return true }
+    for prop in msg.props {
+        if contains_ci(prop.key, q) || contains_ci(prop.value, q) {
+            return true
+        }
+    }
+    false
+}
+
+/// Filters a list of messages by search query.
+pub fn filter_messages(msgs: Vec<ServiceBusMessage>, query: str) -> Vec<ServiceBusMessage> {
+    let q = query.trim()
+    if q.is_empty() {
+        return msgs.clone()
+    }
+    let out: Vec<ServiceBusMessage> = []
+    for m in msgs {
+        if message_matches(m, q) {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+/// Case-insensitive check whether an entity matches the sidebar filter.
+pub fn entity_matches(entity: EntityInfo, query: str) -> bool {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() {
+        return true
+    }
+    contains_ci(entity.name, q) || contains_ci(entity.path, q)
+}
+
+priv fn contains_ci(haystack: str, lower_needle: str) -> bool {
+    if haystack.is_empty() {
+        return false
+    }
+    std.text.ascii_lower_str(haystack).contains(lower_needle)
+}
