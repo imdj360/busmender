@@ -1,0 +1,57 @@
+namespace sb_app
+
+test "the overview is read in the background and saved, without a dialog" {
+    let s = two_namespaces()
+    s.pending_listings = []
+    send_msg(mut s, .OpenMenu)
+    let item = ui.Id.root().child("root").child("menu_backdrop").child("menu_card").child("btn_overview")
+    assert shows(s, item)
+    send_msg(mut s, .SaveOverview)
+    assert s.modal == .None && s.status_text == "Reading dev for its overview…"
+    send_msg(mut s, .SaveOverview)
+    let first = s.take_part()
+    assert s.take_live_job() is .None && first.config.shared_access_key == "dev-key" && s.is_working()
+    // Another namespace may be opened meanwhile.
+    send_msg(mut s, .InNamespace { id: s.prod_id(), act: .Show })
+    s.pending_read = .None
+    s.answer_part(first, .{ entities: [entity_of(.Queue, "orders", "PT1M"), entity_of(.Topic, "events", "")] })
+    let second = s.take_part()
+    assert second.config.shared_access_key == "dev-key" && second.read.part == .Subscriptions { topic: "events" }
+    s.answer_part(second, .{})
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/home/Downloads")?
+        assert s.save_overview("/home/Downloads") && !s.save_overview("/home/Downloads")
+        assert s.status_text.starts_with("Saved the overview of dev as /home/Downloads/overview-dev-") && !s.status_is_error
+        let path = s.status_text.replace("Saved the overview of dev as ", "")
+        assert std.sys.Fs.read_text(path)?.contains("<h1>Overview of dev</h1>")
+    }
+}
+
+test "an overview that cannot be read or saved says why" {
+    let s = two_namespaces()
+    s.pending_listings = []
+    send_msg(mut s, .SaveOverview)
+    let first = s.take_part()
+    s.answer_part(first, .{ error: "no access" })
+    assert s.status_is_error && s.status_text == "Could not read dev for its overview: no access" && !s.is_working()
+    send_msg(mut s, .SaveOverview)
+    let again = s.take_part()
+    s.answer_part(again, .{})
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        assert s.save_overview("/nowhere") && s.status_is_error && s.status_text.contains("Could not save the overview in /nowhere")
+    }
+}
+
+test "the sample data has an overview, and a comparison is not mixed up with it" {
+    let demo = demo_window()
+    send_msg(mut demo, .SaveOverview)
+    assert demo.pending_overview is .Some(_) && demo.take_live_job() is .None
+    let s = comparing()
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .SaveOverview)
+    let part = s.take_part()
+    spaces(mut s, .Open)
+    spaces(mut s, .Start)
+    s.answer_part(part, .{ entities: [entity_of(.Queue, "orders", "PT1M")] })
+    assert s.pending_overview is .Some(_) && s.comparing.run.answered == 0
+}

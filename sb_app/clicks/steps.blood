@@ -92,6 +92,7 @@ fn click_through(mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), part
             policies(mut d, mut s, turn)
             try_filter(mut d, mut s, turn)
             sessions(mut d, mut s, turn)
+            overview(mut d, mut s, turn)
             copy_across(mut d, mut s, turn)
         }
     }

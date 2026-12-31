@@ -102,6 +102,7 @@ It can also replay, purge, send, and manage settings, filters and policies. What
 ./target/busmender move orders --dlq --to parking --yes          # all dead letters; without --dlq the active messages
 ./target/busmender import orders --file failed.json --yes         # sends the messages of an exported file
 ./target/busmender copy orders --dlq --seq 12,15 --to orders --to-saved shop-test --yes    # to another namespace
+./target/busmender overview --html > overview.html       # the whole namespace as a web page; --json for scripts
 ./target/busmender compare --to-saved shop-test    # what differs; ends with 0, 1 for differences, or 2 when it could not read everything
 ./target/busmender purge orders --yes                      # permanently deletes every dead letter
 ./target/busmender purge orders --active --yes             # permanently deletes the messages that are waiting
@@ -166,6 +167,7 @@ Replaying, moving, deleting and cancelling first tell what they would do, and th
 - **Watch** a queue: new messages appear within seconds, without locking any.
 - **Compare** two messages side by side, field by field and line by line.
 - **Compare two namespaces**, such as test and production: queues, topics and subscriptions that only one has, and settings and filters that differ. It only reads, and says what it could not read instead of calling it missing. Save the result as a web page to send or print.
+- **Overview** of a whole namespace as a web page: every queue, topic and subscription with its settings, filters and forwards. No messages and no keys.
 - **Light or dark**, with columns that you can drag wider. The app remembers both, and opens the namespaces of last time again, read-only. `~/Library/Application Support/BusMender/settings.json` holds their names and addresses, never a key.
 - **Copy** a message ID, error, body or property with one click.
 - **Use the keyboard**: ↑ and ↓ move through the messages, ⌘F searches them, ⌘R refreshes, and Escape closes a dialog.
@@ -305,7 +307,7 @@ sb_app/          The app
   templates      Saved messages
   changes        The log of changes
   compare, watch Two messages side by side, and new messages as they arrive
-  compare_spaces Two namespaces side by side
+  compare_spaces, overview   Two namespaces side by side, and a report about a whole one
   try_filter     What a filter would match
   policies       Access policies
   sessions       Sessions and their states

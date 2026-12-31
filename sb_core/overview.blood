@@ -1,0 +1,235 @@
+namespace sb_core
+
+/// The filters of one subscription.
+@derive(Eq)
+pub struct SubscriptionFilters {
+    path: str
+    rules: Vec<SubscriptionRule>
+}
+
+/// Everything that is set up in a namespace. Holds no messages, counts or keys.
+pub struct NamespaceOverview {
+    /// Queues, then topics that are each followed by their subscriptions.
+    entities: Vec<EntityDescription> = []
+    filters: Vec<SubscriptionFilters> = []
+    unread: Vec<UnreadPart> = []
+}
+
+/// Reads one namespace step by step, driven like `CompareRun`.
+@derive(std.Default)
+pub struct OverviewRun {
+    waiting: Vec<ComparePart> = []
+    /// Reads that were handed out and have yet to answer.
+    open: u64 = 0
+    answered: u64 = 0
+    error: str = ""
+    found: NamespaceOverview = NamespaceOverview {}
+}
+
+pub fn OverviewRun.start() -> OverviewRun { OverviewRun { waiting: [ComparePart.Entities] } }
+
+pub fn OverviewRun.take(mut r: OverviewRun) -> Option<CompareRead> {
+    if r.waiting.is_empty() { return .None }
+    let part = r.waiting[0].clone()
+    r.waiting = r.waiting.slice(1, r.waiting.len())
+    r.open += 1
+    .Some(CompareRead { side: .Left, part })
+}
+
+pub fn OverviewRun.is_done(r: OverviewRun) -> bool { r.waiting.is_empty() && r.open == 0 }
+
+/// Why there is no overview, or nothing.
+pub fn OverviewRun.failure(r: OverviewRun) -> str { r.error.clone() }
+
+pub fn OverviewRun.answer(mut r: OverviewRun, read: CompareRead, answer: CompareAnswer) {
+    r.open -= 1
+    r.answered += 1
+    if !answer.error.is_empty() {
+        let what = match read.part {
+            .Entities => {
+                r.error = answer.error.clone()
+                return
+            }
+            .Subscriptions { topic } => "the subscriptions of $topic"
+            .Rules { subscription } => "the filters of $subscription"
+        }
+        r.found.unread.push(UnreadPart { what, side: .None, error: answer.error.clone() })
+        return
+    }
+    if read.part is .Rules { subscription } {
+        r.found.filters.push(SubscriptionFilters { path: subscription.clone(), rules: answer.rules.clone() })
+        return
+    }
+    for e in answer.entities {
+        r.found.entities.push(e.clone())
+        match e.kind {
+            .Queue => ()
+            .Topic => r.waiting.push(.Subscriptions { topic: e.path.clone() })
+            .Subscription => r.waiting.push(.Rules { subscription: e.path.clone() })
+        }
+    }
+}
+
+pub fn OverviewRun.result(r: OverviewRun) -> NamespaceOverview {
+    let o = r.found.clone()
+    // A topic comes before its subscriptions, as their paths start with its name.
+    o.entities.sort_by { a, b => if (a.kind == .Queue) != (b.kind == .Queue) { (b.kind == .Queue).cmp(a.kind == .Queue) } else { sort_path(a).cmp(sort_path(b)) } }
+    o.unread.sort_by { a, b => a.what.cmp(b.what) }
+    o
+}
+
+/// Keeps `a-b` from coming between `a` and its subscriptions.
+priv fn sort_path(e: EntityDescription) -> str { std.text.ascii_lower_str(e.path).replace("/", "\u{1}") }
+
+priv fn counted(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+pub fn NamespaceOverview.summary(o: NamespaceOverview) -> str {
+    let of_kind = [0u64, 0u64, 0u64]
+    let paused: u64 = 0
+    let partly: u64 = 0
+    for e in o.entities {
+        match e.kind {
+            .Queue => { of_kind[0] += 1 }
+            .Topic => { of_kind[1] += 1 }
+            .Subscription => { of_kind[2] += 1 }
+        }
+        match setting_in(e.settings, "Status") {
+            "Disabled" => { paused += 1 }
+            "SendDisabled" | "ReceiveDisabled" => { partly += 1 }
+            _ => ()
+        }
+    }
+    let parts: Vec<str> = []
+    for (n, one, many) in [(of_kind[0], "queue", "queues"), (of_kind[1], "topic", "topics"), (of_kind[2], "subscription", "subscriptions")] { if n > 0 { parts.push(counted(n, one, many)) } }
+    let out = if parts.is_empty() { "It has no queues or topics." } else if parts.len() == 1 { "${parts[0]}." } else {
+        let last = parts.len() - 1
+        "${std.text.join(parts.slice(0, last), ", ")} and ${parts[last]}."
+    }
+    if paused > 0 { out.push(" ${counted(paused, "is", "are")} paused.") }
+    if partly > 0 { out.push(" ${counted(partly, "is", "are")} partly paused.") }
+    if !o.unread.is_empty() { out.push(" Not everything could be read.") }
+    out
+}
+
+priv fn NamespaceOverview.filters_of(o: NamespaceOverview, path: str) -> Vec<SubscriptionRule> {
+    for f in o.filters { if f.path == path { return f.rules.clone() } }
+    []
+}
+
+/// The overview as a web page of its own. `when` is the time in UTC, as `2026-12-31T20:00:00Z`.
+pub fn NamespaceOverview.to_html(o: NamespaceOverview, end: ReportEnd, when: str) -> str {
+    let title = "Overview of ${escaped(end.name)}"
+    let out = page_start(title, escaped(end.address), when)
+    out.push("<p class=\"summary\">${escaped(o.summary())}</p>\n")
+    if !o.unread.is_empty() {
+        out.push("<h2>Could not read</h2>\n<ul>\n")
+        for u in o.unread { out.push("<li>${escaped(u.text("", ""))}</li>\n") }
+        out.push("</ul>\n")
+    }
+    for (kind, heading, names) in [
+        (EntityKind.Queue, "Queues", vec_of(["Status", "LockDuration", "DefaultMessageTimeToLive", "MaxDeliveryCount", "RequiresSession"])),
+        (EntityKind.Topic, "Topics", vec_of(["Status", "DefaultMessageTimeToLive", "RequiresDuplicateDetection"])),
+        (EntityKind.Subscription, "Subscriptions", vec_of(["Status", "LockDuration", "DefaultMessageTimeToLive", "MaxDeliveryCount", "RequiresSession"])),
+    ] {
+        out.push(o.glance(kind, heading, names))
+    }
+    out.push(o.forwarding())
+    if !o.entities.is_empty() { out.push("<h2>All settings</h2>\n") }
+    for i in 0..o.entities.len() {
+        let e = o.entities[i]
+        out.push("<h3 id=\"e$i\">${e.kind.word()} ${escaped(e.path)}</h3>\n${settings_table(e.settings)}")
+        if e.kind != .Subscription { continue }
+        let rules = o.filters_of(e.path)
+        if rules.is_empty() { continue }
+        out.push("<table>\n<tr><th>Filter</th><th>Lets through</th><th>Changes made</th></tr>\n")
+        for r in rules { out.push(cells([(r.name.clone(), false), (r.filter.text(), false), (if r.action.is_empty() { "none" } else { r.action.clone() }, r.action.is_empty())])) }
+        out.push("</table>\n")
+    }
+    "$out</body>\n</html>\n"
+}
+
+priv fn vec_of(names: Vec<str>) -> Vec<str> { names.clone() }
+
+/// The most important settings of all entities of one kind, each with a link to the rest.
+priv fn NamespaceOverview.glance(o: NamespaceOverview, kind: EntityKind, heading: str, names: Vec<str>) -> str {
+    let rows = ""
+    for i in 0..o.entities.len() {
+        let e = o.entities[i]
+        if e.kind != kind { continue }
+        rows.push("<tr><td><a href=\"#e$i\">${escaped(e.path)}</a></td>")
+        for name in names { rows.push("<td>${escaped(shown_setting(name, setting_in(e.settings, name)))}</td>") }
+        rows.push("</tr>\n")
+    }
+    if rows.is_empty() { return "" }
+    let head = "<th>Name</th>"
+    for name in names { head.push("<th>${setting_label(name)}</th>") }
+    "<h2>$heading</h2>\n<table>\n<tr>$head</tr>\n$rows</table>\n"
+}
+
+priv fn NamespaceOverview.forwarding(o: NamespaceOverview) -> str {
+    let rows = ""
+    for e in o.entities {
+        let all = setting_in(e.settings, "ForwardTo")
+        let dead = setting_in(e.settings, "ForwardDeadLetteredMessagesTo")
+        if all.is_empty() && dead.is_empty() { continue }
+        rows.push(cells([(e.path.clone(), false), (shown_setting("ForwardTo", all), all.is_empty()), (shown_setting("ForwardTo", dead), dead.is_empty())]))
+    }
+    if rows.is_empty() { "" } else { "<h2>Forwarding</h2>\n<table>\n<tr><th>From</th><th>Messages go to</th><th>Failed messages go to</th></tr>\n$rows</table>\n" }
+}
+
+/// Two settings in each row, to keep a long page shorter.
+priv fn settings_table(settings: Vec<EntitySetting>) -> str {
+    let out = "<table class=\"pairs\">\n"
+    let odd = false
+    for s in settings {
+        if s.name == "DuplicateDetectionHistoryTimeWindow" && !is_on(settings, "RequiresDuplicateDetection") { continue }
+        out.push("${if odd { "" } else { "<tr>" }}<td>${setting_label(s.name)}</td><td>${escaped(shown_setting(s.name, s.value))}</td>${if odd { "</tr>\n" } else { "" }}")
+        odd = !odd
+    }
+    if odd { out.push("<td></td><td></td></tr>\n") }
+    if settings.is_empty() { "" } else { "$out</table>\n" }
+}
+
+pub fn NamespaceOverview.to_json(o: NamespaceOverview) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("entities")
+    w.begin_array()
+    for e in o.entities {
+        w.begin_object()
+        w.field_str("kind", e.kind.word())
+        w.field_str("path", e.path)
+        w.key("settings")
+        w.begin_object()
+        for s in e.settings { w.field_str(s.name, if s.name == "UserMetadata" { decoded(s.value) } else { s.value.clone() }) }
+        w.end_object()
+        if e.kind == .Subscription {
+            w.key("filters")
+            w.begin_array()
+            for r in o.filters_of(e.path) {
+                w.begin_object()
+                w.field_str("name", r.name)
+                w.field_str("kind", r.filter.kind_name())
+                w.field_str("filter", r.filter.text())
+                if !r.action.is_empty() { w.field_str("action", r.action) }
+                if !r.fixed.is_empty() { w.field_str("notShownCompletely", r.fixed) }
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("notRead")
+    w.begin_array()
+    for u in o.unread {
+        w.begin_object()
+        w.field_str("what", u.what)
+        w.field_str("error", u.error)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let compact = w.finish()
+    std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+}

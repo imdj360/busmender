@@ -1,0 +1,19 @@
+namespace sb_cli
+
+/// A report about everything in the namespace, which the user knows as `name`.
+fn run_overview(call: Invocation, cfg: sb_core.ConnectionConfig, name: str) -> Output needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, sb_client.AccessTokens, std.tasks.Tasks } {
+    let run = if cfg.mode == .Demo { demo_overview() } else { overview_run(cfg) }
+    if !run.failure().is_empty() { return Output { text: "", note: "busmender: Could not read ${printable(name)}: ${printable(run.failure())}", failed: true } }
+    let overview = run.result()
+    let text = if call.html { overview.to_html(report_end(cfg, name), sb_core.utc_text((std.time.wall_ns() / 1_000_000).to_u64())) } else { overview.to_json() }
+    let missed = !overview.unread.is_empty()
+    Output { text, note: if missed { "Not everything could be read. The report says what is missing." } else { "" }, failed: missed }
+}
+
+priv fn demo_overview() -> sb_core.OverviewRun {
+    let run = sb_core.OverviewRun.start()
+    provide { sb_core.MemRead(sb_core.MemStore.seeded()) } {
+        while run.take() is .Some(read) { run.answer(read, sb_core.read_for_comparison(read.part)) }
+    }
+    run
+}

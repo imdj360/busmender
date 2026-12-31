@@ -1,0 +1,71 @@
+namespace sb_core
+
+fn finish_reading(mut run: OverviewRun, space: FakeSpace) {
+    while run.take() is .Some(read) { run.answer(read, space.answer(read.part)) }
+}
+
+fn shop() -> FakeSpace {
+    let s = topic_space([("LockDuration", "PT1M"), ("ForwardTo", "archive")], [sql_rule("eu", "a < 5"), SubscriptionRule { name: "tag", filter: .Sql { expression: "1=1" }, action: "SET x = 1" }])
+    s.entities.push(described(.Queue, "b-queue", [("Status", "Disabled"), ("LockDuration", "PT30S"), ("UserMetadata", "Team &lt;A&gt;"), ("ForwardDeadLetteredMessagesTo", "failed")]))
+    s.entities.push(described(.Queue, "archive", [("Status", "Active")]))
+    s
+}
+
+test "an overview reads every queue, topic, subscription and filter once" {
+    let run = OverviewRun.start()
+    finish_reading(mut run, shop())
+    assert run.is_done() && run.answered == 3 && run.failure() == ""
+    let o = run.result()
+    assert o.summary() == "2 queues, 1 topic and 1 subscription. 1 is paused."
+    assert o.entities.map({ e => e.path.clone() }) == ["archive", "b-queue", "orders", "orders/Subscriptions/billing"]
+}
+
+test "the overview is one page with all settings, filters and forwards" {
+    let run = OverviewRun.start()
+    finish_reading(mut run, shop())
+    let page = run.result().to_html(ReportEnd { name: "shop <1>", address: "shop.servicebus.windows.net" }, "2026-12-31T20:00:00Z")
+    assert page.starts_with("<!doctype html>") && page.trim().ends_with("</html>")
+    for part in [
+        "<h1>Overview of shop &lt;1&gt;</h1>", "2026-12-31 20:00 UTC", "2 queues, 1 topic and 1 subscription.", "Queue b-queue"
+        "<td>Lock duration</td><td>30s</td>", "<td>Status</td><td>Paused</td>", "Team &lt;A&gt;", "<td>eu</td><td>a &lt; 5</td>", "SET x = 1"
+        "<td>b-queue</td><td class=\"none\">none</td><td>failed</td>", "<td>orders/Subscriptions/billing</td><td>archive</td><td class=\"none\">none</td>",
+    ] {
+        assert page.contains(part)
+    }
+    for part in ["<script", "http://", "https://", "shop <1>", "Team <A>"] { assert !page.contains(part) }
+}
+
+test "what cannot be read is told in the overview" {
+    let whole = shop()
+    let run = OverviewRun.start()
+    finish_reading(mut run, FakeSpace { entities: whole.entities.clone() })
+    let o = run.result()
+    assert o.unread.len() == 1 && o.summary() == "2 queues and 1 topic. 1 is paused. Not everything could be read."
+    assert o.to_html(ReportEnd { name: "s", address: "a" }, "").contains("the subscriptions of orders: no answer")
+    let failed = OverviewRun.start()
+    let .Some(read) = failed.take() else { assert false; return }
+    failed.answer(read, CompareAnswer { error: "no access" })
+    assert failed.is_done() && failed.failure() == "no access"
+}
+
+test "an empty namespace has an overview too" {
+    let run = OverviewRun.start()
+    finish_reading(mut run, FakeSpace { entities: [] })
+    assert run.result().summary() == "It has no queues or topics."
+}
+
+test "the overview as JSON has the settings as Azure writes them" {
+    let run = OverviewRun.start()
+    finish_reading(mut run, shop())
+    let json = run.result().to_json()
+    assert json.contains("\"path\": \"b-queue\"") && json.contains("\"LockDuration\": \"PT30S\"") && json.contains("\"name\": \"tag\"") && json.contains("\"action\": \"SET x = 1\"")
+    assert json.contains("\"UserMetadata\": \"Team <A>\"")
+}
+
+test "how long duplicates are remembered is left out where they are not detected" {
+    for on in ["true", "false"] {
+        let run = OverviewRun.start()
+        finish_reading(mut run, FakeSpace { entities: [described(.Queue, "q", [("RequiresDuplicateDetection", on.clone()), ("DuplicateDetectionHistoryTimeWindow", "PT10M")])] })
+        assert run.result().to_html(ReportEnd { name: "s", address: "a" }, "").contains("Duplicates are remembered for") == (on == "true")
+    }
+}

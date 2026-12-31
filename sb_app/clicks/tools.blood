@@ -183,6 +183,20 @@ fn copy_across(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState)
     compare_namespaces(mut d, mut s, turn)
 }
 
+/// Reads a whole namespace and saves the page about it.
+fn overview(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
+    say("OVERVIEW")
+    d.press(mut s, "$QUEUE/btn_more")
+    d.click(mut s, turn, "$MENU/btn_overview")
+    let .Some(made) = s.pending_overview else {
+        d.check(false, "reads the whole namespace", s)
+        return
+    }
+    let page = made.overview.to_html(made.end, "")
+    d.check(made.overview.unread.is_empty() && s.modal == .None, "reads the whole namespace: ${made.overview.summary()}", s)
+    for part in ["Queue $TOOL_SESSIONS", "<td>Max deliveries</td><td>7</td>", "a&lt;b &amp; c", "Subscription clicks-tool-topic/Subscriptions/s1", "<td>$$Default</td><td>1=1</td>"] { d.check(page.contains(part), "the page has $part", s) }
+}
+
 /// `run.py` made the second namespace differ in these ways.
 fn compare_namespaces(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
     say("COMPARE NAMESPACES")

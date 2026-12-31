@@ -21,6 +21,8 @@ const REPORT_STYLE: str = """
     th, td { padding: 7px 10px; border-bottom: 1px solid #d5dfdc; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
     th { background: #eef4f2; font-size: 13px; }
     th:first-child, td:first-child { width: 28%; }
+    .pairs td:nth-child(odd) { width: 22%; color: #5d6e69; }
+    a { color: #2f6f5e; }
     @media print { body { padding: 0; } tr, h3 { break-inside: avoid; } h2, h3 { break-after: avoid; } }
     """
 
@@ -28,10 +30,7 @@ const REPORT_STYLE: str = """
 /// `2026-12-31T20:00:00Z`.
 pub fn SpaceDiff.to_html(d: SpaceDiff, left: ReportEnd, right: ReportEnd, when: str) -> str {
     let (a, b) = (escaped(left.name), escaped(right.name))
-    let out = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width\">\n<title>$a compared with $b</title>\n<style>\n$REPORT_STYLE\n</style>\n</head>\n<body>\n"
-    out.push("<h1>$a compared with $b</h1>\n")
-    out.push("<p class=\"muted\">${escaped(left.address)} and ${escaped(right.address)}</p>\n")
-    if when.len() >= 16 { out.push("<p class=\"muted\">Made with BusMender on ${escaped(when[0..10].clone())} ${escaped(when[11..16].clone())} UTC</p>\n") }
+    let out = page_start("$a compared with $b", "${escaped(left.address)} and ${escaped(right.address)}", when)
     if !d.filter.is_empty() { out.push("<p>Only names that contain “${escaped(d.filter)}” were compared.</p>\n") }
     out.push("<p class=\"summary\">${escaped(d.summary())}</p>\n")
     for n in d.notes() { out.push("<p class=\"warning\">${escaped(n)}</p>\n") }
@@ -56,19 +55,31 @@ pub fn SpaceDiff.to_html(d: SpaceDiff, left: ReportEnd, right: ReportEnd, when: 
     "$out</body>\n</html>\n"
 }
 
+/// The start of every report, up to below its title. `title` and `about` are HTML.
+fn page_start(title: str, about: str, when: str) -> str {
+    let out = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width\">\n<title>$title</title>\n<style>\n$REPORT_STYLE\n</style>\n</head>\n<body>\n<h1>$title</h1>\n<p class=\"muted\">$about</p>\n"
+    if when.len() >= 16 { out.push("<p class=\"muted\">Made with BusMender on ${escaped(when[0..10].clone())} ${escaped(when[11..16].clone())} UTC</p>\n") }
+    out
+}
+
+/// A row of values, each with whether it only says that there is none.
+fn cells(values: Vec<(str, bool)>) -> str {
+    let out = "<tr>"
+    for (value, none) in values { out.push(if none { "<td class=\"none\">${escaped(value)}</td>" } else { "<td>${escaped(value)}</td>" }) }
+    "$out</tr>\n"
+}
+
 /// `absent` tells which side has nothing, whose value only says so.
 priv fn value_row(label: str, values: (str, str), absent: (bool, bool)) -> str {
     let (a, b) = values
     let (no_a, no_b) = absent
-    let out = "<tr><td>${escaped(label)}</td>"
-    for (value, none) in [(a.clone(), no_a), (b.clone(), no_b)] { out.push(if none { "<td class=\"none\">${escaped(value)}</td>" } else { "<td>${escaped(value)}</td>" }) }
-    "$out</tr>\n"
+    cells([(label.clone(), false), (a.clone(), no_a), (b.clone(), no_b)])
 }
 
-/// A file name without an ending, from the names of both namespaces.
-pub fn report_name(left: str, right: str, stamp: str) -> str {
-    let words: Vec<str> = ["compare"]
-    for name in [left.clone(), right.clone()] {
+/// A file name without an ending, from what it is and the names of its namespaces.
+pub fn report_name(what: str, names: Vec<str>, stamp: str) -> str {
+    let words: Vec<str> = [what.clone()]
+    for name in names {
         let safe = ""
         for i in 0..name.len() {
             let c = name.byte(i)

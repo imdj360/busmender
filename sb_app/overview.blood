@@ -1,0 +1,74 @@
+namespace sb_app
+
+/// Reads a whole namespace in the background, for a report about it.
+@derive(std.Default)
+pub struct OverviewTask {
+    /// Tells its answers from those of a comparison and of an earlier overview.
+    id: u64 = 0
+    config: sb_core.ConnectionConfig = sb_core.ConnectionConfig {}
+    name: str = ""
+    running: bool = false
+    run: sb_core.OverviewRun = sb_core.OverviewRun {}
+}
+
+/// An overview that has yet to be saved.
+pub struct OverviewReport {
+    overview: sb_core.NamespaceOverview
+    end: sb_core.ReportEnd
+}
+
+fn AppState.start_overview(mut s: AppState) {
+    if s.overview.running { return }
+    s.last_compare_id += 1
+    s.overview = OverviewTask { id: s.last_compare_id, config: s.config.clone(), name: namespace_name(s.namespace_label, s.config), running: true, run: sb_core.OverviewRun.start() }
+    s.status_text = "Reading ${s.overview.name} for its overview…"
+    s.status_is_error = false
+    if s.config.mode != .Demo { return }
+    provide { sb_core.MemRead(s.mem_store.clone()) } {
+        while s.overview.run.take() is .Some(read) { s.overview.run.answer(read, sb_core.read_for_comparison(read.part)) }
+    }
+    s.finish_overview()
+}
+
+fn AppState.take_overview_job(mut s: AppState) -> Option<sb_client.LiveJob> {
+    if s.compares_running >= MAX_COMPARES { return .None }
+    let .Some(read) = s.overview.run.take() else { return .None }
+    s.compares_running += 1
+    .Some(.ReadForComparison { request: sb_client.CompareRequest { id: s.overview.id, config: s.overview.config.clone(), read } })
+}
+
+fn AppState.apply_overview(mut s: AppState, request: sb_client.CompareRequest, answer: sb_core.CompareAnswer) {
+    s.overview.run.answer(request.read, answer)
+    s.finish_overview()
+}
+
+priv fn AppState.finish_overview(mut s: AppState) {
+    if !s.overview.run.is_done() { return }
+    s.overview.running = false
+    let failure = s.overview.run.failure()
+    if !failure.is_empty() {
+        s.status_text = "Could not read ${s.overview.name} for its overview: $failure"
+        s.status_is_error = true
+        return
+    }
+    s.pending_overview = .Some(OverviewReport { overview: s.overview.run.result(), end: sb_core.ReportEnd { name: s.overview.name.clone(), address: s.overview.config.display_target() } })
+}
+
+/// Saves the overview that was read in `dir`. Returns whether there was one.
+pub fn AppState.save_overview(mut s: AppState, dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(r) = std.mem.take(mut s.pending_overview) else { return false }
+    let page = r.overview.to_html(r.end, sb_core.utc_text((std.time.wall_ns() / 1_000_000).to_u64()))
+    try {
+        let path = unused_path("$dir/${sb_core.report_name("overview", [r.end.name.clone()], utc_stamp())}", "html")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(page).view_of())?
+        let gaps = if r.overview.unread.is_empty() { "" } else { ". Not everything could be read; the page says what" }
+        s.status_text = "Saved the overview of ${r.end.name} as $path$gaps"
+        s.status_is_error = false
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            s.status_text = "Could not save the overview in $dir: $kind"
+            s.status_is_error = true
+        }
+    }
+    true
+}

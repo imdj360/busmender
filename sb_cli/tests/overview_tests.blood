@@ -1,0 +1,17 @@
+namespace sb_cli
+
+test "overview writes a web page or JSON, and needs to be told which" {
+    provide { std.tasks.PoolTasks, sb_client.AmqpNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
+        serve_queues("prod", [("orders", "PT1M")])
+        let page = run_overview(parse_args(["overview", "--html"])?, space_config("prod"), "prod.servicebus.windows.net")
+        assert page.code() == 0u8 && page.text.contains("<h1>Overview of prod</h1>") && page.text.contains("<td>Lock duration</td><td>1m</td>")
+        assert run_overview(parse_args(["overview", "--json"])?, space_config("prod"), "prod").text.contains("\"LockDuration\": \"PT1M\"")
+        answer_url(listed_url("test", "$$Resources/Queues"), 401, "")
+        let refused = run_overview(parse_args(["overview", "--json"])?, space_config("test"), "test")
+        assert refused.code() == 1u8 && refused.text.is_empty() && refused.note.contains("Could not read test")
+    }
+    let call = parse_args(["overview", "--html"])?
+    assert call.command == .Overview && !call.command.changes() && !call.command.manages()
+    let .Err(e) = try parse_args(["overview"]) else { assert false; return }
+    assert e.detail.contains("--html") && e.detail.contains("--json")
+}

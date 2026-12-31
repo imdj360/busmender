@@ -19,6 +19,8 @@ const HELP: str = """
       purge [entity]       Permanently delete all dead letters, or with --active the active messages
       move [entity]        Move all messages to another queue or topic
       copy [entity]        Copy chosen messages to another namespace; the originals stay
+      overview             A report about the whole namespace: every queue, topic and subscription,
+                           with settings and filters. --html is a web page, --json for scripts
       compare              What differs from another namespace: queues, topics, subscriptions,
                            their settings and filters. Only reads
       send [entity]        Send a message, now or later
@@ -217,6 +219,8 @@ pub fn main() -> u8 {
                                 .Err(e) => fail failed(e)
                             }
                         }
+                    } else if call.command == .Overview {
+                        run_overview(call, cfg, if call.source is .Saved { name: saved } { saved.clone() } else { cfg.display_target() })
                     } else if call.command is .Compare { to, .. } {
                         let (conn, name) = match to {
                             .Saved { name } => (provide { sb_vault.Keychain(sb_vault.KEYCHAIN_SERVICE) } { sb_vault.Vault.load(name)? }, name.clone())

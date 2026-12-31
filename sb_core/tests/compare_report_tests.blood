@@ -28,6 +28,6 @@ test "the report says when nothing differs, and what could not be compared" {
 }
 
 test "the name of a report is safe for a file" {
-    assert report_name("Shop (live)", "../test", "20261231-200000Z") == "compare-Shop-live-test-20261231-200000Z"
-    assert report_name("", "", "x") == "compare-x"
+    assert report_name("compare", ["Shop (live)", "../test"], "20261231-200000Z") == "compare-Shop-live-test-20261231-200000Z"
+    assert report_name("overview", ["", "é"], "x") == "overview-x"
 }

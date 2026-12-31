@@ -115,6 +115,23 @@ pub fn parse_descriptions(feed: str, kind: EntityKind, parent_topic: str) -> Vec
     out
 }
 
+/// Asks for parts of namespaces until it has enough. Whoever drives it reads what `take` returns, in
+/// any order and as many at once as it likes, and passes on each answer.
+pub trait PartReader {
+    fn next_part(mut r: Self) -> Option<CompareRead>
+    fn take_answer(mut r: Self, read: CompareRead, answer: CompareAnswer)
+}
+
+impl PartReader for CompareRun {
+    fn next_part(mut r: CompareRun) -> Option<CompareRead> { r.take() }
+    fn take_answer(mut r: CompareRun, read: CompareRead, answer: CompareAnswer) { r.answer(read, answer) }
+}
+
+impl PartReader for OverviewRun {
+    fn next_part(mut r: OverviewRun) -> Option<CompareRead> { r.take() }
+    fn take_answer(mut r: OverviewRun, read: CompareRead, answer: CompareAnswer) { r.answer(read, answer) }
+}
+
 struct HalfRead {
     read: CompareRead
     answer: CompareAnswer
@@ -392,8 +409,10 @@ pub fn EntityKind.word(k: EntityKind) -> str {
 }
 
 /// What the setting is called for the user.
-pub fn SettingDiff.label(d: SettingDiff) -> str {
-    match d.name {
+pub fn SettingDiff.label(d: SettingDiff) -> str { setting_label(d.name) }
+
+fn setting_label(name: str) -> str {
+    match name {
         "LockDuration" => "Lock duration"
         "DefaultMessageTimeToLive" => "Messages expire after"
         "MaxDeliveryCount" => "Max deliveries"
@@ -410,7 +429,7 @@ pub fn SettingDiff.label(d: SettingDiff) -> str {
         "MaxSizeInMegabytes" => "Max size in MB"
         "MaxMessageSizeInKilobytes" => "Max message size in KB"
         "UserMetadata" => "User metadata"
-        _ => d.name.clone()
+        _ => name.clone()
     }
 }
 

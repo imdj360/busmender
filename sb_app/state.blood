@@ -190,6 +190,8 @@ pub enum Msg {
     Template { act: TemplateAct }
     Log { act: LogAct }
     CompareSpaces { act: CompareSpacesAct }
+    /// Saves a report about everything in the namespace in use.
+    SaveOverview
     Policy { act: PolicyAct }
     TryFilter { act: TryFilterAct }
     Compare { act: CompareAct }
@@ -231,7 +233,7 @@ pub struct AppState {
     last_trace_id: u64 = 0
     comparing: CompareSpaces = CompareSpaces {}
     last_compare_id: u64 = 0
-    /// Reads for a comparison without an answer, also those of earlier dialogs.
+    /// Reads for a comparison or an overview without an answer, also those of earlier dialogs.
     compares_running: u32 = 0
     /// Trace jobs without an answer, also those of earlier traces.
     traces_running: u32 = 0
@@ -306,6 +308,8 @@ pub struct AppState {
     proton_version: str = "qpid-proton"
     pending_export: Option<Export> = .None
     pending_report: Option<SpaceReport> = .None
+    overview: OverviewTask = OverviewTask {}
+    pending_overview: Option<OverviewReport> = .None
     pending_read: LiveRead = .None
     pending_recount: Vec<str> = []
     pending_write: Option<sb_client.LiveWrite> = .None
@@ -1155,6 +1159,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Template { act } => { s.on_template(move act) }
         .Log { act } => { s.on_log(move act) }
         .CompareSpaces { act } => { s.on_compare_spaces(move act) }
+        .SaveOverview => { s.start_overview() }
         .Policy { act } => { s.on_policy(move act) }
         .TryFilter { act } => { s.on_try_filter(move act) }
         .Compare { act } => { s.on_compare(move act) }

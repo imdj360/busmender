@@ -88,7 +88,7 @@ pub fn AppState.save_report(mut s: AppState, dir: str) -> bool needs { std.sys.F
     let page = r.diff.to_html(r.left, r.right, sb_core.utc_text((std.time.wall_ns() / 1_000_000).to_u64()))
     s.comparing.save_failed = false
     try {
-        let path = unused_path("$dir/${sb_core.report_name(r.left.name, r.right.name, utc_stamp())}", "html")?
+        let path = unused_path("$dir/${sb_core.report_name("compare", [r.left.name.clone(), r.right.name.clone()], utc_stamp())}", "html")?
         std.sys.Fs.write_atomic(path, std.bytes.of_str(page).view_of())?
         s.comparing.saved = path
     } catch {
@@ -134,6 +134,10 @@ fn AppState.take_compare_job(mut s: AppState) -> Option<sb_client.LiveJob> {
 
 fn AppState.apply_comparison(mut s: AppState, request: sb_client.CompareRequest, answer: sb_core.CompareAnswer) {
     s.compares_running -= 1
+    if s.overview.running && s.overview.id == request.id {
+        s.apply_overview(request, answer)
+        return
+    }
     if s.comparing.id != request.id { return }
     s.comparing.running -= 1
     s.comparing.run.answer(request.read, answer)

@@ -19,6 +19,7 @@ This guide starts with a five-minute tour on sample data, so you need no Azure a
 - [Send the messages of a file](#send-the-messages-of-a-file)
 - [Copy messages to another namespace](#copy-messages-to-another-namespace)
 - [Compare two namespaces](#compare-two-namespaces)
+- [Save an overview of a namespace](#save-an-overview-of-a-namespace)
 - [Create and change queues, topics and subscriptions](#create-and-change-queues-topics-and-subscriptions)
 - [Pause, forward and copy settings](#pause-forward-and-copy-settings)
 - [Access policies](#access-policies)
@@ -298,6 +299,14 @@ To pass it on, click **Save Report**. It saves a web page in your Downloads fold
 - If something could not be read, for example because your account may not see it, it says so. It is never shown as missing or as the same.
 
 The command line can do this too, for example before a release: `busmender compare --saved production --to-saved test`. It ends with 0 when nothing differs, 1 when something does, and 2 when it could not read everything. Add `--json` to use the result in a script, or `--html > report.html` for the web page.
+
+## Save an overview of a namespace
+
+Click **···** at the top right, then **Save Overview**. BusMender reads the whole namespace and saves a web page about it in your Downloads folder: every queue, topic and subscription with all settings, the filters, and what forwards to where. Use it as documentation, for a handover, or to keep how things were before a big change. You can go on working meanwhile; the bottom of the window says when it is ready.
+
+It holds no messages, no message counts and no keys. It does hold the names of your queues, your filters and your user metadata, so share it with care.
+
+On the command line, `busmender overview --html > overview.html` does the same, and `--json` is for scripts.
 
 ## Create and change queues, topics and subscriptions
 

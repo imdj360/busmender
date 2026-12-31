@@ -30,13 +30,24 @@ fn run_compare(call: Invocation, left: sb_core.ConnectionConfig, right: sb_core.
 }
 
 /// The page has the whole address once, and a short name everywhere else.
-priv fn report_end(cfg: sb_core.ConnectionConfig, name: str) -> sb_core.ReportEnd {
+fn report_end(cfg: sb_core.ConnectionConfig, name: str) -> sb_core.ReportEnd {
     sb_core.ReportEnd { name: name.replace(".servicebus.windows.net", ""), address: cfg.display_target() }
 }
 
-/// Reads both namespaces with a few workers, each doing one read at a time.
 priv fn compared_run(left: sb_core.ConnectionConfig, right: sb_core.ConnectionConfig, filter: str) -> sb_core.CompareRun needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, sb_client.AccessTokens, std.tasks.Tasks } {
     let run = sb_core.CompareRun.start(filter)
+    read_parts(mut run, left, right)
+    run
+}
+
+fn overview_run(cfg: sb_core.ConnectionConfig) -> sb_core.OverviewRun needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, sb_client.AccessTokens, std.tasks.Tasks } {
+    let run = sb_core.OverviewRun.start()
+    read_parts(mut run, cfg, cfg)
+    run
+}
+
+/// Reads all that `run` asks for with a few workers, each doing one read at a time.
+priv fn read_parts<R: sb_core.PartReader>(mut run: R, left: sb_core.ConnectionConfig, right: sb_core.ConnectionConfig) needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, sb_client.AccessTokens, std.tasks.Tasks } {
     let jobs = std.sync.Channel.new<sb_client.LiveJob>(0)
     let results = std.sync.Channel.new<sb_client.LiveResult>(0)
     scope {
@@ -44,7 +55,7 @@ priv fn compared_run(left: sb_core.ConnectionConfig, right: sb_core.ConnectionCo
         for _ in 0..COMPARE_AT_ONCE { workers.push_linear(fork { sb_client.serve_live_jobs(jobs, results) }) }
         let waiting: u64 = 0
         loop {
-            while run.take() is .Some(read) {
+            while sb_core.PartReader.next_part(mut run) is .Some(read) {
                 let config = if read.side == .Left { left.clone() } else { right.clone() }
                 let _ = jobs.try_send(.ReadForComparison { request: sb_client.CompareRequest { id: 0, config, read: read.clone() } })
                 waiting += 1
@@ -52,12 +63,11 @@ priv fn compared_run(left: sb_core.ConnectionConfig, right: sb_core.ConnectionCo
             if waiting == 0 { break }
             let result = results.recv() catch { std.sync.ChannelClosed => break }
             waiting -= 1
-            if result is .ReadForComparison { request, answer } { run.answer(request.read, answer) }
+            if result is .ReadForComparison { request, answer } { sb_core.PartReader.take_answer(mut run, request.read, answer) }
         }
         jobs.close()
         Vec.drain_with(move workers) { move worker => worker.join_ok() }
     }
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move results)
-    run
 }

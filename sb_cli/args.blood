@@ -55,6 +55,8 @@ pub enum Command {
     CopyAcross { entity: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>, target: str, to: Destination, confirmed: bool }
     /// Tells what differs between two namespaces. Compares only what has `filter` in its path.
     Compare { filter: str, to: Destination }
+    /// A report about every queue, topic and subscription, with their settings and filters.
+    Overview
     /// A `body` of `-` stands for standard input.
     /// `at` is when to deliver it, as the user wrote it.
     Send { entity: str, draft: sb_core.MessageDraft, at: Option<str> }
@@ -375,6 +377,11 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             if to.is_empty() { fail UsageError { detail: "--to is missing; it takes the queue or topic to copy the messages to" } }
             if destinations.len() != 1 { fail UsageError { detail: "say which namespace to copy to with one of --to-saved or --to-namespace" } }
             Command.CopyAcross { entity, sub_queue, seqs, target: to, to: destinations[0].clone(), confirmed }
+        }
+        "overview" => {
+            options.push("--html")
+            if json == html { fail UsageError { detail: "choose --html for a web page or --json for scripts, such as 'busmender overview --html > overview.html'" } }
+            Command.Overview
         }
         "compare" => {
             for o in ["--to-saved", "--to-namespace", "--filter", "--html"] { options.push(o.clone()) }

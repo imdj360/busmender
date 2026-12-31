@@ -171,7 +171,7 @@ priv fn run_window(
         }
         if state.wants_zoom(std.time.wall_ns()) { WindowNative.title_double_click() }
         let exported = state.save_export(export_dir)
-        let saved = state.save_report(export_dir) || exported
+        let saved = state.save_report(export_dir) || state.save_overview(export_dir) || exported
         state.pump_file_panel()
         let imported = state.read_import(home)
         state.pump_settings(settings_path, std.time.wall_ns())

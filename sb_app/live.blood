@@ -86,6 +86,7 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
     if s.take_scan_job() is .Some(job) { return .Some(job) }
     if s.take_try_job() is .Some(job) { return .Some(job) }
     if s.take_compare_job() is .Some(job) { return .Some(job) }
+    if s.take_overview_job() is .Some(job) { return .Some(job) }
     if s.take_watch_job() is .Some(job) { return .Some(job) }
     if s.pending_check is .Some(c) && s.reads_running < MAX_READS {
         let request = c.clone()
