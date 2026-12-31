@@ -24,9 +24,12 @@ The Mac app is not signed with an Apple Developer account, so macOS blocks it th
 You need an Apple Silicon Mac, Blood v0.0.28 and Qpid Proton:
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
 export PATH="$HOME/.blood/bin:$PATH"
 brew install qpid-proton
+
+git clone https://github.com/imdj360/busmender.git
+cd busmender
 
 blood build sb_app.main -o ./target/busmender-app
 ./target/busmender-app
@@ -173,11 +176,11 @@ Add a call that sends a message to that function, and it no longer compiles. Cre
 
 ## What Blood made harder
 
-**There is no AMQP library.** The AMQP layer is about 2,200 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
+**There is no AMQP library.** The AMQP layer is about 2,300 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
 
 **C calls cannot be interrupted.** Network calls run on worker threads, so a slow broker does not freeze the window. But Blood can only cancel its own code, not a C call that is waiting for the network. If you quit while a send or replay is running, the app finishes it first; a waiting read is simply abandoned.
 
-**The language still has gaps.** Function types cannot say which services they need, so code that hands out permissions has to sit next to the code that uses them. The `ui` text field cannot hide what you type, so a pasted key is visible until you connect.
+**The language still has gaps.** Function types cannot say which services they need, so code that hands out permissions has to sit next to the code that uses them. The `ui` text field cannot hide what you type, so a pasted key is visible until you connect. Its editor for several lines only draws text, so the caret, selection, wrapping and undo of the message body are written here, in `sb_app/text_box`.
 
 **Everything can change.** Blood is pre-alpha and makes no compatibility promises before 1.0.
 
@@ -187,7 +190,6 @@ Add a call that sends a message to that function, and it no longer compiles. Cre
 - The automated tests use made-up Entra tokens against the test broker, as the emulator does not support Entra sign-in.
 - Blood's own TLS package is unaudited, and the app uses it to list entities over HTTPS. That includes sending your key's signature or your Entra token, and an Entra token works for every Service Bus your account can use. AMQP connections use OpenSSL through Proton, and both check the server's certificate.
 - To find dead letters, replay locks the ones ahead of them, up to 500, and then releases those it did not replay. In a long queue, they can take until their locks expire to become available to other receivers.
-
 - A saved connection string includes its key. macOS lets the build that saved it read it, and may ask for your permission after you rebuild the app.
 
 ## How it is put together
@@ -206,6 +208,7 @@ sb_app/          The app
   schedule       Messages for later
   connections    Opening, saving and deleting connections
   namespaces     The open namespaces, and switching between them
+  text_box       The editor for message bodies
   live           Hands work to the worker threads and applies the results
   views, sidebar, theme   Drawing
   main           Command line, window and threads
