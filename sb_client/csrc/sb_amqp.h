@@ -38,6 +38,8 @@ int32_t sb_amqp_peek(
 // must not be more than the length that sb_amqp_peek gave.
 void sb_amqp_take_kept(uint64_t kept, uint8_t *out_buf, size_t out_cap);
 
+// `props` here and below are custom properties: for each a letter for its type (T text, I whole
+// number, F decimal, B true or false), then its name and its value, each ending in a zero byte.
 int32_t sb_amqp_send(
     const char *host,
     uint16_t port,
@@ -48,6 +50,8 @@ int32_t sb_amqp_send(
     const char *correlation_id,
     const char *session_id,
     const char *content_type,
+    const char *props,
+    size_t props_len,
     const char *body,
     size_t body_len,
     uint32_t timeout_ms,
@@ -71,6 +75,8 @@ int32_t sb_amqp_schedule(
     const char *correlation_id,
     const char *session_id,
     const char *content_type,
+    const char *props,
+    size_t props_len,
     const char *body,
     size_t body_len,
     uint64_t due_ms,
@@ -108,7 +114,7 @@ int32_t sb_amqp_cancel_scheduled(
 );
 
 // Sends a changed copy of active message `seq`; the original stays in the queue. Empty fields
-// keep their original values.
+// keep their original values, and `props` leaves properties with other names alone.
 int32_t sb_amqp_resend(
     const char *host,
     uint16_t port,
@@ -122,6 +128,8 @@ int32_t sb_amqp_resend(
     const char *correlation_id,
     const char *session_id,
     const char *content_type,
+    const char *props,
+    size_t props_len,
     const char *body,
     size_t body_len,
     int32_t keep_body,
@@ -145,6 +153,8 @@ int32_t sb_amqp_replay_dlq(
     const char *override_correlation_id,
     const char *override_session_id,
     const char *override_content_type,
+    const char *override_props,
+    size_t override_props_len,
     const char *override_body,
     size_t override_body_len,
     int32_t override_keep_body,

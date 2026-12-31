@@ -45,9 +45,11 @@ fn AppState.start_cancel(mut s: AppState, entity: str, seq: u64) {
     s.reload_demo_messages()
 }
 
-/// A queue lists its scheduled messages. A topic does not, so its number is shown until dismissed.
-fn AppState.show_scheduled(mut s: AppState, entity: str, seq: u64, due_ms: u64) {
+/// A queue lists its scheduled messages. A topic does not, so its number is shown until dismissed,
+/// unless it is in a namespace that is not in use: the dialog cancels in the one that is.
+fn AppState.show_scheduled(mut s: AppState, entity: str, seq: u64, due_ms: u64, here: bool) {
     s.status_text = "Scheduled #$seq on $entity for ${sb_core.utc_text(due_ms)}"
+    if !here { return }
     for e in s.entities {
         if e.path != entity || e.kind != .Topic || s.modal != .None { continue }
         s.scheduled_topic = entity.clone()

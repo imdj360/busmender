@@ -48,6 +48,8 @@ const HELP: str = """
       --body <text>        The message; '--body -' reads it from standard input
       --at <time>          Deliver it later: 30m, 2h, 1d or 2026-12-31T08:00:00Z
       --id, --correlation-id, --session, --content-type <text>
+      --property <name=value>  A custom property; repeat it to add more. Write name:number=5 or
+                               name:bool=true for filters that compare numbers or true and false
 
     add-filter and change-filter do not ask either:
       --name <name>        The filter; also for delete-filter

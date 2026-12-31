@@ -78,6 +78,7 @@ It can also replay, purge, send, manage filters and delete entities. Whatever re
 ./target/busmender replay orders --reason BadJson --yes    # or --seq 12,15, or --all
 ./target/busmender purge orders --yes                      # permanently deletes every dead letter
 echo '{"id": 1}' | ./target/busmender send orders --body -
+./target/busmender send orders --body hi --property tenant=acme --property amount:number=500
 
 ./target/busmender send orders --body hi --at 2h           # deliver it later; prints its number
 ./target/busmender cancel orders --seq 1001 --yes          # cancel it before then
@@ -109,11 +110,12 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 ## What it does
 
 - **Browse** queues, topics and subscriptions, with message counts from Azure.
+- **Open several namespaces** side by side in one list, and search them all at once. Each has its own Read-Only lock, and dialogs that change something name the namespace. A replay or purge goes on in its own namespace while you look at another.
 - **Peek** at active and dead-lettered messages without locking them, 50 at a time, and filter them by ID, body, reason or property.
 - **Use the keyboard**: ↑ and ↓ move through the messages, ⌘F searches them, ⌘R refreshes, and Escape closes a dialog.
 - **Group** dead letters by reason, most common first. Click a reason to hide or show its messages. The counts cover the messages that are loaded, not the whole queue.
 - **Export** one message, a group or everything shown as JSON to your Downloads folder. Bodies are kept exactly as sent, and property values are written as text. Binary bodies are Base64.
-- **Send** a message, including to queues that require a session ID.
+- **Send** a message, including to queues that require a session ID, with custom properties that are text, numbers or true/false. The type matters: a filter such as `amount > 100` never matches a number sent as text.
 - **Schedule** a message for later, and cancel it before it is delivered. Azure does not list what is scheduled on a topic, so note the number you get there: it is the only way to cancel it.
 - **Edit and resend** a copy of an active message. The original stays where it is.
 - **Replay** a dead letter, edited or unchanged. The original is removed only after the broker has accepted the copy.
@@ -127,9 +129,9 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 
 ## What isn't built yet
 
-- Showing more than one namespace at a time. You can save several connections and switch between them
+- Opening the namespaces of last time again when the app starts
 - Editing forwarding or access rules
-- Adding custom properties to a message you send from the window or the command line
+- Removing a custom property from a copy, or setting the subject of a message you send
 - Creating or editing entities from the command line
 - Replaying a message that is not among the first 500 dead letters
 - Microsoft Entra sign-in without the Azure CLI, and for Azure Government or Azure China
@@ -203,8 +205,9 @@ sb_app/          The app
   rules          Filters, and deleting entities
   schedule       Messages for later
   connections    Opening, saving and deleting connections
+  namespaces     The open namespaces, and switching between them
   live           Hands work to the worker threads and applies the results
-  views, theme   Drawing
+  views, sidebar, theme   Drawing
   main           Command line, window and threads
   clicks/        Clicks through the window on a real namespace
 sb_cli/          The busmender command line

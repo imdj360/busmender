@@ -161,9 +161,11 @@ priv fn AppState.change_rules(mut s: AppState, move action: sb_client.EntityActi
     s.start_change(sb_client.EntityChange { config: s.config.clone(), path: s.rules.path.clone(), action })
 }
 
-/// Reports a change of the filters of `path`, and reads them again when the dialog still shows them.
-fn AppState.finish_rules(mut s: AppState, path: str, done: str, error: str) {
-    let shown = s.modal == .Rules && s.rules.saving && s.rules.path == path
+/// Reports a change of the filters of a subscription, and reads them again when the dialog still shows them.
+fn AppState.finish_rules(mut s: AppState, c: sb_client.EntityChange, done: str, error: str) {
+    let path = c.path
+    let open = s.modal == .Rules && s.rules.path == path && c.config == s.config
+    let shown = open && s.rules.saving
     s.rules.saving = false
     s.rules.deleting = ""
     if !error.is_empty() && shown {
@@ -174,7 +176,7 @@ fn AppState.finish_rules(mut s: AppState, path: str, done: str, error: str) {
     s.status_is_error = !error.is_empty()
     if shown { s.rules.form = .None }
     // The dialog may have been closed and opened again before the change was done.
-    if s.modal == .Rules && s.rules.path == path { s.read_rules() }
+    if open { s.read_rules() }
 }
 
 /// What the user typed to confirm that `path` is deleted.
@@ -221,7 +223,7 @@ fn AppState.confirm_delete(mut s: AppState) {
 }
 
 fn AppState.finish_delete(mut s: AppState, c: sb_client.EntityChange, error: str) {
-    let shown = s.modal == .DeleteEntity && s.deletion.path == c.path
+    let shown = s.modal == .DeleteEntity && s.deletion.path == c.path && c.config == s.config
     s.deletion.running = false
     if !error.is_empty() {
         if shown {

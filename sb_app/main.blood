@@ -87,7 +87,7 @@ pub fn main() -> u8 {
             }
             // A read may be stuck in a C call for another ten seconds, and has nothing to lose. The
             // same goes for a Keychain request that nobody answers.
-            if state.reads_running > 0 || state.vault_running { provide { std.os.Libc } { std.os.exit(0) } }
+            if state.is_working() || state.vault_running { provide { std.os.Libc } { std.os.exit(0) } }
             jobs.close()
             vault_jobs.close()
             vault_worker.cancel()
@@ -134,9 +134,10 @@ priv fn run_window(
             { _wid, st, mut v => draw_app(st, mut v) },
             apply_msg,
         )
-        if state.reveal_pending && r.find_slot(.Main) is .Some(ix) {
+        if (state.reveal_pending || state.added_prop) && r.find_slot(.Main) is .Some(ix) {
             if r.take_slot(ix) is .Some(slot) {
                 reveal_selected(mut slot.session.scene, mut state)
+                reveal_added_prop(mut slot.session.scene, mut state)
                 r.restore_slot(ix, move slot)
             }
             r.invalidate(.Main)

@@ -154,13 +154,13 @@ test "locking writes stops a running group" {
     assert s.pending_write is .None
 }
 
-test "leaving the namespace stops a running group" {
+test "a group keeps going when another namespace is opened" {
     let s = long_state()
     s.start_group("Common")
     let first = s.take_write()
     send_msg(mut s, .ConnectDemo)
     s.finish_whole_batch(first)
-    assert s.take_live_job() is .None
+    assert s.take_write().config == first.config
     assert s.messages.len() == 3
 }
 

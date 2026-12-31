@@ -1,6 +1,6 @@
 namespace sb_app.clicks
 
-// `azure.py` creates the first five; the window creates and deletes the others.
+// `run.py` creates the first five; the window creates and deletes the others.
 const READ: str = "clicks-read"
 const DEAD: str = "clicks-dead"
 const DEDUP: str = "clicks-dedup"
@@ -39,6 +39,7 @@ fn click_through(mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), half
             export(mut d, mut s, turn, export_dir)
             stay_read_only(mut d, mut s, turn)
             resend(mut d, mut s, turn)
+            open_second(mut d, mut s, turn, host)
             replay(mut d, mut s, turn, export_dir)
         }
         .Entities => {
@@ -200,6 +201,8 @@ fn resend(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     d.press(mut s, "$INSPECTOR/insp_actions/btn_clone_send")
     d.type_in(mut s, "$SEND/sm_ids/sm_mid_col/sm_mid", "m1-copy")
     d.type_in(mut s, "$SEND/sm_body", r#"{"fixed":true}"#)
+    d.add_prop(mut s, 0, .Number, "amount", "7")
+    d.add_prop(mut s, 1, .Bool, "checked", "true")
     d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
     d.check(s.modal == .None && !s.status_is_error, "sends an edited copy", s)
     d.press(mut s, "$PANE/msg_scroll/#1")
@@ -209,6 +212,32 @@ fn resend(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
     d.check(s.modal == .None && !s.status_is_error, "sends a copy of a binary message", s)
     ask("resent")
+}
+
+/// Opens one queue of the same namespace as if it were another one, as the test has only one.
+fn open_second(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), host: str) needs { std.sys.Stdio, std.sys.Clock } {
+    say("TWO NAMESPACES")
+    let whole = s.namespace_id
+    d.click(mut s, turn, "$BAR/btn_connect")
+    d.type_in(mut s, "$CONNECT/cm_input", "$host/$DEDUP")
+    d.click(mut s, turn, "$CONNECT/cm_btns/cm_go")
+    d.check(s.modal == .None && s.namespace_id != whole && s.parked.len() == 1 && entity(s, DEDUP) is .Some(_), "a second namespace opens next to the first", s)
+    d.check(s.selected_entity == DEDUP && s.messages.len() == 3 && s.read_only && !s.parked[0].read_only, "it shows its own messages and has its own lock", s)
+    d.type_in(mut s, "$SIDE/entity_top/entity_search", "")
+    d.press(mut s, "$SIDE/entity_scroll/ns_$whole/ns_head/ns_toggle")
+    d.check(s.is_folded(whole), "a click on its name folds a namespace", s)
+    d.press(mut s, "$SIDE/entity_scroll/ns_$whole/ns_head/ns_toggle")
+    d.type_in(mut s, "$SIDE/entity_top/entity_search", "clicks-de")
+    d.click(mut s, turn, row_in(s, whole, DEAD))
+    d.check(s.namespace_id == whole && s.selected_entity == DEAD && s.messages.len() == 47 && !s.read_only, "a click on a queue of the first one goes back to it", s)
+}
+
+fn Drive.add_prop(mut d: Drive, mut s: sb_app.AppState, ix: u64, kind: sb_core.PropKind, name: str, value: str) needs { std.sys.Stdio } {
+    d.press(mut s, "$SEND/sm_props_head/sm_prop_add")
+    sb_app.reveal_added_prop(mut d.scene, mut s)
+    d.type_in(mut s, "$SEND/sm_props/#$ix/p_name", name)
+    for _ in 0..3 { if s.send_props[ix].kind != kind { d.press(mut s, "$SEND/sm_props/#$ix/p_kind_box/p_kind") } }
+    d.type_in(mut s, "$SEND/sm_props/#$ix/p_value", value)
 }
 
 fn replay(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), dir: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
@@ -240,9 +269,19 @@ fn replay(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     ask("group-stopped")
     d.click(mut s, turn, "$BAR/btn_refresh")
     d.click(mut s, turn, "$PANE/msg_scroll/#0/rh_replay")
-    d.click(mut s, turn, "rgr_backdrop/rgr_card/rgr_btns/rgr_go")
-    d.check(!s.status_is_error && !s.group.running, "replays the rest: ${s.status_text}", s)
+    d.press(mut s, "rgr_backdrop/rgr_card/rgr_btns/rgr_go")
+    let whole = s.namespace_id
+    let second = s.parked[0].id
+    d.press(mut s, row_in(s, second, DEDUP))
+    d.check(s.namespace_id == second && s.group.running, "another namespace can be opened during a replay", s)
+    settle(mut s, turn)
+    d.check(!s.status_is_error && !s.group.running && s.namespace_id == second && s.messages.len() == 3, "the replay finishes where it began: ${s.status_text}", s)
     ask("group-done")
+    let after = s.parked[0].entities.clone()
+    for e in after { if e.path == DEAD { d.check(e.active_count == 46 && e.dlq_count == 1, "the counts of the other namespace are up to date", s) } }
+    d.click(mut s, turn, "$SIDE/entity_scroll/ns_$second/ns_head/ns_close")
+    d.check(s.namespace_id == whole && s.parked.is_empty(), "closing a namespace goes back to the other", s)
+    d.type_in(mut s, "$SIDE/entity_top/entity_search", "clicks")
 
     d.open(mut s, turn, DEDUP)
     d.press(mut s, "$PANE/msg_scroll/#1")
@@ -402,10 +441,21 @@ fn send_and_purge(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppSta
     for n in 1..4 {
         d.press(mut s, "$BAR/btn_send")
         d.type_in(mut s, "$SEND/sm_ids/sm_mid_col/sm_mid", "sent-$n")
+        if n == 1 {
+            d.add_prop(mut s, 0, .Number, "amount", "many")
+            d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
+            d.check(s.modal == .Send && !s.send_error.is_empty(), "refuses a number that is not one: ${s.send_error}", s)
+            d.type_in(mut s, "$SEND/sm_props/#0/p_value", "500")
+            d.add_prop(mut s, 1, .Number, "rate", "1.5")
+            d.add_prop(mut s, 2, .Text, "region", "eu")
+            d.add_prop(mut s, 3, .Bool, "urgent", "true")
+        }
         d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
     }
     d.click(mut s, turn, "$BAR/btn_refresh")
     d.check(s.messages.len() == 3, "sends three messages and shows them", s)
+    d.check(s.messages[0].props.len() == 4, "shows the custom properties that were sent", s)
+    ask("sent-props")
     d.press(mut s, "$BAR/btn_send")
     d.type_in(mut s, "$SEND/sm_at", "2h")
     d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
@@ -476,13 +526,19 @@ fn entity(s: sb_app.AppState, path: str) -> Option<sb_core.EntityInfo> {
     .None
 }
 
-fn row(s: sb_app.AppState, path: str) -> str {
-    for i in 0..s.entities.len() {
-        if s.entities[i].path != path { continue }
-        return match s.entities[i].kind {
-            .Queue => "$SIDE/entity_scroll/queues_sec/#$i"
-            .Topic => "$SIDE/entity_scroll/topics_sec/#${1000 + i}"
-            .Subscription => "$SIDE/entity_scroll/topics_sec/#${2000 + i}"
+fn row(s: sb_app.AppState, path: str) -> str { row_in(s, s.namespace_id, path) }
+
+/// The row of `path` in the open namespace `id`.
+fn row_in(s: sb_app.AppState, id: u64, path: str) -> str {
+    let entities = s.entities.clone()
+    for n in s.parked { if n.id == id { entities = n.entities.clone() } }
+    let list = if s.has_several_namespaces() { "$SIDE/entity_scroll/ns_$id" } else { "$SIDE/entity_scroll" }
+    for i in 0..entities.len() {
+        if entities[i].path != path { continue }
+        return match entities[i].kind {
+            .Queue => "$list/queues_sec/#$i"
+            .Topic => "$list/topics_sec/#${1000 + i}"
+            .Subscription => "$list/topics_sec/#${2000 + i}"
         }
     }
     "missing: $path"

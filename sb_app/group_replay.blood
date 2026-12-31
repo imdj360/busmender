@@ -9,6 +9,8 @@ const MAX_NAMED: u64 = 5
 /// Dead letters with one reason, replayed one after another.
 @derive(std.Default)
 pub struct GroupReplay {
+    /// Where it runs, whatever namespace is opened meanwhile.
+    config: sb_core.ConnectionConfig = sb_core.ConnectionConfig {}
     label: str = ""
     source: str = ""
     target: str = ""
@@ -42,7 +44,7 @@ fn AppState.prepare_group(mut s: AppState, reason: str) {
             let new_id = if new_ids { sb_core.replay_message_id(s.selected_entity, m, 0) } else { "" }
             items.push(sb_core.ReplayItem { seq: m.sequence_number, new_id })
         }
-        s.group = GroupReplay { label: g.label(), source: s.selected_entity.clone(), target, new_ids, items }
+        s.group = GroupReplay { config: s.config.clone(), label: g.label(), source: s.selected_entity.clone(), target, new_ids, items }
         s.modal = .ReplayGroup
         return
     }
@@ -76,7 +78,7 @@ priv fn AppState.replay_next_batch(mut s: AppState) {
     for i in first..end { items.push(s.group.items[i].clone()) }
     s.pending_write = .Some(sb_client.LiveWrite {
         kind: .Replay
-        config: s.config.clone()
+        config: s.group.config.clone()
         source: s.group.source.clone()
         target: s.group.target.clone()
         items

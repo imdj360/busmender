@@ -987,11 +987,79 @@ static int sb_map_retain(pn_data_t *d, bool (*keep)(pn_bytes_t key)) {
     return rc;
 }
 
+// Steps to the next entry of `props`, whose layout sb_amqp.h describes.
+static bool sb_next_prop(const char **at, const char *end, char *type, const char **name, const char **value) {
+    const char *p = *at;
+    if (p >= end) return false;
+    *type = *p++;
+    *name = p;
+    const char *stop = memchr(p, '\0', (size_t)(end - p));
+    if (!stop) return false;
+    *value = p = stop + 1;
+    stop = memchr(p, '\0', (size_t)(end - p));
+    if (!stop) return false;
+    *at = stop + 1;
+    return true;
+}
+
+static bool sb_props_have(const char *props, size_t len, pn_bytes_t key) {
+    const char *at = props, *name, *value;
+    char type;
+    while (sb_next_prop(&at, props + len, &type, &name, &value)) {
+        if (sb_bytes_eq(key, name)) return true;
+    }
+    return false;
+}
+
+// Sets `props` on a message and keeps its properties with other names.
+static int sb_put_props(pn_message_t *msg, const char *props, size_t len) {
+    if (!props || len == 0) return 0;
+    pn_data_t *old = pn_message_properties(msg);
+    pn_data_t *all = pn_data(0);
+    if (!all) return -1;
+    int rc = pn_data_put_map(all);
+    pn_data_enter(all);
+    pn_data_rewind(old);
+    if (pn_data_next(old) && pn_data_type(old) == PN_MAP) {
+        pn_data_enter(old);
+        while (rc == 0 && pn_data_next(old)) {
+            pn_atom_t key = pn_data_get_atom(old);
+            if (!pn_data_next(old)) break;
+            if ((key.type == PN_STRING || key.type == PN_SYMBOL) && sb_props_have(props, len, key.u.as_bytes)) continue;
+            rc = pn_data_put_atom(all, key);
+            if (rc == 0) rc = pn_data_put_atom(all, pn_data_get_atom(old));
+        }
+    }
+    const char *at = props, *name, *value;
+    char type;
+    while (rc == 0 && sb_next_prop(&at, props + len, &type, &name, &value)) {
+        rc = pn_data_put_string(all, pn_bytes(strlen(name), name));
+        if (rc != 0) break;
+        switch (type) {
+            case 'I': rc = pn_data_put_long(all, strtoll(value, NULL, 10)); break;
+            case 'F': rc = pn_data_put_double(all, strtod(value, NULL)); break;
+            case 'B': rc = pn_data_put_bool(all, strcmp(value, "true") == 0); break;
+            default: rc = pn_data_put_string(all, pn_bytes(strlen(value), value)); break;
+        }
+    }
+    pn_data_exit(all);
+    if (rc == 0) {
+        // A decoded message has room for its original properties only.
+        pn_data_clear(old);
+        pn_data_set_decode_limits(old, 0, 0);
+        rc = pn_data_copy(old, all);
+    }
+    pn_data_free(all);
+    return rc;
+}
+
 typedef struct {
     const char *message_id;
     const char *correlation_id;
     const char *session_id;
     const char *content_type;
+    const char *props;
+    size_t props_len;
     const char *body;
     size_t body_len;
     bool keep_body;
@@ -1009,6 +1077,7 @@ static int sb_prepare_replay(pn_message_t *msg, const sb_override *ovr) {
     if (sb_map_retain(pn_message_annotations(msg), sb_keep_annotation) != 0) return -1;
     if (sb_map_retain(pn_message_properties(msg), sb_keep_property) != 0) return -1;
     if (!ovr) return 0;
+    if (sb_put_props(msg, ovr->props, ovr->props_len) != 0) return -1;
 
     if (ovr->message_id && ovr->message_id[0]) {
         pn_atom_t id = { .type = PN_STRING, .u.as_bytes = pn_bytes(strlen(ovr->message_id), ovr->message_id) };
@@ -1485,7 +1554,7 @@ static int sb_send_and_confirm(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *
 
 static pn_message_t *sb_new_message(
     const char *message_id, const char *correlation_id, const char *session_id,
-    const char *content_type, const char *body, size_t body_len
+    const char *content_type, const char *props, size_t props_len, const char *body, size_t body_len
 ) {
     pn_message_t *m = pn_message();
     if (message_id && message_id[0]) {
@@ -1499,7 +1568,10 @@ static pn_message_t *sb_new_message(
     if (session_id && session_id[0]) pn_message_set_group_id(m, session_id);
     if (content_type && content_type[0]) pn_message_set_content_type(m, content_type);
     pn_message_set_inferred(m, true);
-    pn_data_put_binary(pn_message_body(m), pn_bytes(body_len, body ? body : ""));
+    if (sb_put_props(m, props, props_len) != 0 || pn_data_put_binary(pn_message_body(m), pn_bytes(body_len, body ? body : "")) != 0) {
+        pn_message_free(m);
+        return NULL;
+    }
     return m;
 }
 
@@ -1600,7 +1672,7 @@ int32_t sb_amqp_send(
     const char *host, uint16_t port, int32_t use_tls,
     const char *sas_token,
     const char *entity_path, const char *message_id, const char *correlation_id,
-    const char *session_id, const char *content_type, const char *body,
+    const char *session_id, const char *content_type, const char *props, size_t props_len, const char *body,
     size_t body_len, uint32_t timeout_ms,
     uint8_t *err_buf, size_t err_cap, uint32_t *err_len
 ) {
@@ -1623,8 +1695,9 @@ int32_t sb_amqp_send(
         return rc;
     }
 
-    pn_message_t *m = sb_new_message(message_id, correlation_id, session_id, content_type, body, body_len);
-    int sent = sb_send_and_confirm(&ctx, ssn, entity_path, m);
+    pn_message_t *m = sb_new_message(message_id, correlation_id, session_id, content_type, props, props_len, body, body_len);
+    if (!m) snprintf(ctx.err, sizeof(ctx.err), "failed to encode the message");
+    int sent = m ? sb_send_and_confirm(&ctx, ssn, entity_path, m) : -1;
     pn_message_free(m);
     sb_ctx_close(&ctx);
     if (sent != 0) return write_err(err_buf, err_cap, err_len, ctx.err[0] ? ctx.err : "AMQP send failed");
@@ -1790,7 +1863,7 @@ static uint64_t sb_first_sequence(pn_message_t *resp) {
 int32_t sb_amqp_schedule(
     const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path,
     const char *message_id, const char *correlation_id, const char *session_id, const char *content_type,
-    const char *body, size_t body_len, uint64_t due_ms, uint32_t timeout_ms, uint64_t *seq,
+    const char *props, size_t props_len, const char *body, size_t body_len, uint64_t due_ms, uint32_t timeout_ms, uint64_t *seq,
     uint8_t *err_buf, size_t err_cap, uint32_t *err_len
 ) {
     if (!host || !entity_path || !seq || !err_buf || !err_len) {
@@ -1807,8 +1880,8 @@ int32_t sb_amqp_schedule(
 
     bool sent = false, refused = false;
     if (sb_cbs_auth(&ctx, ssn, host, &(sb_grant){ entity_path, sas_token }, 1) == 0) {
-        pn_message_t *msg = sb_new_message(message_id, correlation_id, session_id, content_type, body, body_len);
-        pn_message_t *req = sb_schedule_request(msg, message_id, session_id, due_ms);
+        pn_message_t *msg = sb_new_message(message_id, correlation_id, session_id, content_type, props, props_len, body, body_len);
+        pn_message_t *req = msg ? sb_schedule_request(msg, message_id, session_id, due_ms) : NULL;
         pn_message_free(msg);
         pn_message_t *resp = req ? sb_manage(&ctx, ssn, entity_path, "com.microsoft:schedule-message", req, &sent, &refused) : NULL;
         if (resp) *seq = sb_first_sequence(resp);
@@ -1892,7 +1965,7 @@ int32_t sb_amqp_resend(
     const char *host, uint16_t port, int32_t use_tls, const char *sas_token,
     const char *entity_path, const char *target_path, const char *target_sas_token, uint64_t seq,
     const char *message_id, const char *correlation_id, const char *session_id, const char *content_type,
-    const char *body, size_t body_len, int32_t keep_body, uint32_t timeout_ms,
+    const char *props, size_t props_len, const char *body, size_t body_len, int32_t keep_body, uint32_t timeout_ms,
     uint8_t *err_buf, size_t err_cap, uint32_t *err_len
 ) {
     if (!host || !entity_path || !target_path || !err_buf || !err_len) {
@@ -1912,6 +1985,8 @@ int32_t sb_amqp_resend(
         .correlation_id = correlation_id,
         .session_id = session_id,
         .content_type = content_type,
+        .props = props,
+        .props_len = props_len,
         .body = body,
         .body_len = body_len,
         .keep_body = keep_body != 0,
@@ -2013,6 +2088,7 @@ int32_t sb_amqp_replay_dlq(
     uint64_t target_seq, int32_t has_override,
     const char *override_message_id, const char *override_correlation_id,
     const char *override_session_id, const char *override_content_type,
+    const char *override_props, size_t override_props_len,
     const char *override_body, size_t override_body_len, int32_t override_keep_body,
     uint32_t timeout_ms,
     uint8_t *err_buf, size_t err_cap, uint32_t *err_len
@@ -2025,6 +2101,8 @@ int32_t sb_amqp_replay_dlq(
         .correlation_id = override_correlation_id,
         .session_id = override_session_id,
         .content_type = override_content_type,
+        .props = override_props,
+        .props_len = override_props_len,
         .body = override_body,
         .body_len = override_body_len,
         .keep_body = override_keep_body != 0,

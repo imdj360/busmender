@@ -1,0 +1,102 @@
+namespace sb_core
+
+/// The type a property is sent with. It matters to filters: `amount > 100` never matches text.
+@derive(Copy, Eq, Hash, Show)
+pub enum PropKind {
+    Text
+    Number
+    Bool
+}
+
+/// A custom property to send.
+@derive(Eq)
+pub struct DraftProp {
+    name: str = ""
+    value: str = ""
+    kind: PropKind = .Text
+}
+
+/// Reads `tenant=acme`, `amount:number=5` or `paid:bool=true`.
+pub fn parse_prop(text: str) -> DraftProp fails { SbError } {
+    let at = text.find("=") catch {
+        NotFound => fail SbError.InvalidProperty { reason: "a property looks like name=value, name:number=5 or name:bool=true" }
+    }
+    let name = text[0..at].trim()
+    let kind = PropKind.Text
+    for (suffix, k) in [(":text", PropKind.Text), (":number", PropKind.Number), (":bool", PropKind.Bool)] {
+        if !name.ends_with(suffix) { continue }
+        name = name[0..name.len() - suffix.len()].clone()
+        kind = k
+        break
+    }
+    checked(DraftProp { name, value: text[at + 1..].clone(), kind })?
+}
+
+/// `props` ready to send, or why they cannot be.
+pub fn check_props(props: Vec<DraftProp>) -> Vec<DraftProp> fails { SbError } {
+    let out: Vec<DraftProp> = []
+    for p in props {
+        let ready = checked(p)?
+        for o in out { if o.name == ready.name { fail SbError.InvalidProperty { reason: "${ready.name} is given twice" } } }
+        out.push(ready)
+    }
+    out
+}
+
+priv fn checked(p: DraftProp) -> DraftProp fails { SbError } {
+    let name = p.name.trim()
+    if name.is_empty() { fail SbError.InvalidProperty { reason: "a property has no name" } }
+    if name.contains("\0") || p.value.contains("\0") { fail SbError.InvalidProperty { reason: "$name has a character that cannot be sent" } }
+    let value = match p.kind {
+        .Text => p.value.clone()
+        .Number => p.value.trim()
+        .Bool => std.text.ascii_lower_str(p.value.trim())
+    }
+    if p.kind == .Bool && value != "true" && value != "false" { fail SbError.InvalidProperty { reason: "$name must be true or false" } }
+    if p.kind == .Number && !is_integer(value) && !is_decimal(value) { fail SbError.InvalidProperty { reason: "the value of $name, $value is not a number that can be sent" } }
+    DraftProp { name, value, kind: p.kind }
+}
+
+priv fn is_integer(value: str) -> bool {
+    let _ = std.num.parse_i64(value) catch { Malformed | std.Overflow => return false }
+    true
+}
+
+/// Whole numbers that are too large are refused, as a decimal would silently round them.
+priv fn is_decimal(value: str) -> bool {
+    if !value.contains(".") && !value.contains("e") && !value.contains("E") { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E') { return false }
+    }
+    let .Ok(n) = (try std.num.parse_f64(value)) else { return false }
+    n - n == 0.0
+}
+
+/// The form that `sb_amqp_send` takes: for each property a letter for its type, then its name and
+/// its value, each ending in a zero byte.
+pub fn props_to_wire(props: Vec<DraftProp>) -> str {
+    let out = ""
+    for p in props {
+        let letter = match p.kind {
+            .Text => "T"
+            .Number => if is_integer(p.value) { "I" } else { "F" }
+            .Bool => "B"
+        }
+        out.push("$letter${p.name}\0${p.value}\0")
+    }
+    out
+}
+
+/// Sets `props` on a stored message, which shows every value as text.
+fn set_props(mut m: ServiceBusMessage, props: Vec<DraftProp>) {
+    for p in props {
+        let known = false
+        for old in mut m.props {
+            if old.key != p.name { continue }
+            old.value = p.value.clone()
+            known = true
+        }
+        if !known { m.props.push(MessageProp { key: p.name.clone(), value: p.value.clone() }) }
+    }
+}

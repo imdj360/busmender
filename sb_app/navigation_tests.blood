@@ -11,31 +11,31 @@ fn demo_scene(s: AppState) -> ui.Scene<Msg> {
 
 fn shown_topics(s: AppState) -> u64 {
     let n: u64 = 0
-    for e in s.entities { if e.kind == .Topic && s.shows_topic(e) { n += 1 } }
+    for e in s.entities { if e.kind == .Topic && matches_with_subscriptions(e, s.entities, s.entity_filter) { n += 1 } }
     n
 }
 
 test "clicking a topic hides and shows its subscriptions" {
     let s = demo_window()
     assert s.shows_subscriptions("order-events")
-    send_msg(mut s, .ToggleTopic { name: "order-events" })
+    send_msg(mut s, .InNamespace { id: s.namespace_id, act: .ToggleTopic { name: "order-events" } })
     assert !s.shows_subscriptions("order-events")
     assert s.shows_subscriptions("other")
-    send_msg(mut s, .ToggleTopic { name: "order-events" })
+    send_msg(mut s, .InNamespace { id: s.namespace_id, act: .ToggleTopic { name: "order-events" } })
     assert s.shows_subscriptions("order-events")
 }
 
 test "the entity filter finds subscriptions of a closed topic" {
     let s = demo_window()
-    send_msg(mut s, .ToggleTopic { name: "order-events" })
+    send_msg(mut s, .InNamespace { id: s.namespace_id, act: .ToggleTopic { name: "order-events" } })
     send_msg(mut s, .SetEntityFilter { text: "billing" })
     assert s.shows_subscriptions("order-events")
 }
 
 test "another namespace starts with its topics open" {
     let s = demo_window()
-    send_msg(mut s, .ToggleTopic { name: "order-events" })
-    s.leave_namespace()
+    send_msg(mut s, .InNamespace { id: s.namespace_id, act: .ToggleTopic { name: "order-events" } })
+    send_msg(mut s, .ConnectEmulator)
     assert s.shows_subscriptions("order-events")
 }
 
@@ -109,8 +109,18 @@ test "the first queue after connecting opens where its messages are" {
     assert s.take_read().sub_queue == .Active
 }
 
+test "connecting to one queue opens it where its messages are" {
+    let s = live_state(1u16, "smoke")
+    s.sub_queue = .DeadLetter
+    s.finish_listing_of_smoke()
+    assert s.sub_queue == .Active
+    assert s.take_read().sub_queue == .Active
+}
+
 test "refreshing keeps an empty tab open" {
     let s = live_state(1u16, "smoke")
+    s.finish_listing_of_smoke()
+    s.pending_read = .None
     s.sub_queue = .DeadLetter
     s.finish_listing_of_smoke()
     assert s.sub_queue == .DeadLetter

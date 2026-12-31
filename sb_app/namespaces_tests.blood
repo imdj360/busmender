@@ -1,0 +1,364 @@
+namespace sb_app
+
+const PROD: str = "Endpoint=sb://prod.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=prod-key"
+const DEV: str = "Endpoint=sb://dev.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=dev-key"
+
+fn AppState.connect(mut s: AppState, conn: str) {
+    send_msg(mut s, .OpenConnectModal)
+    send_msg(mut s, .SetConnInput { text: conn.clone() })
+    send_msg(mut s, .ConnectCloud)
+}
+
+/// Answers the listing of the namespace that was just opened: a queue `orders` and one of its own.
+fn AppState.finish_listing(mut s: AppState, request: sb_client.ReadRequest, own: str) {
+    s.apply_live_result(.Read { result: sb_client.ReadResult {
+        request: request.clone()
+        entity: "orders"
+        entities: .Some([
+            sb_core.EntityInfo { kind: .Queue, name: "orders", path: "orders", dlq_count: 1, duplicate_detection: .Off },
+            sb_core.EntityInfo { kind: .Queue, name: own.clone(), path: own.clone(), active_count: 4 },
+            sb_core.EntityInfo { kind: .Topic, name: "events", path: "events" },
+        ])
+        messages: [sb_core.ServiceBusMessage { sequence_number: 7, message_id: "from-$own" }]
+    } })
+}
+
+/// `prod` opened first, then `dev`, which is the one in use.
+fn two_namespaces() -> AppState {
+    let s = demo_window()
+    s.connect(PROD)
+    let prod = s.take_read()
+    s.finish_listing(prod, "only-prod")
+    s.connect(DEV)
+    let dev = s.take_read()
+    s.finish_listing(dev, "only-dev")
+    s.pending_read = .None
+    s
+}
+
+fn AppState.prod_id(s: AppState) -> u64 {
+    for n in s.parked { if n.config.endpoint_host.starts_with("prod") { return n.id } }
+    s.namespace_id
+}
+
+fn hosts(s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in s.parked { out.push(n.config.endpoint_host.clone()) }
+    out
+}
+
+test "connecting keeps the namespaces that are open" {
+    let s = two_namespaces()
+    assert s.config.endpoint_host == "dev.servicebus.windows.net"
+    assert hosts(s) == ["prod.servicebus.windows.net"]
+    assert s.parked[0].entities.len() == 3
+    assert s.parked[0].entities[1].path == "only-prod"
+    assert s.entities[1].path == "only-dev"
+}
+
+test "sample data goes away once a real namespace is open" {
+    let s = demo_window()
+    s.connect(PROD)
+    assert s.parked.is_empty()
+}
+
+test "sample data can be opened next to a real namespace" {
+    let s = two_namespaces()
+    send_msg(mut s, .ConnectDemo)
+    assert s.config.mode == .Demo && s.messages.len() > 0
+    assert s.parked.len() == 2
+    s.connect(DEV)
+    assert hosts(s) == ["prod.servicebus.windows.net"]
+}
+
+test "a click on an entity of another namespace opens it there" {
+    let s = two_namespaces()
+    let id = s.prod_id()
+    send_msg(mut s, .InNamespace { id, act: .Select { path: "orders" } })
+    assert s.namespace_id == id
+    assert s.config.shared_access_key == "prod-key"
+    assert s.selected_entity == "orders" && s.messages.is_empty()
+    assert s.entities[1].path == "only-prod"
+    assert hosts(s) == ["dev.servicebus.windows.net"]
+    let read = s.take_read()
+    assert read.config.shared_access_key == "prod-key" && read.entity == "orders" && !read.list_entities
+}
+
+test "messages of the namespace that was left are not shown" {
+    let s = two_namespaces()
+    send_msg(mut s, .SelectEntity { path: "orders" })
+    let dev = s.take_read()
+    send_msg(mut s, .InNamespace { id: s.prod_id(), act: .Select { path: "orders" } })
+    s.finish_read(dev, "from-dev")
+    assert s.messages.is_empty()
+}
+
+test "a namespace that is left while it connects still gets its list" {
+    let s = demo_window()
+    s.connect(PROD)
+    let prod = s.take_read()
+    s.connect(DEV)
+    s.finish_listing(prod, "only-prod")
+    assert s.parked[0].entities.len() == 3
+    assert s.entities.is_empty() && s.messages.is_empty()
+}
+
+test "a namespace that is left before it could connect is still listed" {
+    let s = demo_window()
+    s.connect(PROD)
+    s.connect(DEV)
+    assert s.take_read().config.shared_access_key == "dev-key"
+    let list = s.take_read()
+    assert list.config.shared_access_key == "prod-key" && list.list_entities && list.wanted == 0
+    s.finish_listing(list, "only-prod")
+    assert s.parked[0].entities.len() == 3
+    assert s.is_loading()
+}
+
+test "a namespace that cannot be listed says why and is tried again" {
+    let s = two_namespaces()
+    send_msg(mut s, .Refresh)
+    let _ = s.take_read()
+    let list = s.take_read()
+    let status = s.status_text.clone()
+    s.apply_live_result(.Read { result: sb_client.ReadResult { request: list, error: "access denied" } })
+    assert s.parked[0].error == "access denied"
+    assert s.status_text == status && !s.status_is_error
+    send_msg(mut s, .Refresh)
+    let _ = s.take_read()
+    let again = s.take_read()
+    s.finish_listing(again, "only-prod")
+    assert s.parked[0].error == ""
+}
+
+test "namespaces that hang do not block the one in use" {
+    let s = demo_window()
+    for i in 0..6u64 { s.connect("Endpoint=sb://n$i.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=k") }
+    let running: u64 = 0
+    while s.take_live_job() is .Some(_) { running += 1 }
+    assert running <= LIVE_WORKERS.to_u64() - 1
+    send_msg(mut s, .SelectEntity { path: "orders" })
+    assert s.take_read().config.endpoint_host == "n5.servicebus.windows.net"
+}
+
+test "every namespace keeps its own lock" {
+    let s = two_namespaces()
+    send_msg(mut s, .ToggleReadOnly)
+    assert !s.read_only
+    let dev = s.namespace_id
+    send_msg(mut s, .InNamespace { id: s.prod_id(), act: .Select { path: "orders" } })
+    assert s.read_only
+    send_msg(mut s, .InNamespace { id: dev, act: .Select { path: "orders" } })
+    assert !s.read_only
+}
+
+test "connecting again to an open namespace replaces it and locks it" {
+    let s = two_namespaces()
+    send_msg(mut s, .ToggleReadOnly)
+    s.connect("prod.servicebus.windows.net")
+    assert s.config.uses_entra && s.read_only
+    assert hosts(s) == ["dev.servicebus.windows.net"]
+    s.connect("PROD.servicebus.windows.net")
+    assert s.parked.len() == 1
+}
+
+fn AppState.replay_all_in_prod(mut s: AppState) -> sb_client.LiveWrite {
+    send_msg(mut s, .InNamespace { id: s.prod_id(), act: .Select { path: "orders" } })
+    s.sub_queue = .DeadLetter
+    s.read_only = false
+    s.messages = []
+    for i in 1..46u64 { s.messages.push(sb_core.ServiceBusMessage { sequence_number: i, dead_letter_reason: "Timeout" }) }
+    send_msg(mut s, .ReplayGroup { reason: "Timeout" })
+    send_msg(mut s, .ConfirmReplayGroup)
+    s.take_write()
+}
+
+fn AppState.finish_items(mut s: AppState, w: sb_client.LiveWrite) {
+    let done: Vec<u64> = []
+    for i in w.items { done.push(i.seq) }
+    s.apply_live_result(.Write { write: w.clone(), error: "", report: sb_core.ReplayReport { replayed: done } })
+}
+
+test "a replay goes on in its own namespace after switching to another" {
+    let s = two_namespaces()
+    let dev = s.namespace_id
+    let first = s.replay_all_in_prod()
+    send_msg(mut s, .InNamespace { id: dev, act: .Select { path: "orders" } })
+    s.finish_items(first)
+    let second = s.take_write()
+    assert second.config.shared_access_key == "prod-key"
+    assert s.status_text.starts_with("prod: ")
+    s.finish_items(second)
+    let third = s.take_write()
+    assert third.config.shared_access_key == "prod-key"
+    s.finish_items(third)
+    assert !s.group.running
+    assert s.status_text.starts_with("prod: Replayed 45 of 45")
+    // The counts of prod are read again, and dev is left alone.
+    s.pending_read = .None
+    let list = s.take_read()
+    assert list.config.shared_access_key == "prod-key" && list.wanted == 0
+}
+
+test "Read-Only in one namespace does not stop a replay in another" {
+    let s = two_namespaces()
+    let dev = s.namespace_id
+    let first = s.replay_all_in_prod()
+    send_msg(mut s, .InNamespace { id: dev, act: .Select { path: "orders" } })
+    send_msg(mut s, .ToggleReadOnly)
+    send_msg(mut s, .ToggleReadOnly)
+    assert !s.group.stopping
+    send_msg(mut s, .InNamespace { id: s.prod_id(), act: .Select { path: "orders" } })
+    send_msg(mut s, .ToggleReadOnly)
+    assert s.group.stopping
+    s.finish_items(first)
+    assert s.pending_write is .None
+}
+
+test "closing a namespace stops its replay" {
+    let s = two_namespaces()
+    let first = s.replay_all_in_prod()
+    send_msg(mut s, .InNamespace { id: s.namespace_id, act: .Close })
+    assert s.config.shared_access_key == "dev-key"
+    s.finish_items(first)
+    assert s.pending_write is .None && !s.group.running
+}
+
+test "a purge goes on in its own namespace after switching to another" {
+    let s = two_namespaces()
+    s.read_only = false
+    s.selected_entity = "orders"
+    s.sub_queue = .DeadLetter
+    send_msg(mut s, .PurgeDlq)
+    send_msg(mut s, .SetPurgeName { text: "orders" })
+    send_msg(mut s, .ConfirmPurge)
+    let batch = s.take_batch()
+    send_msg(mut s, .InNamespace { id: s.prod_id(), act: .Select { path: "orders" } })
+    s.finish_purge(batch, 500, "")
+    assert s.take_batch().config.shared_access_key == "dev-key"
+}
+
+test "a message scheduled on a topic of another namespace cannot be cancelled here" {
+    let s = two_namespaces()
+    let write = sb_client.LiveWrite { kind: .Send, config: s.config.clone(), target: "events", seq: 5, due_ms: 1_800_000_000_000 }
+    send_msg(mut s, .InNamespace { id: s.prod_id(), act: .Select { path: "orders" } })
+    s.write_running = true
+    s.finish_write(write, "")
+    assert s.modal == .None
+    assert s.status_text.starts_with("dev: Scheduled #5 on events")
+}
+
+test "a filter that fails in another namespace does not show in the open dialog" {
+    let s = two_namespaces()
+    let change = sb_client.EntityChange { config: s.config.clone(), path: "events/Subscriptions/a", action: .DeleteRule { name: "r" } }
+    send_msg(mut s, .InNamespace { id: s.prod_id(), act: .Select { path: "orders" } })
+    send_msg(mut s, .OpenRules { path: "events/Subscriptions/a" })
+    let read = s.rules.read_id
+    s.write_running = true
+    s.apply_live_result(.Manage { change, error: "denied" })
+    assert s.rules.error == "" && s.rules.read_id == read
+    assert s.status_text.starts_with("dev: Could not change the filters")
+}
+
+test "settings of a topic open in the namespace of the topic" {
+    let s = two_namespaces()
+    send_msg(mut s, .InNamespace { id: s.prod_id(), act: .Settings { path: "events" } })
+    assert s.config.shared_access_key == "prod-key"
+    assert s.modal == .Entity && s.entity_form.path == "events" && s.entity_form.kind == .Topic
+    let .Some(.ReadSettings { request }) = s.take_live_job() else { assert false; return }
+    assert request.config.shared_access_key == "prod-key"
+}
+
+test "closing the namespace in use opens the other one" {
+    let s = two_namespaces()
+    send_msg(mut s, .InNamespace { id: s.namespace_id, act: .Close })
+    assert s.config.shared_access_key == "prod-key" && s.parked.is_empty()
+    assert s.entities[1].path == "only-prod"
+    assert s.take_read().config.shared_access_key == "prod-key"
+}
+
+test "closing another namespace leaves the one in use alone" {
+    let s = two_namespaces()
+    send_msg(mut s, .Refresh)
+    send_msg(mut s, .InNamespace { id: s.prod_id(), act: .Close })
+    assert s.config.shared_access_key == "dev-key" && s.parked.is_empty()
+    assert s.take_read().config.shared_access_key == "dev-key"
+    assert s.take_live_job() is .None
+}
+
+test "the last namespace cannot be closed" {
+    let s = demo_window()
+    send_msg(mut s, .InNamespace { id: s.namespace_id, act: .Close })
+    assert s.config.mode == .Demo && !s.entities.is_empty()
+}
+
+test "topics open and close per namespace" {
+    let s = two_namespaces()
+    let id = s.prod_id()
+    send_msg(mut s, .InNamespace { id, act: .ToggleTopic { name: "events" } })
+    assert s.shows_subscriptions("events")
+    assert s.parked[0].closed_topics == ["events"]
+    assert s.config.shared_access_key == "dev-key"
+    send_msg(mut s, .InNamespace { id, act: .ToggleTopic { name: "events" } })
+    assert s.parked[0].closed_topics.is_empty()
+}
+
+fn namespace_section(id: u64) -> ui.Id { sidebar_list().child("ns_$id") }
+
+test "the list shows every namespace in the order it was opened" {
+    let s = two_namespaces()
+    let (prod, dev) = (s.prod_id(), s.namespace_id)
+    let scene = demo_scene(s)
+    let .Some(first) = scene.rect_of(namespace_section(prod)) else { assert false; return }
+    let .Some(second) = scene.rect_of(namespace_section(dev)) else { assert false; return }
+    assert first.bottom() <= second.y
+
+    click_corner(mut scene, mut s, namespace_section(prod).child("queues_sec").index(1))
+    assert s.selected_entity == "only-prod" && s.namespace_id == prod
+    let after = demo_scene(s)
+    let .Some(top) = after.rect_of(namespace_section(prod)) else { assert false; return }
+    assert top.y == first.y
+}
+
+test "a click on the heading folds a namespace, and a search opens it" {
+    let s = two_namespaces()
+    let prod = s.prod_id()
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, namespace_section(prod).child("ns_head").child("ns_toggle"))
+    assert demo_scene(s).rect_of(namespace_section(prod).child("queues_sec")) is .None
+    send_msg(mut s, .SetEntityFilter { text: "only" })
+    assert demo_scene(s).rect_of(namespace_section(prod).child("queues_sec")) is .Some(_)
+}
+
+test "a click on the cross closes a namespace" {
+    let s = two_namespaces()
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, namespace_section(s.prod_id()).child("ns_head").child("ns_close"))
+    assert s.parked.is_empty()
+}
+
+test "dialogs that change something name the namespace when several are open" {
+    let s = two_namespaces()
+    assert s.where_note() == "In dev  •  dev.servicebus.windows.net"
+    send_msg(mut s, .InNamespace { id: s.prod_id(), act: .Close })
+    assert s.where_note() == ""
+}
+
+test "a namespace opened from a saved connection has its name" {
+    let s = two_namespaces()
+    s.vault_queue = []
+    send_msg(mut s, .OpenConnectModal)
+    let list = s.take_vault()
+    s.apply_vault_result(.{ job: list, names: ["Test shop"] })
+    send_msg(mut s, .OpenSaved { name: "Test shop" })
+    let job = s.take_vault()
+    s.apply_vault_result(.{ job, secret: CONN })
+    assert s.where_note() == "In Test shop  •  ns.servicebus.windows.net"
+}
+
+test "one entity of a namespace opens next to the whole namespace" {
+    let s = two_namespaces()
+    s.connect("dev.servicebus.windows.net/orders")
+    assert s.parked.len() == 2
+    assert s.where_note() == "In dev/orders  •  dev.servicebus.windows.net"
+}

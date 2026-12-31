@@ -4,8 +4,11 @@ namespace sb_app
 const MAX_READS: u32 = 2
 /// Entities whose counts are read again after a write; each takes a request.
 const MAX_RECOUNTS: u64 = 10
+/// Namespaces that are not in use, listed at once. Counted apart from the reads, so that one that
+/// hangs does not block the namespace in use.
+const MAX_LISTINGS: u32 = 2
 /// Threads needed to run every job at once; writes run one at a time.
-pub const LIVE_WORKERS: u32 = MAX_READS + 1
+pub const LIVE_WORKERS: u32 = MAX_READS + MAX_LISTINGS + 1
 
 /// What to read from the live namespace next.
 @derive(Copy, Eq, Hash)
@@ -50,7 +53,7 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         s.reads_running += 1
         return .Some(.ReadRules { request })
     }
-    if s.pending_read == .None || s.reads_running >= MAX_READS { return .None }
+    if s.pending_read == .None || s.reads_running >= MAX_READS { return s.take_listing() }
     s.last_read_id += 1
     let more = s.pending_read == .More && !s.messages.is_empty()
     let shown = s.messages.len()
@@ -78,32 +81,42 @@ pub fn AppState.is_loading(s: AppState) -> bool {
 }
 
 pub fn AppState.is_working(s: AppState) -> bool {
-    s.reads_running > 0 || s.write_running
+    s.reads_running > 0 || s.listings_running > 0 || s.write_running
 }
 
 pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult) {
     match result {
         .Read { result: read } => s.apply_read(read)
-        .Purge { batch, report } => s.apply_purge(batch, report)
-        .Manage { change, error } => s.apply_change(change, error)
+        .Purge { batch, report } => {
+            s.apply_purge(batch, report)
+            s.name_status(batch.config)
+        }
+        .Manage { change, error } => {
+            s.apply_change(change, error)
+            s.name_status(change.config)
+        }
         .ReadRules { request, rules, error } => s.apply_rules(request, rules, error)
         .ReadSettings { request, settings, error } => s.apply_settings(request, settings, error)
-        .Write { write, error, report } => s.apply_write(write, error, report)
+        .Write { write, error, report } => {
+            s.apply_write(write, error, report)
+            s.name_status(write.config)
+        }
     }
 }
 
 priv fn AppState.apply_read(mut s: AppState, r: sb_client.ReadResult) {
+    let first_listing = s.last_listing_id == 0 && r.entities.is_some()
+    s.apply_listing(r)
+    if r.request.wanted == 0 {
+        s.listings_running -= 1
+        return
+    }
     s.reads_running -= 1
     if r.request.namespace_id != s.namespace_id { return }
-    if r.request.id > s.last_listing_id && (r.entities.is_some() || !r.counts.is_empty()) {
-        s.last_listing_id = r.request.id
-        if r.entities is .Some(list) { s.entities = list.clone() }
-        for c in r.counts { s.apply_counts(c) }
-    }
     if r.request.id < s.first_wanted_read { return }
     s.first_wanted_read = r.request.id + 1
-    if s.selected_entity.is_empty() {
-        s.selected_entity = r.entity.clone()
+    if s.selected_entity.is_empty() || first_listing {
+        if s.selected_entity.is_empty() { s.selected_entity = r.entity.clone() }
         if r.error.is_empty() && s.open_filled_tab() {
             s.request_read(.Peek)
             s.status_text = "Loading messages of ${s.selected_entity}…"
@@ -134,15 +147,6 @@ priv fn AppState.apply_read(mut s: AppState, r: sb_client.ReadResult) {
         "Connected to ${s.config.display_target()} — ${s.entities.len()} entities"
     } else {
         s.loaded_note()
-    }
-}
-
-priv fn AppState.apply_counts(mut s: AppState, c: sb_client.EntityRecount) {
-    for e in mut s.entities {
-        if e.path != c.path { continue }
-        e.active_count = c.counts.active
-        e.dlq_count = c.counts.dead_letter
-        e.scheduled_count = c.counts.scheduled
     }
 }
 
@@ -179,7 +183,7 @@ priv fn AppState.apply_write(mut s: AppState, w: sb_client.LiveWrite, error: str
         .Replay => "Replayed message #${w.seq} to ${w.target}"
     }
     if w.kind == .Replay { s.forget_replayed(w, [w.seq]) }
-    if w.due_ms > 0 { s.show_scheduled(w.target, w.seq, w.due_ms) }
+    if w.due_ms > 0 { s.show_scheduled(w.target, w.seq, w.due_ms, w.config == s.config) }
     s.refresh_after(w)
 }
 
@@ -196,7 +200,10 @@ fn AppState.forget_replayed(mut s: AppState, w: sb_client.LiveWrite, seqs: Vec<u
 
 /// Reads the list and the counts that `w` changed again, and keeps the status text.
 fn AppState.refresh_after(mut s: AppState, w: sb_client.LiveWrite) {
-    if w.config != s.config { return }
+    if w.config != s.config {
+        s.list_parked(w.config)
+        return
+    }
     if s.config.mode == .AzureCloud { s.pending_recount = s.touched_by(w) }
     s.request_read(.Peek)
     s.read_keeps_status = true
@@ -215,22 +222,6 @@ pub fn AppState.leave_view(mut s: AppState) {
     s.messages = []
     s.has_more = false
     s.selected_seq = 0
-}
-
-pub fn AppState.leave_namespace(mut s: AppState) {
-    s.stop_group()
-    s.stop_purge()
-    s.stop_connecting()
-    s.leave_view()
-    s.namespace_id += 1
-    s.collapsed_reasons = []
-    s.closed_topics = []
-    s.pending_read = .None
-    s.read_keeps_status = false
-    s.pending_recount = []
-    s.pending_settings = .None
-    s.pending_rules = .None
-    s.entities = []
 }
 
 /// Applies finished work and hands over new work, without waiting for either. Returns whether

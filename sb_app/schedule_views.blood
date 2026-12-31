@@ -27,6 +27,7 @@ fn draw_cancel_scheduled_modal(s: AppState, mut v: ui.View<Msg>) {
         close_on_escape(mut v)
         v.col("csm_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             v.text("csm_title", "Cancel scheduled message #${s.selected_seq}?", title_st)
+            draw_where(s, mut v)
             v.col("csm_warn", ui.Box { w: .Fill, h: .Hug, style: warning_box_style(mut v) }) { mut v =>
                 v.text("csm_txt", "It is deleted from ${s.selected_entity} and will never be delivered. Export it first if you may need it.", warn_st)
             }
@@ -47,6 +48,7 @@ fn draw_scheduled_on_topic_modal(s: AppState, mut v: ui.View<Msg>) {
         close_on_escape(mut v)
         v.col("sot_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             v.text("sot_title", "Scheduled as #${s.scheduled_seq} on ${s.scheduled_topic}", title_st)
+            draw_where(s, mut v)
             v.text("sot_txt", "Keep this number if you may want to cancel the message. A topic does not list what is scheduled on it. To cancel it later:", sub_st)
             v.text("sot_cmd", "busmender cancel ${s.scheduled_topic} --seq ${s.scheduled_seq} --yes", text_style(mut v, col_text(), font_mono(12.0)))
             v.row("sot_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>

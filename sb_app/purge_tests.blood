@@ -138,14 +138,15 @@ test "a purge that fails says how far it got" {
     assert s.take_read().keep_status
 }
 
-test "a purge does not touch the namespace opened after it" {
+test "a purge goes on without touching the namespace opened after it" {
     let s = purge_state()
     s.confirm_purge("orders")
     let batch = s.take_batch()
     send_msg(mut s, .ConnectDemo)
     let shown = s.messages.len()
     s.finish_purge(batch, 500, "")
-    assert s.pending_purge is .None && s.pending_read == .None
+    assert s.take_batch().config == batch.config
+    assert s.pending_read == .None
     assert s.messages.len() == shown
 }
 

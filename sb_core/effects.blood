@@ -403,14 +403,16 @@ pub fn MemStore.peek(
 }
 
 pub fn MemStore.send(mut s: MemStore, entity_path: str, draft: MessageDraft) -> u64 fails { SbError } {
-    s.deliver(entity_path, ServiceBusMessage {
+    let msg = ServiceBusMessage {
         sequence_number: 0
         message_id: draft.message_id.clone()
         correlation_id: draft.correlation_id.clone()
         session_id: draft.session_id.clone()
         content_type: if draft.content_type.is_empty() { "application/json" } else { draft.content_type.clone() }
         body: draft.body.clone()
-    })?
+    }
+    set_props(mut msg, draft.props)
+    s.deliver(entity_path, msg)?
 }
 
 /// Unlike Service Bus, never delivers the message.
@@ -419,7 +421,7 @@ pub fn MemStore.schedule(mut s: MemStore, target_path: str, draft: MessageDraft,
         if b.entity.path != target_path || b.entity.kind == .Subscription { continue }
         let seq = b.next_seq
         b.next_seq += 1
-        b.active.push(ServiceBusMessage {
+        let msg = ServiceBusMessage {
             sequence_number: seq
             message_id: if draft.message_id.is_empty() { "msg-$seq" } else { draft.message_id.clone() }
             correlation_id: draft.correlation_id.clone()
@@ -427,7 +429,9 @@ pub fn MemStore.schedule(mut s: MemStore, target_path: str, draft: MessageDraft,
             content_type: draft.content_type.clone()
             scheduled_for_utc: utc_text(due_ms)
             body: draft.body.clone()
-        })
+        }
+        set_props(mut msg, draft.props)
+        b.active.push(msg)
         return seq
     }
     fail SbError.EntityNotFound { path: target_path.clone() }
@@ -495,6 +499,7 @@ priv fn apply_change(mut copy: ServiceBusMessage, d: MessageDraft) {
     if !d.correlation_id.is_empty() { copy.correlation_id = d.correlation_id.clone() }
     if !d.session_id.is_empty() { copy.session_id = d.session_id.clone() }
     if !d.content_type.is_empty() { copy.content_type = d.content_type.clone() }
+    set_props(mut copy, d.props)
     if !d.keep_body {
         copy.body = d.body.clone()
         copy.body_format = .Text

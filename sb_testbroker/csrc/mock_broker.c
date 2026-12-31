@@ -273,6 +273,8 @@ static void append_map(char *out, size_t cap, const char *prefix, pn_data_t *d) 
             case PN_BOOL: append(out, cap, "%s:%s=bool:%d\n", prefix, key, v.u.as_bool); break;
             case PN_TIMESTAMP: append(out, cap, "%s:%s=timestamp:%lld\n", prefix, key, (long long)v.u.as_timestamp); break;
             case PN_UINT: append(out, cap, "%s:%s=uint:%u\n", prefix, key, v.u.as_uint); break;
+            case PN_LONG: append(out, cap, "%s:%s=long:%lld\n", prefix, key, (long long)v.u.as_long); break;
+            case PN_DOUBLE: append(out, cap, "%s:%s=double:%g\n", prefix, key, v.u.as_double); break;
             default: append(out, cap, "%s:%s=%s\n", prefix, key, pn_type_name(v.type)); break;
         }
     }

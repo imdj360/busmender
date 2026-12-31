@@ -4,6 +4,7 @@ This guide starts with a five-minute tour on sample data, so you need no Azure a
 
 - [Take the tour](#take-the-tour)
 - [Connect to Azure](#connect-to-azure)
+- [Work with several namespaces](#work-with-several-namespaces)
 - [Find out why messages failed](#find-out-why-messages-failed)
 - [Send failed messages again](#send-failed-messages-again)
 - [Delete failed messages](#delete-failed-messages)
@@ -45,9 +46,25 @@ Click **Connect** at the top right. There are two ways:
 
 ![The Connect dialog with three saved connections](guide-connect.png)
 
-Fill in a name to keep the connection in the macOS Keychain. You can save as many as you like, and switch between them with **Open**. The window shows one namespace at a time.
+Fill in a name to keep the connection in the macOS Keychain. You can save as many as you like, and open one with **Open**.
 
 Every connection to Azure starts read-only. You can look around, and nothing can be sent, changed or deleted until you click **Read-Only ON**.
+
+## Work with several namespaces
+
+Click **Connect** again to open another namespace. It appears in the list on the left, below the first.
+
+![Three namespaces in the list, one of which cannot be opened](guide-namespaces.png)
+
+- **Switch:** click a queue or subscription of any namespace. The highlighted name is the one you are in. It is also at the top of the window and above the messages.
+- **Search:** the search box above the list looks in all of them.
+- **Make room:** click the name of a namespace to fold it away. Click ✕ to close it. That deletes nothing.
+- **Read-Only:** each namespace has its own lock. 🔒 means that nothing can be changed there, ⚠ that changes are allowed. You can keep production locked while you work in a test namespace.
+- **Refresh** reads the numbers of all of them again.
+
+A replay or delete that is running goes on in its own namespace when you open another.
+
+The sample data goes away when you connect to a real namespace. The next time you start BusMender, open your namespaces again.
 
 ## Find out why messages failed
 
@@ -70,7 +87,7 @@ Looking at messages does not lock or remove them, so you can do this while other
 First make sure that the cause is fixed. Otherwise the messages will fail again.
 
 - **One message:** click it, then **Replay to Queue**.
-- **One message, repaired:** click it, then **Edit & Resend**. Change the body and click **Replay Message**. Properties you do not see in the dialog are kept.
+- **One message, repaired:** click it, then **Edit & Resend**. Change the body and click **Replay Message**. Everything you do not see in the dialog is kept.
 - **Every message with the same reason:** click **Replay all** next to the reason. BusMender says how many there are before it starts. You can click **Stop** at the bottom while it runs. It then finishes its current batch of up to 20 messages, and the rest stay where they are.
 
 ![BusMender asks before it replays three messages](guide-replay.png)
@@ -88,6 +105,8 @@ Click **Delete All Failed…**, type the name of the queue, and click **Delete A
 ## Send and schedule messages
 
 Click **+ Send** and fill in the queue or topic and the body. To send it later, fill in **Deliver At** with a delay such as `30m`, `2h` or `1d`, or with a time such as `2027-01-15T08:00:00Z`. That time is in UTC.
+
+**Custom Properties** are values next to the body that filters can use. Click **+ Add** and fill in a name and a value. The button between them sets the type: **Text**, **Number** or **True/False**. Choose **Number** for a filter such as `amount > 100`, because it never matches text. In **Edit & Resend**, the copy keeps the properties of the original. Add one with the same name to change it.
 
 A scheduled message is listed under **Waiting**. To cancel it, click it and then **Cancel Message…**.
 

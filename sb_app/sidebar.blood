@@ -1,0 +1,227 @@
+namespace sb_app
+
+/// A longer name would wrap onto a second line.
+const NAMESPACE_NAME_MAX: u64 = 18
+
+/// What one namespace shows in the list.
+struct Section {
+    id: u64
+    config: sb_core.ConnectionConfig
+    label: str
+    in_use: bool
+    read_only: bool
+    closed_topics: Vec<str>
+    /// Whether its entities were read at least once.
+    listed: bool
+    error: str
+}
+
+fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
+    let pane_st = v.style(ui.Style {
+        bg: .Some(col_pane())
+        pad: ui.Insets.all(12.0)
+    })
+    let search_st = input_style(mut v, s.entity_filter)
+
+    v.col("sidebar", ui.Box { w: ui.Sizing.fixed(250.0), h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
+        v.row("entity_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.field(
+                "entity_search",
+                "Search queues and topics",
+                s.entity_filter,
+                ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(30.0), style: search_st },
+                { move text => Msg.SetEntityFilter { text } },
+            )
+            v.button_styled("entity_new", "+ New", small_button_style(mut v, s.can_write()), .NewEntity)
+        }
+
+        v.row("legend", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            draw_count(mut v, "lg_active", "12", false)
+            v.text("lg_active_txt", "waiting", text_style(mut v, col_text_muted(), font_regular(11.0)))
+            v.spacer("lg_gap", ui.Sizing.fixed(6.0), .Hug)
+            draw_count(mut v, "lg_dead", "3", true)
+            v.text("lg_dead_txt", "failed (dead letters)", text_style(mut v, col_text_muted(), font_regular(11.0)))
+        }
+
+        let here = Section {
+            id: s.namespace_id
+            config: s.config.clone()
+            label: s.namespace_label.clone()
+            in_use: true
+            read_only: s.read_only
+            closed_topics: s.closed_topics.clone()
+            listed: s.last_listing_id > 0 || s.config.mode == .Demo
+            error: s.listing_error.clone()
+        }
+        v.scroll("entity_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+            if !s.has_several_namespaces() {
+                draw_entities(s, here, s.entities, mut v)
+            } else {
+                let drawn = false
+                for n in s.parked {
+                    if !drawn && here.id < n.id {
+                        draw_namespace(s, here, s.entities, mut v)
+                        drawn = true
+                    }
+                    let there = Section {
+                        id: n.id
+                        config: n.config.clone()
+                        label: n.label.clone()
+                        in_use: false
+                        read_only: n.read_only
+                        closed_topics: n.closed_topics.clone()
+                        listed: n.last_listing_id > 0 || n.config.mode == .Demo
+                        error: n.error.clone()
+                    }
+                    draw_namespace(s, there, n.entities, mut v)
+                }
+                if !drawn { draw_namespace(s, here, s.entities, mut v) }
+            }
+        }
+    }
+}
+
+priv fn draw_namespace(s: AppState, n: Section, entities: Vec<sb_core.EntityInfo>, mut v: ui.View<Msg>) {
+    let folded = s.is_folded(n.id)
+    let head_st = v.style(ui.Style {
+        bg: .Some(if n.in_use { col_blue_soft() } else { col_card() })
+        hover_bg: .Some(col_card_hover())
+        border: .Some(if n.in_use { col_blue_border() } else { col_border() })
+        border_w: 1.0
+        radius: 6.0
+    })
+    let name_st = text_style(mut v, col_text(), font_semibold(12.5))
+    let toggle_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 8.0) })
+    v.col("ns_${n.id}", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        v.row("ns_head", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, style: head_st }) { mut v =>
+            v.row("ns_toggle", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: toggle_st }) { mut v =>
+                v.on_click(.InNamespace { id: n.id, act: .Fold })
+                v.text("ns_arrow", if folded { "▸" } else { "▾" }, name_st)
+                v.text("ns_name", sb_core.message_preview(namespace_name(n.label, n.config), NAMESPACE_NAME_MAX), name_st)
+                v.spacer("ns_sp", .Fill, .Hug)
+                v.text("ns_lock", if n.read_only { "🔒" } else { "⚠" }, text_style(mut v, if n.read_only { col_emerald() } else { col_amber() }, font_regular(11.0)))
+            }
+            // Without a colour of its own, a button is drawn on black.
+            let close_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.0)), hover_bg: .Some(col_red_soft()), radius: 5.0, pad: ui.Insets.xy(8.0, 6.0), color: .Some(col_text_muted()), font: font_medium(11.0) })
+            v.button_styled("ns_close", "✕", close_st, .InNamespace { id: n.id, act: .Close })
+        }
+        if folded { return }
+        if !n.error.is_empty() { v.text("ns_error", n.error, text_style(mut v, col_red(), font_regular(11.0))) }
+        if !n.listed {
+            if n.error.is_empty() { v.text("ns_wait", "Connecting…", text_style(mut v, col_text_muted(), font_regular(11.5))) }
+            return
+        }
+        draw_entities(s, n, entities, mut v)
+    }
+}
+
+priv fn draw_entities(s: AppState, n: Section, entities: Vec<sb_core.EntityInfo>, mut v: ui.View<Msg>) {
+    let alone = !s.has_several_namespaces()
+    v.col("queues_sec", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        draw_section_header(mut v, "queues_hdr", "QUEUES", if alone { "Each message goes to one receiver." } else { "" })
+        for i in 0..entities.len() {
+            let e = entities[i]
+            if e.kind == .Queue && sb_core.entity_matches(e, s.entity_filter) {
+                draw_entity_row(s, n, e, mut v, i, false)
+            }
+        }
+    }
+
+    v.col("topics_sec", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        draw_section_header(mut v, "topics_hdr", "TOPICS & SUBSCRIPTIONS", if alone { "Every subscription gets its own copy. Click a subscription to see its messages." } else { "" })
+        for i in 0..entities.len() {
+            let e = entities[i]
+            if e.kind != .Topic || !matches_with_subscriptions(e, entities, s.entity_filter) { continue }
+            let t_name = e.name.clone()
+            let topic_st = text_style(mut v, col_text_secondary(), font_medium(12.0))
+            let open = shows_subscriptions_of(t_name, n.closed_topics, s.entity_filter)
+            let toggle_st = v.style(ui.Style { hover_bg: .Some(col_card()), radius: 6.0, pad: ui.Insets.xy(8.0, 9.0) })
+            v.row_ix(1000 + i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.row("t_toggle", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: toggle_st }) { mut v =>
+                    v.on_click(.InNamespace { id: n.id, act: .ToggleTopic { name: t_name.clone() } })
+                    v.text("t_arrow", if open { "▾" } else { "▸" }, topic_st)
+                    v.text("t_lbl", t_name, topic_st)
+                }
+                v.button_styled("t_settings", "Settings", small_button_style(mut v, true), .InNamespace { id: n.id, act: .Settings { path: e.path.clone() } })
+            }
+            if !open { continue }
+            for j in 0..entities.len() {
+                let sub = entities[j]
+                if sub.kind == .Subscription && sub.parent_topic == t_name && sb_core.entity_matches(sub, s.entity_filter) {
+                    draw_entity_row(s, n, sub, mut v, 2000 + j, true)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_section_header(mut v: ui.View<Msg>, key: str, title: str, note: str) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 6.0 } }) { mut v =>
+        v.text("sh_title", title, text_style(mut v, col_text_secondary(), font_semibold(10.5)))
+        if !note.is_empty() { v.text("sh_note", note, text_style(mut v, col_text_muted(), font_regular(11.0))) }
+    }
+}
+
+/// The badge with a number of messages, red for dead letters.
+priv fn draw_count(mut v: ui.View<Msg>, key: str, count: str, dead: bool) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(if dead { col_red_soft() } else { col_card() })
+        border: .Some(if dead { col_red_border() } else { col_border_strong() })
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets.xy(5.0, 2.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: box_st }) { mut v =>
+        v.text("count", count, text_style(mut v, if dead { col_red() } else { col_text_secondary() }, font_tabular(10.5)))
+    }
+}
+
+priv fn draw_entity_row(
+    s: AppState,
+    n: Section,
+    e: sb_core.EntityInfo,
+    mut v: ui.View<Msg>,
+    ix: u64,
+    indented: bool,
+) {
+    let selected = n.in_use && s.selected_entity == e.path
+    let left_pad = if indented { 28.0 } else { 8.0 }
+    let row_st = if selected {
+        v.style(ui.Style {
+            bg: .Some(col_card_selected())
+            border: .Some(col_blue_border())
+            border_w: 1.0
+            radius: 6.0
+            pad: ui.Insets { left: left_pad, right: 8.0, top: 9.0, bottom: 9.0 }
+        })
+    } else {
+        v.style(ui.Style {
+            hover_bg: .Some(col_card())
+            radius: 6.0
+            pad: ui.Insets { left: left_pad, right: 8.0, top: 9.0, bottom: 9.0 }
+        })
+    }
+    let name_st = text_style(
+        mut v,
+        if selected { col_text() } else { col_text_secondary() },
+        if selected { font_semibold(12.5) } else { font_regular(12.5) },
+    )
+    let sess_st = text_style(mut v, col_amber(), font_medium(9.5))
+    let path = e.path.clone()
+
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: row_st }) { mut v =>
+        // First, as a click belongs to whatever was drawn last.
+        v.on_click(.InNamespace { id: n.id, act: .Select { path } })
+        v.text("e_name", e.name, name_st)
+        if e.requires_session {
+            v.text("e_sess", "S", sess_st)
+        }
+        v.spacer("e_sp", .Fill, .Hug)
+        if e.active_count > 0 {
+            draw_count(mut v, "e_act", "${e.active_count}", false)
+        }
+        if e.dlq_count > 0 {
+            draw_count(mut v, "e_dlq", "${e.dlq_count}", true)
+        }
+    }
+}

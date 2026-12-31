@@ -40,6 +40,12 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+/// Tells namespaces with equal queue names apart.
+fn draw_where(s: AppState, mut v: ui.View<Msg>) {
+    let note = s.where_note()
+    if !note.is_empty() { v.text("where", note, text_style(mut v, col_blue(), font_medium(12.0))) }
+}
+
 /// Call inside the backdrop of a dialog, as the backdrop keeps keys from everything behind it.
 fn close_on_escape(mut v: ui.View<Msg>) { v.key(.Escape, ui.Mods {}, .CloseModal) }
 
@@ -112,145 +118,6 @@ priv fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
-    let pane_st = v.style(ui.Style {
-        bg: .Some(col_pane())
-        pad: ui.Insets.all(12.0)
-    })
-    let search_st = input_style(mut v, s.entity_filter)
-
-    v.col("sidebar", ui.Box { w: ui.Sizing.fixed(250.0), h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
-        v.row("entity_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.field(
-                "entity_search",
-                "Search queues and topics",
-                s.entity_filter,
-                ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(30.0), style: search_st },
-                { move text => Msg.SetEntityFilter { text } },
-            )
-            v.button_styled("entity_new", "+ New", small_button_style(mut v, s.can_write()), .NewEntity)
-        }
-
-        v.row("legend", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            draw_count(mut v, "lg_active", "12", false)
-            v.text("lg_active_txt", "waiting", text_style(mut v, col_text_muted(), font_regular(11.0)))
-            v.spacer("lg_gap", ui.Sizing.fixed(6.0), .Hug)
-            draw_count(mut v, "lg_dead", "3", true)
-            v.text("lg_dead_txt", "failed (dead letters)", text_style(mut v, col_text_muted(), font_regular(11.0)))
-        }
-
-        v.scroll("entity_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
-            v.col("queues_sec", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                draw_section_header(mut v, "queues_hdr", "QUEUES", "Each message goes to one receiver.")
-                for i in 0..s.entities.len() {
-                    let e = s.entities[i]
-                    if e.kind == .Queue && sb_core.entity_matches(e, s.entity_filter) {
-                        draw_entity_row(s, e, mut v, i, false)
-                    }
-                }
-            }
-
-            v.col("topics_sec", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                draw_section_header(mut v, "topics_hdr", "TOPICS & SUBSCRIPTIONS", "Every subscription gets its own copy. Click a subscription to see its messages.")
-                for i in 0..s.entities.len() {
-                    let e = s.entities[i]
-                    if e.kind == .Topic && s.shows_topic(e) {
-                        let t_name = e.name.clone()
-                        let topic_st = text_style(mut v, col_text_secondary(), font_medium(12.0))
-                        let open = s.shows_subscriptions(t_name)
-                        let toggle_st = v.style(ui.Style { hover_bg: .Some(col_card()), radius: 6.0, pad: ui.Insets.xy(8.0, 9.0) })
-                        v.row_ix(1000 + i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                            v.row("t_toggle", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: toggle_st }) { mut v =>
-                                v.on_click(.ToggleTopic { name: t_name.clone() })
-                                v.text("t_arrow", if open { "▾" } else { "▸" }, topic_st)
-                                v.text("t_lbl", t_name, topic_st)
-                            }
-                            v.button_styled("t_settings", "Settings", small_button_style(mut v, true), .EditEntity { path: e.path.clone() })
-                        }
-                        if !open { continue }
-                        for j in 0..s.entities.len() {
-                            let sub = s.entities[j]
-                            if sub.kind == .Subscription && sub.parent_topic == t_name && sb_core.entity_matches(sub, s.entity_filter) {
-                                draw_entity_row(s, sub, mut v, 2000 + j, true)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-priv fn draw_section_header(mut v: ui.View<Msg>, key: str, title: str, note: str) {
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 6.0 } }) { mut v =>
-        v.text("sh_title", title, text_style(mut v, col_text_secondary(), font_semibold(10.5)))
-        v.text("sh_note", note, text_style(mut v, col_text_muted(), font_regular(11.0)))
-    }
-}
-
-/// The badge with a number of messages, red for dead letters.
-priv fn draw_count(mut v: ui.View<Msg>, key: str, count: str, dead: bool) {
-    let box_st = v.style(ui.Style {
-        bg: .Some(if dead { col_red_soft() } else { col_card() })
-        border: .Some(if dead { col_red_border() } else { col_border_strong() })
-        border_w: 1.0
-        radius: 4.0
-        pad: ui.Insets.xy(5.0, 2.0)
-    })
-    v.row(key, ui.Box { w: .Hug, h: .Hug, style: box_st }) { mut v =>
-        v.text("count", count, text_style(mut v, if dead { col_red() } else { col_text_secondary() }, font_tabular(10.5)))
-    }
-}
-
-priv fn draw_entity_row(
-    s: AppState,
-    e: sb_core.EntityInfo,
-    mut v: ui.View<Msg>,
-    ix: u64,
-    indented: bool,
-) {
-    let selected = s.selected_entity == e.path
-    let left_pad = if indented { 28.0 } else { 8.0 }
-    let row_st = if selected {
-        v.style(ui.Style {
-            bg: .Some(col_card_selected())
-            border: .Some(col_blue_border())
-            border_w: 1.0
-            radius: 6.0
-            pad: ui.Insets { left: left_pad, right: 8.0, top: 9.0, bottom: 9.0 }
-        })
-    } else {
-        v.style(ui.Style {
-            hover_bg: .Some(col_card())
-            radius: 6.0
-            pad: ui.Insets { left: left_pad, right: 8.0, top: 9.0, bottom: 9.0 }
-        })
-    }
-    let name_st = text_style(
-        mut v,
-        if selected { col_text() } else { col_text_secondary() },
-        if selected { font_semibold(12.5) } else { font_regular(12.5) },
-    )
-    let sess_st = text_style(mut v, col_amber(), font_medium(9.5))
-    let path = e.path.clone()
-
-    v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: row_st }) { mut v =>
-        // First, as a click belongs to whatever was drawn last.
-        v.on_click(.SelectEntity { path })
-        v.text("e_name", e.name, name_st)
-        if e.requires_session {
-            v.text("e_sess", "S", sess_st)
-        }
-        v.spacer("e_sp", .Fill, .Hug)
-        if e.active_count > 0 {
-            draw_count(mut v, "e_act", "${e.active_count}", false)
-        }
-        if e.dlq_count > 0 {
-            draw_count(mut v, "e_dlq", "${e.dlq_count}", true)
-        }
-    }
-}
-
 priv fn draw_message_list(s: AppState, mut v: ui.View<Msg>) {
     let pane_st = v.style(ui.Style {
         bg: .Some(col_bg())
@@ -296,6 +163,7 @@ priv fn draw_message_list(s: AppState, mut v: ui.View<Msg>) {
 
     v.col("msg_pane", ui.Box { w: ui.Sizing.fixed(400.0), h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
         v.col("msg_hdr_grp", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            if s.has_several_namespaces() { v.text("ent_ns", namespace_name(s.namespace_label, s.config), text_style(mut v, col_blue(), font_medium(11.0))) }
             v.row("ent_title_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.text("ent_title", s.selected_entity, hdr_st)
                 v.spacer("ent_title_sp", .Fill, .Hug)
@@ -664,6 +532,21 @@ fn reveal_selected(mut scene: ui.Scene<Msg>, mut s: AppState) {
     if scene.eph.scroll_by(list_id, by, range.most, now) { scene.invalidate() }
 }
 
+/// Scrolls to the property that was just added, once it has been drawn.
+fn reveal_added_prop(mut scene: ui.Scene<Msg>, mut s: AppState) {
+    if !s.added_prop { return }
+    if s.modal != .Send || s.send_props.is_empty() {
+        s.added_prop = false
+        return
+    }
+    let list_id = ui.Id.root().child("root").child("send_backdrop").child("send_card").child("sm_props")
+    if scene.rect_of(list_id.index(s.send_props.len() - 1)) is .None { return }
+    s.added_prop = false
+    let .Some(range) = scene.scroll_range_of(list_id) else { return }
+    let now = scene.now_ns
+    if scene.eph.scroll_by(list_id, range.most, range.most, now) { scene.invalidate() }
+}
+
 priv fn draw_welcome_modal(mut v: ui.View<Msg>) {
     let (backdrop_st, card_st) = dialog_styles(mut v)
     let title_st = text_style(mut v, col_text(), font_bold(18.0))
@@ -706,6 +589,9 @@ priv fn draw_connect_modal(s: AppState, mut v: ui.View<Msg>) {
         v.col("conn_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             v.text("cm_title", "Connect to Azure Service Bus", title_st)
             v.text("cm_sub", "Paste a connection string, or enter a namespace address to use your az login.", sub_st)
+            if s.config.mode != .Demo || s.has_several_namespaces() {
+                v.text("cm_beside", "It opens next to the namespaces you already have open.", sub_st)
+            }
             if !s.saved_names.is_empty() { draw_saved_connections(s, mut v) }
             v.field(
                 "cm_input",
@@ -805,6 +691,7 @@ priv fn draw_replay_id_modal(s: AppState, mut v: ui.View<Msg>) {
         close_on_escape(mut v)
         v.col("rid_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             v.text("rid_title", "Replay message #${s.replay_source_seq} with a new message ID?", title_st)
+            draw_where(s, mut v)
             v.col("rid_warn", ui.Box { w: .Fill, h: .Hug, style: warning_box_style(mut v) }) { mut v =>
                 v.text("rid_warn_txt", s.repeated_id_warning(), text_style(mut v, col_amber(), font_regular(12.0)))
             }
@@ -845,6 +732,7 @@ priv fn draw_replay_group_modal(s: AppState, mut v: ui.View<Msg>) {
         close_on_escape(mut v)
         v.col("rgr_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             v.text("rgr_title", "Replay $what to ${s.group.target}?", title_st)
+            draw_where(s, mut v)
             v.text("rgr_reason", "Reason: ${sb_core.message_preview(s.group.label, 70)}", sub_st)
             if !notes.is_empty() {
                 v.col("rgr_warn", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>
@@ -887,6 +775,7 @@ priv fn draw_purge_modal(s: AppState, mut v: ui.View<Msg>) {
         close_on_escape(mut v)
         v.col("prg_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             v.text("prg_title", "Permanently delete all dead letters of ${s.purge.entity}?", title_st)
+            draw_where(s, mut v)
             v.col("prg_warn", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>
                 v.text("prg_warn_all", "This includes messages that are not loaded or are hidden by the filter, and any that arrive meanwhile.", warn_st)
                 v.text("prg_warn_undo", "It cannot be undone. Export the messages first if you may need them.", warn_st)
@@ -926,6 +815,7 @@ priv fn draw_entity_modal(s: AppState, mut v: ui.View<Msg>) {
         close_on_escape(mut v)
         v.col("ent_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             v.text("ef_title", if f.is_new() { "New Entity" } else { "Settings of ${f.path}" }, title_st)
+            draw_where(s, mut v)
             if f.is_new() {
                 v.row("ef_kinds", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                     v.button_styled("ef_queue", "Queue", kind_style(mut v, f.kind == .Queue), .SetEntityKind { kind: .Queue })
@@ -1027,6 +917,7 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
         close_on_escape(mut v)
         v.col("send_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 10.0, style: card_st }) { mut v =>
             v.text("sm_title", title, title_st)
+            draw_where(s, mut v)
 
             v.text("sm_el", "Target Entity Path", lbl_st)
             v.field("sm_ent", "orders", s.send_entity, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_entity) }, { move text => Msg.SetSendEntity { text } })
@@ -1060,6 +951,8 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
 
+            draw_send_props(s, mut v)
+
             if s.send_mode == .New {
                 v.text("sm_atl", "Deliver At", lbl_st)
                 v.field("sm_at", "now, or 30m, 2h, 1d, 2026-12-31T08:00:00Z", s.send_at, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_at) }, { move text => Msg.SetSendAt { text } })
@@ -1072,10 +965,50 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
                 v.field("sm_body", "JSON payload", s.send_body, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(38.0), style: input_style(mut v, s.send_body) }, { move text => Msg.SetSendBody { text } })
             }
 
+            if !s.send_error.is_empty() { v.text("sm_error", s.send_error, text_style(mut v, col_red(), font_regular(12.0))) }
             v.row("sm_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.spacer("sm_sp", .Fill, .Hug)
                 v.button_styled("sm_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
                 v.button_styled("sm_submit", submit_label, btn_primary_style(mut v, s.can_write()), .SubmitSend)
+            }
+        }
+    }
+}
+
+/// Rows that fit in the dialog before they scroll.
+const PROP_ROWS: u64 = 2
+const PROP_ROW_H: f32 = 30.0
+
+priv fn draw_send_props(s: AppState, mut v: ui.View<Msg>) {
+    v.row("sm_props_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text("sm_props_l", "Custom Properties", text_style(mut v, col_text_secondary(), font_medium(11.5)))
+        if s.send_mode != .New { v.text("sm_props_kept", "The original's are kept. Add one to change it.", text_style(mut v, col_text_muted(), font_regular(11.5))) }
+        v.spacer("sm_props_sp", .Fill, .Hug)
+        v.button_styled("sm_prop_add", "+ Add", small_button_style(mut v, true), .EditProps { edit: .Add })
+    }
+    if s.send_props.is_empty() { return }
+    let gap: f32 = 6.0
+    let height: ui.Sizing = if s.send_props.len() > PROP_ROWS { ui.Sizing.fixed(PROP_ROWS.to_f32() * (PROP_ROW_H + gap) + PROP_ROW_H / 2.0) } else { .Hug }
+    v.scroll("sm_props", ui.Box { w: .Fill, h: height, gap }) { mut v =>
+        for i in 0..s.send_props.len() {
+            let p = s.send_props[i]
+            let kind = match p.kind {
+                .Text => "Text"
+                .Number => "Number"
+                .Bool => "True/False"
+            }
+            let hint = match p.kind {
+                .Text => "value"
+                .Number => "500"
+                .Bool => "true or false"
+            }
+            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.field("p_name", "name", p.name, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(PROP_ROW_H), style: input_style(mut v, p.name) }, { move text => Msg.EditProps { edit: .Name { ix: i, text } } })
+                v.row("p_kind_box", ui.Box { w: ui.Sizing.fixed(76.0), h: .Hug, justify: .Center }) { mut v =>
+                    v.button_styled("p_kind", kind, small_button_style(mut v, true), .EditProps { edit: .NextKind { ix: i } })
+                }
+                v.field("p_value", hint, p.value, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(PROP_ROW_H), style: input_style(mut v, p.value) }, { move text => Msg.EditProps { edit: .Value { ix: i, text } } })
+                v.button_styled("p_del", "✕", small_button_style(mut v, true), .EditProps { edit: .Remove { ix: i } })
             }
         }
     }

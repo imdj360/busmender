@@ -148,6 +148,8 @@ pub struct MessageDraft {
     body: str = ""
     /// Changes only: keep the original body instead of `body`.
     keep_body: bool = false
+    /// Custom properties. A change keeps the original's others.
+    props: Vec<DraftProp> = []
 }
 
 /// Active backend connection mode.
@@ -266,6 +268,7 @@ pub enum SbError {
     Refused { detail: str }
     InvalidTime { reason: str }
     InvalidRule { reason: str }
+    InvalidProperty { reason: str }
     /// The messages asked for take up more memory than a single read may.
     TooLarge { mebibytes: u64 }
     Transport { detail: str }
@@ -283,6 +286,7 @@ pub fn error_text(e: sb_core.SbError) -> str {
         .AuthFailed { detail } => "access denied: $detail"
         .InvalidTime { reason } => "cannot schedule the message: $reason"
         .InvalidRule { reason } => "invalid filter: $reason"
+        .InvalidProperty { reason } => "invalid property: $reason"
         .Refused { detail } => "Service Bus refused: $detail"
         .TooLarge { mebibytes } => "these messages take up $mebibytes MiB, more than can be read at once"
         .Transport { detail } => "connection failed: $detail"

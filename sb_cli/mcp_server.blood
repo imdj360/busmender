@@ -47,6 +47,7 @@ struct SendArgs {
     correlation_id: Option<str> = .None
     session_id: Option<str> = .None
     content_type: Option<str> = .None
+    properties: Option<Vec<str>> = .None
     send_at: Option<str> = .None
 }
 
@@ -108,6 +109,7 @@ priv fn change_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
                 "correlation_id":{"type":"string"},
                 "session_id":{"type":"string","description":"Needed when the queue requires sessions"},
                 "content_type":{"type":"string","description":"Default application/json"},
+                "properties":{"type":"array","items":{"type":"string"},"description":"Custom properties, each as name=value for text, name:number=5 or name:bool=true"},
                 "send_at":{"type":"string","description":"Deliver it later: a delay such as 30m, 2h or 1d, or a time such as 2026-12-31T08:00:00Z"}
             },"required":["body"],"additionalProperties":false}"#,
         )?,
@@ -162,6 +164,11 @@ priv fn change_of(call: mcp.Tool.Call) -> Option<Command> fails { UsageError } {
         }
         "send_message" => {
             let a = call.decode<SendArgs>() catch { e => fail bad_arguments(e) }
+            let props = try {
+                let read: Vec<sb_core.DraftProp> = []
+                for text in a.properties ?? [] { read.push(sb_core.parse_prop(text)?) }
+                sb_core.check_props(read)?
+            } catch { e => fail UsageError { detail: sb_core.error_text(e) } }
             .Some(.Send {
                 entity: a.entity ?? ""
                 draft: sb_core.MessageDraft {
@@ -170,6 +177,7 @@ priv fn change_of(call: mcp.Tool.Call) -> Option<Command> fails { UsageError } {
                     session_id: a.session_id ?? ""
                     content_type: a.content_type ?? "application/json"
                     body: a.body.clone()
+                    props
                 }
                 at: a.send_at.clone()
             })

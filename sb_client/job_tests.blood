@@ -47,3 +47,10 @@ test "a failed read is explained in words" {
         assert !result.error.contains("SbError")
     }
 }
+
+test "a listing alone reads no messages" {
+    provide { sb_core.MemRead(sb_core.MemStore.seeded()) } {
+        let r = run_read(ReadRequest { id: 1, namespace_id: 0, config: sb_core.ConnectionConfig.demo(), entity: "", sub_queue: .DeadLetter, list_entities: true, keep_status: true, wanted: 0 })
+        assert r.entities is .Some(_) && r.messages.is_empty() && r.error == ""
+    }
+}

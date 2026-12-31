@@ -16,6 +16,7 @@ fn draw_rules_modal(s: AppState, mut v: ui.View<Msg>) {
                 draw_rule_form(s, form, mut v)
             } else {
                 v.text("rul_title", "Filters of ${d.path}", title_st)
+                draw_where(s, mut v)
                 v.text("rul_sub", "A message of the topic arrives here when at least one filter matches it.", note_st)
                 if d.loading {
                     if d.error.is_empty() { v.text("rul_loading", "Reading the filters...", note_st) }
@@ -112,6 +113,7 @@ fn draw_delete_modal(s: AppState, mut v: ui.View<Msg>) {
         close_on_escape(mut v)
         v.col("del_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             v.text("del_title", "Permanently delete ${d.path}?", text_style(mut v, col_text(), font_bold(15.0)))
+            draw_where(s, mut v)
             v.col("del_warn", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>
                 v.text("del_what", "This also deletes ${s.deleted_with(d.path)}, as last counted, and anything that arrived since.", warn_st)
                 v.text("del_undo", "It cannot be undone. Programs that use it will start to fail.", warn_st)

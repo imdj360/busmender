@@ -82,7 +82,7 @@ fn AppState.submit_connection(mut s: AppState) {
     }
     s.conn_error = ""
     if name.is_empty() {
-        s.connect_to(cfg)
+        s.connect_to(cfg, "")
         return
     }
     if name.len() > MAX_NAME {
@@ -108,7 +108,7 @@ priv fn AppState.finish_save(mut s: AppState, name: str, secret: str, error: str
     let names = s.saved_names.clone()
     names.push(name.clone())
     s.set_saved_names(names)
-    if wanted { s.connect_with(secret) }
+    if wanted { s.connect_with(name, secret) }
 }
 
 priv fn AppState.finish_open(mut s: AppState, name: str, secret: str, error: str) {
@@ -118,27 +118,24 @@ priv fn AppState.finish_open(mut s: AppState, name: str, secret: str, error: str
         s.conn_error = "Could not open $name: $error"
         return
     }
-    s.connect_with(secret)
+    s.connect_with(name, secret)
 }
 
-priv fn AppState.connect_with(mut s: AppState, raw: str) {
+priv fn AppState.connect_with(mut s: AppState, name: str, raw: str) {
     let cfg = sb_core.parse_connection_string(raw) catch {
         e => {
             s.conn_error = sb_core.error_text(e)
             return
         }
     }
-    s.connect_to(cfg)
+    s.connect_to(cfg, name)
 }
 
-priv fn AppState.connect_to(mut s: AppState, cfg: sb_core.ConnectionConfig) {
-    s.config = cfg.clone()
+priv fn AppState.connect_to(mut s: AppState, cfg: sb_core.ConnectionConfig, name: str) {
     s.conn_input = ""
     s.conn_name = ""
     // Safety-first: default to Read-Only Mode whenever connecting to Azure Cloud.
-    s.read_only = (s.config.mode == .AzureCloud)
-    s.selected_entity = s.config.entity_path.clone()
-    s.leave_namespace()
+    s.open_namespace(cfg, name, cfg.mode == .AzureCloud)
     s.modal = .None
     s.pending_read = .Refresh
     s.status_text = "Connecting to ${s.config.display_target()}..."

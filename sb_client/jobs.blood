@@ -41,6 +41,7 @@ pub struct ReadRequest {
     recount: Vec<str> = []
     /// Where to start; 0 is the head of the queue.
     from_seq: u64 = 0
+    /// 0 reads no messages.
     wanted: u32 = PEEK_LIMIT
 }
 
@@ -185,7 +186,7 @@ fn run_read(request: ReadRequest) -> ReadResult needs { sb_core.ServiceBusRead }
         if out.entity.is_empty() { out.entity = first_with_messages(listed) }
         out.entities = .Some(listed)
     }
-    if out.entity.is_empty() { return out }
+    if out.entity.is_empty() || request.wanted == 0 { return out }
     out.messages = sb_core.ServiceBusRead.peek(out.entity, request.sub_queue, request.from_seq, request.wanted) catch {
         e => {
             out.error = "Could not peek ${out.entity}: ${sb_core.error_text(e)}"

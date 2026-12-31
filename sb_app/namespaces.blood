@@ -1,0 +1,296 @@
+namespace sb_app
+
+/// An open namespace that is not in use. The one in use lives in `AppState` itself, so that every
+/// read and change goes to the namespace on screen unless it says otherwise.
+pub struct Namespace {
+    id: u64
+    config: sb_core.ConnectionConfig
+    /// The name of the saved connection, if it came from one.
+    label: str = ""
+    entities: Vec<sb_core.EntityInfo> = []
+    closed_topics: Vec<str> = []
+    selected_entity: str = ""
+    read_only: bool = true
+    last_listing_id: u64 = 0
+    /// Why its entities could not be listed.
+    error: str = ""
+}
+
+/// A click on something that belongs to a namespace.
+pub enum NamespaceAct {
+    Select { path: str }
+    Settings { path: str }
+    ToggleTopic { name: str }
+    Fold
+    Close
+}
+
+const AZURE_DOMAIN: str = ".servicebus.windows.net"
+
+/// What to call a namespace in the list.
+pub fn namespace_name(label: str, cfg: sb_core.ConnectionConfig) -> str {
+    if !label.is_empty() { return label.clone() }
+    if cfg.mode == .Demo { return "Sample data" }
+    let short = cfg.display_target().replace(AZURE_DOMAIN, "")
+    if cfg.entity_path.is_empty() { short } else { "$short/${cfg.entity_path}" }
+}
+
+/// Whether both lead to the same place, even if they sign in differently.
+priv fn is_same_place(a: sb_core.ConnectionConfig, b: sb_core.ConnectionConfig) -> bool {
+    a.mode == b.mode && std.text.eq_ignore_ascii_case(a.display_target(), b.display_target()) && std.text.eq_ignore_ascii_case(a.entity_path, b.entity_path)
+}
+
+pub fn AppState.has_several_namespaces(s: AppState) -> bool { !s.parked.is_empty() }
+
+pub fn AppState.is_folded(s: AppState, id: u64) -> bool { s.entity_filter.trim().is_empty() && s.folded.contains(id) }
+
+/// Names the namespace that a dialog acts on. Empty while only one is open.
+pub fn AppState.where_note(s: AppState) -> str {
+    if s.has_several_namespaces() { "In ${namespace_name(s.namespace_label, s.config)}  •  ${s.config.display_target()}" } else { "" }
+}
+
+/// Opens a namespace next to the others. It replaces the same one, and sample data makes way for
+/// anything real.
+fn AppState.open_namespace(mut s: AppState, cfg: sb_core.ConnectionConfig, label: str, read_only: bool) {
+    s.stop_connecting()
+    let kept: Vec<Namespace> = []
+    for n in s.parked {
+        if makes_way(n.config, cfg) { s.stop_changes_in(n.config) } else { kept.push(n.clone()) }
+    }
+    s.parked = kept
+    if makes_way(s.config, cfg) { s.stop_changes_in(s.config.clone()) } else { s.park() }
+    s.last_namespace_id += 1
+    s.use_namespace(Namespace { id: s.last_namespace_id, config: cfg.clone(), label: label.clone(), selected_entity: cfg.entity_path.clone(), read_only })
+}
+
+priv fn makes_way(old: sb_core.ConnectionConfig, new: sb_core.ConnectionConfig) -> bool {
+    is_same_place(old, new) || (old.mode == .Demo && new.mode != .Demo)
+}
+
+/// Puts the namespace in use back in the list.
+priv fn AppState.park(mut s: AppState) {
+    let here = Namespace {
+        id: s.namespace_id
+        config: s.config.clone()
+        label: s.namespace_label.clone()
+        entities: std.mem.take(mut s.entities)
+        closed_topics: std.mem.take(mut s.closed_topics)
+        selected_entity: s.selected_entity.clone()
+        read_only: s.read_only
+        last_listing_id: s.last_listing_id
+        error: s.listing_error.clone()
+    }
+    if s.pending_read == .Refresh || !s.pending_recount.is_empty() { s.list_later(here.id) }
+    // Sorted by ID, so that a namespace keeps its place in the list.
+    let all: Vec<Namespace> = []
+    let placed = false
+    for n in s.parked {
+        if !placed && here.id < n.id {
+            all.push(here.clone())
+            placed = true
+        }
+        all.push(n.clone())
+    }
+    if !placed { all.push(here) }
+    s.parked = all
+}
+
+priv fn AppState.use_namespace(mut s: AppState, n: Namespace) {
+    s.leave_view()
+    s.collapsed_reasons = []
+    s.pending_read = .None
+    s.read_keeps_status = false
+    s.pending_recount = []
+    s.pending_settings = .None
+    s.pending_rules = .None
+    s.namespace_id = n.id
+    s.config = n.config.clone()
+    s.namespace_label = n.label.clone()
+    s.entities = n.entities.clone()
+    s.closed_topics = n.closed_topics.clone()
+    s.selected_entity = n.selected_entity.clone()
+    s.read_only = n.read_only
+    s.last_listing_id = n.last_listing_id
+    s.listing_error = n.error.clone()
+}
+
+/// Switches to an open namespace and shows the entity that was open in it.
+priv fn AppState.switch_to(mut s: AppState, id: u64) {
+    let .Some(n) = s.parked_with(id) else { return }
+    s.park()
+    s.drop_parked(id)
+    s.use_namespace(n)
+    s.status_is_error = false
+    if s.config.mode == .Demo {
+        s.reload_demo_entities()
+        let _ = s.open_filled_tab()
+        s.reload_demo_messages()
+        s.status_text = DEMO_NOTE
+        return
+    }
+    let _ = s.open_filled_tab()
+    s.request_read(if s.entities.is_empty() || s.selected_entity.is_empty() { .Refresh } else { .Peek })
+    s.status_text = "Opening ${namespace_name(s.namespace_label, s.config)}…"
+}
+
+priv fn AppState.parked_with(s: AppState, id: u64) -> Option<Namespace> {
+    for n in s.parked { if n.id == id { return .Some(n.clone()) } }
+    .None
+}
+
+priv fn AppState.drop_parked(mut s: AppState, id: u64) {
+    let kept: Vec<Namespace> = []
+    for n in s.parked { if n.id != id { kept.push(n.clone()) } }
+    s.parked = kept
+}
+
+priv fn AppState.close_namespace(mut s: AppState, id: u64) {
+    if s.parked.is_empty() { return }
+    if id == s.namespace_id {
+        s.stop_changes_in(s.config.clone())
+        s.switch_to(s.neighbour())
+    } else if s.parked_with(id) is .Some(n) {
+        s.stop_changes_in(n.config)
+    }
+    s.drop_parked(id)
+}
+
+/// The namespace below the one in use, or the last one.
+priv fn AppState.neighbour(s: AppState) -> u64 {
+    for n in s.parked { if n.id > s.namespace_id { return n.id } }
+    s.parked[s.parked.len() - 1].id
+}
+
+fn AppState.act_in(mut s: AppState, id: u64, move act: NamespaceAct) {
+    match move act {
+        .Select { path } => {
+            if id != s.namespace_id { s.switch_to(id) }
+            if id == s.namespace_id { s.select_entity(path) }
+        }
+        .Settings { path } => {
+            if id != s.namespace_id { s.switch_to(id) }
+            if id == s.namespace_id { s.edit_entity(path) }
+        }
+        .ToggleTopic { name } => {
+            if id == s.namespace_id {
+                s.closed_topics = toggled(s.closed_topics, name)
+                return
+            }
+            for n in mut s.parked { if n.id == id { n.closed_topics = toggled(n.closed_topics, name) } }
+        }
+        .Fold => {
+            let kept: Vec<u64> = []
+            for f in s.folded { if f != id { kept.push(f) } }
+            if kept.len() == s.folded.len() { kept.push(id) }
+            s.folded = kept
+        }
+        .Close => { s.close_namespace(id) }
+    }
+}
+
+/// `names` without `name`, or with it when it was missing.
+fn toggled(names: Vec<str>, name: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    for n in names { if n != name { kept.push(n.clone()) } }
+    if kept.len() == names.len() { kept.push(name.clone()) }
+    kept
+}
+
+/// Stops a group replay or purge that runs in the namespace of `cfg`.
+fn AppState.stop_changes_in(mut s: AppState, cfg: sb_core.ConnectionConfig) {
+    if s.group.running && s.group.config == cfg { s.stop_group() }
+    if s.purge.running && s.purge.config == cfg { s.stop_purge() }
+}
+
+priv fn AppState.list_later(mut s: AppState, id: u64) {
+    if !s.pending_listings.contains(id) { s.pending_listings.push(id) }
+}
+
+/// Reads the entities and counts of a namespace that is not in use again.
+fn AppState.list_parked(mut s: AppState, cfg: sb_core.ConnectionConfig) {
+    let ids: Vec<u64> = []
+    for n in s.parked { if n.config == cfg { ids.push(n.id) } }
+    for id in ids { s.list_later(id) }
+}
+
+fn AppState.list_all_parked(mut s: AppState) {
+    let ids: Vec<u64> = []
+    for n in s.parked { if n.config.mode != .Demo { ids.push(n.id) } }
+    for id in ids { s.list_later(id) }
+}
+
+/// The next namespace to list that is not in use, or `.None`.
+fn AppState.take_listing(mut s: AppState) -> Option<sb_client.LiveJob> {
+    if s.listings_running >= MAX_LISTINGS { return .None }
+    let waiting = std.mem.take(mut s.pending_listings)
+    let next: Option<Namespace> = .None
+    for id in waiting {
+        if next is .Some(_) {
+            s.pending_listings.push(id)
+        } else {
+            // It may have been closed or opened since.
+            next = s.parked_with(id)
+        }
+    }
+    let .Some(n) = next else { return .None }
+    s.last_read_id += 1
+    s.listings_running += 1
+    .Some(.Read { request: sb_client.ReadRequest {
+        id: s.last_read_id
+        namespace_id: n.id
+        config: n.config.clone()
+        entity: n.selected_entity.clone()
+        sub_queue: .Active
+        list_entities: true
+        keep_status: true
+        wanted: 0
+    } })
+}
+
+/// Keeps the entities and counts of `r` for the namespace that it is about.
+fn AppState.apply_listing(mut s: AppState, r: sb_client.ReadResult) {
+    let has_news = r.entities.is_some() || !r.counts.is_empty()
+    let failed = r.request.list_entities && r.entities.is_none()
+    if r.request.namespace_id == s.namespace_id {
+        if r.request.id <= s.last_listing_id { return }
+        if failed { s.listing_error = r.error.clone() }
+        if !has_news { return }
+        s.last_listing_id = r.request.id
+        if r.entities is .Some(list) {
+            s.entities = list.clone()
+            s.listing_error = ""
+        }
+        set_counts(mut s.entities, r.counts)
+        return
+    }
+    for n in mut s.parked {
+        if n.id != r.request.namespace_id || r.request.id <= n.last_listing_id { continue }
+        if failed { n.error = r.error.clone() }
+        if !has_news { continue }
+        n.last_listing_id = r.request.id
+        if r.entities is .Some(list) {
+            n.entities = list.clone()
+            n.error = ""
+        }
+        set_counts(mut n.entities, r.counts)
+    }
+}
+
+priv fn set_counts(mut entities: Vec<sb_core.EntityInfo>, counts: Vec<sb_client.EntityRecount>) {
+    for c in counts {
+        for e in mut entities {
+            if e.path != c.path { continue }
+            e.active_count = c.counts.active
+            e.dlq_count = c.counts.dead_letter
+            e.scheduled_count = c.counts.scheduled
+        }
+    }
+}
+
+/// Says which namespace the status text is about when that is not the one in use.
+fn AppState.name_status(mut s: AppState, cfg: sb_core.ConnectionConfig) {
+    if cfg == s.config { return }
+    let name = namespace_name("", cfg)
+    for n in s.parked { if n.config == cfg { name = namespace_name(n.label, cfg) } }
+    s.status_text = "$name: ${s.status_text}"
+}

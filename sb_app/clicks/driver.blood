@@ -14,14 +14,14 @@ struct Drive {
 
 fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 
-/// Lets `azure.py` do its part, and waits until it is done.
+/// Lets `run.py` do its part, and waits until it is done.
 fn ask(what: str) needs { std.sys.Stdio } {
     say("ASK $what")
     let answer = std.bytes.Bytes.with_capacity(16)
     try {
         let _ = std.sys.Stdio.read_in(mut answer)?
     } catch {
-        std.sys.IoError { kind, .. } => say("  no answer from azure.py: $kind")
+        std.sys.IoError { kind, .. } => say("  no answer from run.py: $kind")
     }
 }
 
@@ -105,7 +105,7 @@ fn settle(mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std
 }
 
 fn is_busy(s: sb_app.AppState) -> bool {
-    s.is_loading() || s.write_running || s.group.running || s.purge.running || s.deletion.running
+    s.is_loading() || s.is_working() || !s.pending_listings.is_empty() || s.group.running || s.purge.running || s.deletion.running
         || s.entity_form.saving || s.rules.loading || s.rules.saving || s.pending_settings is .Some(_)
         || s.pending_write is .Some(_) || s.pending_change is .Some(_) || s.pending_purge is .Some(_)
         || s.vault_running || !s.vault_queue.is_empty()

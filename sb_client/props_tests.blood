@@ -1,0 +1,78 @@
+namespace sb_client
+
+fn typed_props() -> Vec<sb_core.DraftProp> {
+    [
+        sb_core.DraftProp { name: "tenant", value: "globex, \"x\" = é" },
+        sb_core.DraftProp { name: "retries", value: "-9007199254740993", kind: .Number },
+        sb_core.DraftProp { name: "rate", value: "1.25", kind: .Number },
+        sb_core.DraftProp { name: "paid", value: "true", kind: .Bool },
+        sb_core.DraftProp { name: "none", value: "" },
+    ]
+}
+
+fn has_typed_props(copy: str) -> bool {
+    for part in ["property:tenant=string:globex, \"x\" = é\n", "property:retries=long:-9007199254740993\n", "property:rate=double:1.25\n", "property:paid=bool:1\n", "property:none=string:\n"] {
+        if copy.split(part).len() != 2 { return false }
+    }
+    true
+}
+
+test "a sent message has its properties with their types" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        amqp_send(broker_config(b), "orders", sb_core.MessageDraft { body: "x", props: typed_props() }, "", 3_000u32)?
+        b.wait_idle()
+        assert has_typed_props(b.copied_message())
+    }
+}
+
+test "a scheduled message has its properties" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let _ = schedule(b, sb_core.MessageDraft { body: "x", props: typed_props() })?
+        assert has_typed_props(b.copied_message())
+    }
+}
+
+test "a changed copy gets the new properties and keeps the others" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 1 })
+        defer b.stop()
+        resend(b, 1, sb_core.MessageDraft { keep_body: true, content_type: "", props: typed_props() })?
+        b.wait_idle()
+        let copy = b.copied_message()
+        assert has_typed_props(copy)
+        assert copy.contains("property:isVip=bool:1\n")
+        assert !copy.contains("acme") && !copy.contains("uint:7")
+    }
+}
+
+test "an edited replay gets the new properties and keeps the others" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let edited = sb_core.MessageDraft { keep_body: true, content_type: "", props: typed_props() }
+        amqp_replay_dlq(broker_config(b), "orders", "orders", 1, .Some(edited), "", "", 3_000u32)?
+        b.wait_idle()
+        let copy = b.copied_message()
+        assert has_typed_props(copy)
+        assert copy.contains("property:isVip=bool:1\n") && !copy.contains("DeadLetter")
+        assert b.dlq_remaining() == 0
+    }
+}
+
+test "many large properties fit in a copy" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 1 })
+        defer b.stop()
+        let props: Vec<sb_core.DraftProp> = []
+        let long = "0123456789"
+        while long.len() < 500 { long = "$long$long" }
+        for i in 0..60u64 { props.push(sb_core.DraftProp { name: "p$i", value: long.clone() }) }
+        resend(b, 1, sb_core.MessageDraft { keep_body: true, content_type: "", props })?
+        b.wait_idle()
+        assert b.copies() == 1
+    }
+}

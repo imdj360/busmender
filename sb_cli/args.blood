@@ -171,6 +171,10 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             "--correlation-id" => { draft.correlation_id = value_of(args, a, inline, mut i)? }
             "--session" => { draft.session_id = value_of(args, a, inline, mut i)? }
             "--content-type" => { draft.content_type = value_of(args, a, inline, mut i)? }
+            "--property" => {
+                let typed = value_of(args, a, inline, mut i)?
+                draft.props.push(sb_core.parse_prop(typed) catch { e => fail UsageError { detail: "--property: ${sb_core.error_text(e)}" } })
+            }
             _ => fail UsageError { detail: "unknown option '$a'" }
         }
         given.push(a)
@@ -219,7 +223,8 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
         }
         "send" => {
             max_words = 2
-            for o in ["--body", "--at", "--id", "--correlation-id", "--session", "--content-type"] { options.push(o.clone()) }
+            for o in ["--body", "--at", "--id", "--correlation-id", "--session", "--content-type", "--property"] { options.push(o.clone()) }
+            let _ = sb_core.check_props(draft.props) catch { e => fail UsageError { detail: "--property: ${sb_core.error_text(e)}" } }
             if !given.contains("--body") { fail UsageError { detail: "--body is missing; use '--body -' to read it from standard input" } }
             Command.Send { entity, draft, at }
         }

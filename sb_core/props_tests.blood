@@ -1,0 +1,42 @@
+namespace sb_core
+
+fn refused(text: str) -> str {
+    if (try parse_prop(text)) is .Err(e) { return error_text(e) }
+    ""
+}
+
+test "a property is text unless it says otherwise" {
+    assert parse_prop("tenant=acme")? == DraftProp { name: "tenant", value: "acme" }
+    assert parse_prop("query=a=b, c")? == DraftProp { name: "query", value: "a=b, c" }
+    assert parse_prop("count=5")?.kind == .Text
+    assert parse_prop("empty=")?.value == ""
+    assert parse_prop("ns:tenant=acme")?.name == "ns:tenant"
+}
+
+test "a property can be a number or true or false" {
+    assert parse_prop("amount:number=500")? == DraftProp { name: "amount", value: "500", kind: .Number }
+    assert parse_prop("rate:number= -1.5e3 ")? == DraftProp { name: "rate", value: "-1.5e3", kind: .Number }
+    assert parse_prop("paid:bool=TRUE")? == DraftProp { name: "paid", value: "true", kind: .Bool }
+    assert parse_prop("amount:text=5")? == DraftProp { name: "amount", value: "5" }
+}
+
+test "a property that cannot be sent is refused" {
+    for text in ["tenant", "=acme", ":number=5"] { assert !refused(text).is_empty() }
+    for value in ["", "abc", "1,5", "nan", "inf", "1e999", "--1", "0x10", "99999999999999999999"] { assert refused("n:number=$value").contains("is not a number") }
+    assert refused("paid:bool=yes").contains("true or false")
+}
+
+test "the same property cannot be set twice" {
+    let twice: Vec<DraftProp> = [DraftProp { name: "a", value: "1" }, DraftProp { name: "a", value: "2" }]
+    let out = try check_props(twice)
+    assert out is .Err(.InvalidProperty { .. })
+    assert check_props([DraftProp { name: " a ", value: " x " }])? == [DraftProp { name: "a", value: " x " }]
+}
+
+test "the demo keeps properties that are sent, and changes only the given ones of a copy" {
+    let store = MemStore.seeded()
+    let seq = store.send("orders", MessageDraft { body: "x", props: [DraftProp { name: "amount", value: "5", kind: .Number }] })?
+    for m in store.peek("orders", .Active, seq, 1)? { assert m.props == [MessageProp { key: "amount", value: "5" }] }
+    let copy = store.resend("orders", "orders", seq, MessageDraft { keep_body: true, props: [DraftProp { name: "amount", value: "6" }, DraftProp { name: "new", value: "y" }] })?
+    for m in store.peek("orders", .Active, copy, 1)? { assert m.props == [MessageProp { key: "amount", value: "6" }, MessageProp { key: "new", value: "y" }] }
+}

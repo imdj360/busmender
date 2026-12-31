@@ -1,0 +1,115 @@
+namespace sb_app
+
+fn send_dialog() -> AppState {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .OpenSendModal)
+    s
+}
+
+fn AppState.add_prop(mut s: AppState, name: str, value: str) {
+    let ix = s.send_props.len()
+    send_msg(mut s, .EditProps { edit: .Add })
+    send_msg(mut s, .EditProps { edit: .Name { ix, text: name.clone() } })
+    send_msg(mut s, .EditProps { edit: .Value { ix, text: value.clone() } })
+}
+
+test "a new message is sent with the properties that were typed" {
+    let s = send_dialog()
+    s.add_prop("tenant", "acme")
+    s.add_prop("amount", "500")
+    send_msg(mut s, .EditProps { edit: .NextKind { ix: 1 } })
+    s.add_prop("", "")
+    send_msg(mut s, .SubmitSend)
+    let w = s.take_write()
+    let .Some(d) = w.change else { assert false; return }
+    assert d.props == [sb_core.DraftProp { name: "tenant", value: "acme" }, sb_core.DraftProp { name: "amount", value: "500", kind: .Number }]
+}
+
+test "a property that cannot be sent keeps the dialog open and says why" {
+    let s = send_dialog()
+    s.add_prop("amount", "many")
+    send_msg(mut s, .EditProps { edit: .NextKind { ix: 0 } })
+    send_msg(mut s, .SubmitSend)
+    assert s.modal == .Send && s.pending_write is .None
+    assert s.send_error.contains("many is not a number")
+    send_msg(mut s, .EditProps { edit: .Value { ix: 0, text: "5" } })
+    assert s.send_error == ""
+    send_msg(mut s, .SubmitSend)
+    assert s.will_write(.Send)
+}
+
+test "a property can be removed, and the next message starts without any" {
+    let s = send_dialog()
+    s.add_prop("a", "1")
+    s.add_prop("b", "2")
+    send_msg(mut s, .EditProps { edit: .Remove { ix: 0 } })
+    assert s.send_props.len() == 1 && s.send_props[0].name == "b"
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .OpenSendModal)
+    assert s.send_props.is_empty()
+}
+
+test "an edited replay carries the changed properties" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .OpenEditResend)
+    s.add_prop("fixed", "yes")
+    send_msg(mut s, .SubmitSend)
+    let w = s.take_write()
+    let .Some(d) = w.change else { assert false; return }
+    assert w.kind == .Replay && d.props == [sb_core.DraftProp { name: "fixed", value: "yes" }]
+}
+
+test "a replay with only a new ID leaves the properties alone" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .OpenEditResend)
+    s.add_prop("left", "over")
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .SelectEntity { path: "orders" })
+    assert new_id_change("x").props.is_empty()
+}
+
+fn assert_send_dialog_fits(s: AppState, height: f32) {
+    let scene = ui.Scene.open<Msg>(4096, 960.0, height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let card = ui.Id.root().child("root").child("send_backdrop").child("send_card")
+    let .Some(r) = scene.rect_of(card) else { assert false; return }
+    assert r.y >= 0.0 && r.bottom() <= height
+    let .Some(buttons) = scene.rect_of(card.child("sm_btns")) else { assert false; return }
+    assert buttons.bottom() <= r.bottom()
+}
+
+test "the send dialog fits in the smallest window with many properties" {
+    let s = send_dialog()
+    s.parked = [Namespace { id: 9, config: sb_core.ConnectionConfig.demo() }]
+    for i in 0..30u64 { s.add_prop("p$i", "v") }
+    s.send_error = "Something went wrong"
+    assert_send_dialog_fits(s, 600.0)
+}
+
+test "a property that was just added is scrolled into view" {
+    let s = send_dialog()
+    for i in 0..9u64 { s.add_prop("p$i", "v") }
+    let scene = demo_scene(s)
+    reveal_added_prop(mut scene, mut s)
+    let list = ui.Id.root().child("root").child("send_backdrop").child("send_card").child("sm_props")
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let (.Some(box), .Some(row)) = (scene.rect_of(list), scene.rect_of(list.index(8))) else { assert false; return }
+    assert row.y >= box.y && row.bottom() <= box.bottom() + 1.0
+    assert !s.added_prop
+}
+
+test "the buttons of a property work" {
+    let s = send_dialog()
+    let card = ui.Id.root().child("root").child("send_backdrop").child("send_card")
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, card.child("sm_props_head").child("sm_prop_add"))
+    assert s.send_props.len() == 1
+    let row = card.child("sm_props").index(0)
+    let again = demo_scene(s)
+    click_corner(mut again, mut s, row.child("p_kind_box").child("p_kind"))
+    assert s.send_props[0].kind == .Number
+    click_corner(mut again, mut s, row.child("p_del"))
+    assert s.send_props.is_empty()
+}

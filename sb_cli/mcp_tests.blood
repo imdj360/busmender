@@ -148,10 +148,11 @@ test "an assistant can send, but not purge" {
             assert list.split("\"inputSchema\"").len() == 6
             assert list.split("\"readOnlyHint\":true").len() == 4 && list.split("\"destructiveHint\":true").len() == 3
             assert !list.contains("purge")
-            let sent = served_with_changes([tool_call(r#""name":"send_message","arguments":{"body":"hi","message_id":"m9"}"#)])?
+            let sent = served_with_changes([tool_call(r#""name":"send_message","arguments":{"body":"hi","message_id":"m9","properties":["tenant=acme","amount:number=5"]}"#)])?
             assert text_of(sent)?.contains("\"sent\": 1")
             b.wait_idle()
             assert b.copied_message().contains("id=m9\n") && b.copied_message().contains("body=hi\n")
+            assert b.copied_message().contains("property:tenant=string:acme\n") && b.copied_message().contains("property:amount=long:5\n")
             let answers = served_with_changes([
                 tool_call(r#""name":"purge","arguments":{}"#),
                 tool_call(r#""name":"replay_dead_letters","arguments":{"confirm":true}"#),

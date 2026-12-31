@@ -77,10 +77,11 @@ test "results from a previous namespace are ignored" {
     assert s.messages.len() > 0
 }
 
-test "switching to demo mode drops a read that has not started" {
+test "switching to demo mode reads no messages of the namespace that was left" {
     let s = live_state(1u16, "orders")
     send_msg(mut s, .Refresh)
     send_msg(mut s, .ConnectDemo)
+    assert s.take_read().wanted == 0
     assert s.take_live_job() is .None
 }
 
@@ -134,12 +135,13 @@ test "the result of a write stays visible while the list refreshes" {
     assert s.status_text.contains("Replayed message #1")
 }
 
-test "a write that finishes after switching to demo mode starts no live read" {
+test "a write that finishes after switching to demo mode only lists its own namespace" {
     let s = live_state(1u16, "orders")
     send_msg(mut s, .ReplaySelected)
     let w = s.take_write()
     send_msg(mut s, .ConnectDemo)
     s.finish_write(w, "")
+    assert s.take_read().wanted == 0
     assert s.take_live_job() is .None
     assert s.messages.len() > 0
 }

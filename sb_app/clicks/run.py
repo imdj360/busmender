@@ -3,7 +3,7 @@
 
     pip install azure-servicebus azure-identity
     az login
-    python3 sb_app/clicks/azure.py my-test-namespace.servicebus.windows.net
+    python3 sb_app/clicks/run.py my-test-namespace.servicebus.windows.net
 
 Your account needs the role "Azure Service Bus Data Owner". Use a namespace for tests, on the
 Standard tier or higher. Everything this creates is named clicks-* and is deleted at the end.
@@ -124,6 +124,10 @@ def props(m):
     return {text(k): text(v) for k, v in (m.application_properties or {}).items()}
 
 
+def typed(m):
+    return {k: (type(v), v) for k, v in props(m).items()}
+
+
 def ids(messages):
     return sorted(m.message_id for m in messages)
 
@@ -178,7 +182,9 @@ class Checks:
     def resent(self):
         m = {x.message_id: x for x in self.a.waiting(READ)}
         self.a.check(len(m) == 122 and body(m["m1"]) == b'{"n": 1}', "the originals are still there", sorted(m))
-        self.a.check(body(m["m1-copy"]) == b'{"fixed":true}' and kept(m["m1-copy"], 1), "the copy has the new body and keeps the rest", m["m1-copy"])
+        copy = m["m1-copy"]
+        got = body(copy), copy.subject, copy.correlation_id, typed(copy)
+        self.a.check(got == (b'{"fixed":true}', "OrderCreated", "c1", {"tenant": (str, "acme"), "amount": (int, 7), "checked": (bool, True)}), "the copy has the new body and properties and keeps the rest", got)
         self.a.check(body(m["m2-copy"]) == BINARY, "the binary copy has the same bytes", body(m["m2-copy"]))
 
     def replayed_edited(self):
@@ -236,6 +242,11 @@ class Checks:
         self.a.send(self.a.client.get_topic_sender(TOPIC), [
             make("match", "OrderCreated", tenant="globex"), make("other-tenant", "OrderCreated", tenant="acme"),
             make("other-subject", "Other", tenant="globex"), make("big", "x", amount=500), make("small", "x", amount=5)])
+
+    def sent_props(self):
+        got = {m.message_id: typed(m) for m in self.a.waiting(NEW)}
+        want = {"amount": (int, 500), "rate": (float, 1.5), "region": (str, "eu"), "urgent": (bool, True)}
+        self.a.check(got == {"sent-1": want, "sent-2": {}, "sent-3": {}}, "the custom properties arrived with their types", got)
 
     def dead_letter_two(self):
         self.a.fail(self.a.client.get_queue_receiver(NEW), 2)
