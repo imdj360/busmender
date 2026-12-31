@@ -45,7 +45,7 @@ const HELP: str = """
     replay, purge, move, cancel, delete and delete-filter only tell what they would do, until you add --yes:
       --seq <n,n,...>      replay: the dead letters with these sequence numbers
       --reason <text>      replay: those that failed for this reason, as 'reasons' prints it
-      --all                replay: all of them, up to the first 5000
+      --all                replay: all of them, up to the first 4000
       --first <number>     replay: only this many of them, to see first whether they fail again
       --active             purge: the active messages instead, but none that arrives later
       --seq <n,n,...>      purge: only the messages with these sequence numbers

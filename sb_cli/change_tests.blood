@@ -85,13 +85,13 @@ test "a replay that misses messages says so and fails" {
         provide { sb_core.MemRead(store_with(3, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
             let out = change("replay orders --seq 2,77 --yes")?
             assert out.text == "Replayed 1 of 2 dead letters to orders." && out.failed
-            assert out.note == "Not among the first 5000 dead letters: #77"
+            assert out.note == "Not among the first 4000 dead letters: #77"
             let none = change("replay orders --reason Nope --yes")?
             assert none.failed && none.note.contains("Nothing was changed")
             let none_json = change("replay orders --reason Nope --yes --json")?
             assert none_json.failed && none_json.text.contains("\"error\": \"No matching dead letters")
             let gone_json = change("replay orders --seq 3,77 --yes --json")?
-            assert gone_json.failed && gone_json.text.contains("\"error\": \"Not among the first 5000 dead letters: #77\"")
+            assert gone_json.failed && gone_json.text.contains("\"error\": \"Not among the first 4000 dead letters: #77\"")
             assert b.copies() == 2
         }
     }
@@ -170,7 +170,7 @@ test "missing and refused messages each keep their own reason" {
         defer b.stop()
         provide { sb_core.MemRead(store_with(2, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
             let out = change("replay orders --seq 1,2,99 --yes")?
-            assert out.note.contains("Not among the first 5000 dead letters: #99")
+            assert out.note.contains("Not among the first 4000 dead letters: #99")
             assert out.note.contains("Skipped #1, #2: ") && out.note.contains("The queue is full.")
             let json = change("replay orders --seq 1,2,99 --yes --json")?
             assert json.text.contains("The queue is full.") && json.text.contains("\"missing\": [\n    99\n  ]")
@@ -193,10 +193,10 @@ test "a preview has the same shape when nothing matches" {
         assert run_command(parse_args(["purge", "orders", "--json"])?, true)?.text.contains("\"more\": true")
         assert run_command(parse_args(["replay", "orders", "--all", "--json"])?, true)?.text.contains("\"more\": false")
     }
-    provide { sb_core.MemRead(store_with(5_001, .Off)) } {
+    provide { sb_core.MemRead(store_with(4_001, .Off)) } {
         let all = run_command(parse_args(["replay", "orders", "--all"])?, true)?
-        assert all.text.starts_with("Would replay 5000 dead letters")
-        assert all.text.contains("Only the first 5000 dead letters were looked at.")
+        assert all.text.starts_with("Would replay 4000 dead letters")
+        assert all.text.contains("Only the first 4000 dead letters were looked at.")
     }
 }
 

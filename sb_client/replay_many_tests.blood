@@ -88,13 +88,13 @@ test "a batch stops when an original cannot be removed" {
 
 test "a batch stops at a message that is out of reach" {
     provide { AmqpNative, sb_testbroker.MockBrokerNative } {
-        let b = sb_testbroker.Broker.start(.{ dlq_messages: 5_100 })
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 4_100 })
         defer b.stop()
-        let r = replay_many(b, [1, 5_050], false)?
+        let r = replay_many(b, [1, 4_050], false)?
         assert r.replayed == [1]
         assert r.refused.is_empty() && r.uncertain == 0
-        assert r.stopped.contains("#5050 is not among the first 5000 available dead-letter messages")
-        assert b.dlq_remaining() == 5_099
+        assert r.stopped.contains("#4050 is not among the first 4000 available dead-letter messages")
+        assert b.dlq_remaining() == 4_099
         assert b.dlq_locked() == 0
     }
 }

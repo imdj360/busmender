@@ -9,7 +9,7 @@ const MOVE_BATCH: u64 = 200
 /// Ends a purge of a queue whose consumer keeps adding dead letters.
 const PURGE_MAX_BATCHES: u64 = 1000
 /// Replay finds a dead letter only among this many at the head of the queue.
-const REPLAY_REACH: u64 = 5000
+const REPLAY_REACH: u64 = 4000
 /// Dead letters read at a time when planning a replay, as their bodies are not kept.
 const REPLAY_PAGE: u64 = 500
 /// Messages read to count them when the queue cannot tell how many it has.

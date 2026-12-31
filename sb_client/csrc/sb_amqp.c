@@ -1158,9 +1158,10 @@ static int sb_prepare_copy(pn_message_t *msg, const sb_override *ovr, bool keep_
 }
 
 // Every scanned message stays locked until the replay ends, so the scan must not cover a whole
-// large queue. Fewer waiting messages are scanned: a lock keeps them from the apps that should
-// receive them, and one that expires counts as a failed delivery.
-enum { SB_REPLAY_MAX_WINDOW = 50, SB_REPLAY_MAX_DEAD_SCAN = 5000, SB_REPLAY_MAX_WAITING_SCAN = 500 };
+// large queue. Service Bus hands out no more once 4,500 messages of a queue are locked. Fewer
+// waiting messages are scanned: a lock keeps them from the apps that should receive them, and one
+// that expires counts as a failed delivery.
+enum { SB_REPLAY_MAX_WINDOW = 50, SB_REPLAY_MAX_DEAD_SCAN = 4000, SB_REPLAY_MAX_WAITING_SCAN = 500 };
 
 typedef struct {
     uint64_t seq;
