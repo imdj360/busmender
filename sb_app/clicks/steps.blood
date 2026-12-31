@@ -18,6 +18,12 @@ const FULL: str = "clicks-full"
 const TOPIC: str = "clicks-topic"
 const TOPIC2: str = "clicks-topic2"
 const SUB: str = "clicks-topic/Subscriptions/s1"
+const TOOL: str = "clicks-tool"
+const TOOL_LIKE: str = "clicks-tool-like"
+const TOOL_FAILED: str = "clicks-tool-failed"
+const TOOL_FILE: str = "clicks-tool-file"
+const TOOL_SESSIONS: str = "clicks-tool-sessions"
+const TOOL_SUB: str = "clicks-tool-topic/Subscriptions/s1"
 
 const BAR: str = "app_root/toolbar"
 const SIDE: str = "app_root/main_body/sidebar"
@@ -32,6 +38,8 @@ const MOVE: str = "mv_backdrop/mv_card"
 const TRACE: str = "tr_backdrop/tr_card"
 const FORM: str = "ent_backdrop/ent_card"
 const RULES: str = "rul_backdrop/rul_card"
+const CARD: str = "ca_backdrop/ca_card"
+const POLICIES: str = "pol_backdrop/pol_card"
 
 /// The parts use different entities, so that `run.py` can run them at the same time.
 @derive(Copy, Eq)
@@ -40,6 +48,8 @@ enum Part {
     Entities
     /// Trial replays, moves and traces.
     Flows
+    /// Pausing, forwarding, importing, watching and other tools.
+    Tools
 }
 
 /// Returns how many checks failed.
@@ -70,6 +80,18 @@ fn click_through(mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), part
             try_first(mut d, mut s, turn)
             move_all(mut d, mut s, turn)
             delete_chosen(mut d, mut s, turn)
+        }
+        .Tools => {
+            connect_once(mut d, mut s, turn, host)
+            pause_and_forward(mut d, mut s, turn)
+            watch(mut d, mut s, turn)
+            compare(mut d, mut s)
+            cancel_all(mut d, mut s, turn)
+            import(mut d, mut s, turn, export_dir)
+            policies(mut d, mut s, turn)
+            try_filter(mut d, mut s, turn)
+            sessions(mut d, mut s, turn)
+            copy_across(mut d, mut s, turn)
         }
     }
     say("WINDOW ${d.passed} ok, ${d.failed} failed")

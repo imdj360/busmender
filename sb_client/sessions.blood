@@ -27,6 +27,7 @@ pub fn amqp_session_state(
     }
     if rc != 0 {
         let why = std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "the state could not be read"
+        if why.starts_with("the state may or may not") { fail sb_core.SbError.Transport { detail: without_tracking(why) } }
         fail sb_core.SbError.Refused { detail: if why.contains("cannot-be-locked") { "a receiver is using this session right now" } else { without_tracking(why) } }
     }
     if found == 0 { return .None }

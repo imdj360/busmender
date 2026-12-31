@@ -156,7 +156,7 @@ test "demo replay to a duplicate-detecting queue needs a new ID" {
     assert s.modal == .ReplayNewId
     send_msg(mut s, .ConfirmReplayNewId)
     let active = s.mem_store.peek("payments", .Active, 0, 50)?
-    assert active.len() == 2
-    assert active[1].message_id != "pay-87904"
-    assert active[1].body.contains("PAY-87904")
+    assert active.len() == 3
+    assert active[2].message_id != "pay-87904"
+    assert active[2].body.contains("PAY-87904")
 }

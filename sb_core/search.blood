@@ -85,8 +85,11 @@ fn search_conditions(q: str) -> Option<Vec<Condition>> {
         if q.byte(value_from) == '"' {
             from += 1
             to = from
-            while to < q.len() && q.byte(to) != '"' { to += 1 }
-            if to == q.len() || (to + 1 < q.len() && !is_space(q.byte(to + 1))) { return .None }
+            // Two quotes stand for one in the value.
+            while to < q.len() && (q.byte(to) != '"' || (to + 1 < q.len() && q.byte(to + 1) == '"')) {
+                to += if q.byte(to) == '"' { 2 } else { 1 }
+            }
+            if to >= q.len() || (to + 1 < q.len() && !is_space(q.byte(to + 1))) { return .None }
             at = to + 1
         } else {
             // `dGVzdA==` and `a<>1` are text that happens to hold an operator.
@@ -97,7 +100,8 @@ fn search_conditions(q: str) -> Option<Vec<Condition>> {
         }
         let name: view str = q[name_from..name_end]
         let value: view str = q[from..to]
-        conditions.push(search_condition(name.to_owned(), op, value.to_owned()))
+        let wanted = if from == value_from { value.to_owned() } else { value.to_owned().replace("\"\"", "\"") }
+        conditions.push(search_condition(name.to_owned(), op, wanted))
     }
     .Some(conditions)
 }

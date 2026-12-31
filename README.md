@@ -80,7 +80,7 @@ blood build sb_cli.main -o ./target/busmender
 ./target/busmender trace corr-checkout-88a1 --demo   # one correlation ID, in every queue and subscription
 ```
 
-It can also replay, purge, send, manage filters and delete entities. Whatever removes something only tells what it would do, until you add `--yes`:
+It can also replay, purge, send, and manage settings, filters and policies. Whatever removes something only tells what it would do, until you add `--yes`:
 
 ```sh
 ./target/busmender replay orders --reason BadJson          # says how many, and changes nothing
@@ -97,11 +97,22 @@ echo '{"id": 1}' | ./target/busmender send orders --body -
 
 ./target/busmender send orders --body hi --at 2h           # deliver it later; prints its number
 ./target/busmender cancel orders --seq 1001 --yes          # cancel it before then
+./target/busmender cancel orders --all --yes               # cancel everything scheduled on this queue
+./target/busmender send orders --template "New order"      # a template that the app saved
 
 ./target/busmender filters events/Subscriptions/billing
 ./target/busmender add-filter events/Subscriptions/billing --name big --sql "amount > 100"
 ./target/busmender delete-filter events/Subscriptions/billing --name '$Default' --yes
+./target/busmender try-filter events/Subscriptions/billing --sql "amount > 100"    # which messages would match
+
+./target/busmender change-settings orders --status paused --yes          # or active, no-sending, no-receiving
+./target/busmender change-settings orders --forward-to archive --yes     # or none
+./target/busmender create orders-2 --like orders           # another queue with the same settings
 ./target/busmender delete old-queue                        # says what is in it, and changes nothing
+
+./target/busmender sessions payments                       # which sessions have messages
+./target/busmender policies orders                         # names and rights, never a key
+./target/busmender log --max 20                            # what BusMender changed
 ```
 
 Like the app, `replay` gives copies a new message ID when the target may discard repeated ones, and it reaches the first 4,000 dead letters. When something was skipped or stopped early, `busmender` says why and exits with status 1.
@@ -118,7 +129,14 @@ claude mcp add busmender -- "$PWD/target/busmender" mcp --saved prod
 
 You choose the namespace when you add the server, and the assistant cannot switch to another one. It never sees the connection string. Run `./target/busmender list --saved prod` once before that and choose "Always Allow", or the server waits for your permission when the assistant starts it.
 
-Add `--allow-changes` after `mcp` to also let the assistant replay dead letters and send messages, now or later. A replay first tells what it would do, and the assistant is asked to show you that before it confirms. That is a request to the assistant, not a lock, so keep your client's own approval for these tools switched on. There is no tool to purge, to move messages, to cancel scheduled messages, or to change filters or entities.
+You decide what else it may do:
+
+| Option after `mcp` | The assistant can also |
+|---|---|
+| `--allow-changes` | replay dead letters, send messages now or later, and move messages to another queue |
+| `--allow-deletes` | do all that, delete up to 50 chosen messages at a time, and cancel scheduled ones |
+
+Replaying, moving, deleting and cancelling first tell what they would do, and the assistant is asked to show you that before it confirms. That is a request to the assistant, not a lock, so keep your client's own approval for these tools switched on. There is no tool to empty or delete a queue, to change settings or filters, or to see a key. Every change is in the log.
 
 **The assistant, and the company that runs it, will see the messages it reads.** Leave this off for namespaces with personal or confidential data. Messages can also contain text written to mislead an assistant. The server cannot change anything unless you allow it, but other tools you gave the assistant might.
 
@@ -128,6 +146,8 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 - **Open several namespaces** side by side in one list, and search them all at once. Each has its own Read-Only lock, and dialogs that change something name the namespace. A replay or purge goes on in its own namespace while you look at another.
 - **Peek** at active and dead-lettered messages without locking them, 50 at a time, and search them for text or for conditions such as `tenant=acme total>100`, on fields, properties and the JSON body.
 - **Trace** a correlation ID or message ID through all queues and subscriptions of a namespace, waiting and failed, oldest first. It searches the first 500 messages of each list, says where there are more, and can search further. Messages that a receiver finished are gone, so it cannot show those.
+- **Watch** a queue: new messages appear within seconds, without locking any.
+- **Compare** two messages side by side, field by field and line by line.
 - **Light or dark**, with columns that you can drag wider. The app remembers both, and opens the namespaces of last time again, read-only. `~/Library/Application Support/BusMender/settings.json` holds their names and addresses, never a key.
 - **Copy** a message ID, error, body or property with one click.
 - **Use the keyboard**: ↑ and ↓ move through the messages, ⌘F searches them, ⌘R refreshes, and Escape closes a dialog.
@@ -136,27 +156,32 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 - **Import** an exported file into a queue or topic, to replay a production failure in a test system or the emulator.
 - **Copy messages to another namespace**: the ones you tick, to a queue or topic of another open namespace. The originals stay where they are.
 - **Send** a message, including to queues that require a session ID, with a subject and custom properties that are text, numbers or true/false. The body box has room for many lines, and **Format JSON** puts one value on each line. The type matters: a filter such as `amount > 100` never matches a number sent as text.
-- **Schedule** a message for later, and cancel it before it is delivered. Azure does not list what is scheduled on a topic, so note the number you get there: it is the only way to cancel it.
+- **Schedule** a message for later, and cancel it before it is delivered, one by one or all of a queue. Azure does not list what is scheduled on a topic, so note the number you get there: it is the only way to cancel it.
+- **Templates**: save a message and send it again later, with a fresh ID or time filled in.
 - **Edit and resend** a copy of an active message. The original stays where it is.
 - **Replay** a dead letter, edited or unchanged. The original is removed only after the broker has accepted the copy.
 - **Replay a group**: all loaded dead letters with the same reason, in batches of 20. You can stop between batches. Refused messages are skipped and listed, and the replay stops if it is unclear whether a copy arrived.
-- **Move all messages** of a queue or subscription, waiting or failed, to another queue or topic of the same namespace. The order is kept, and each original is removed only after its copy has arrived.
+- **Move all messages** of a queue or subscription, waiting or failed, to another queue or topic of the same namespace. The order is kept, within each session too, and each original is removed only after its copy has arrived.
 - **Try a replay first**: replay five messages of a group, see how many were handled and how many failed again, and only then replay the rest.
 - **Delete chosen messages**: one, the ones you tick, or all with one reason, failed or waiting. To reach a message, the ones before it are locked for a moment. A failed message must be among the first 4,000, a waiting one among the first 500.
 - **Purge** a dead-letter queue. You type its name to confirm, and it cannot be undone. Messages are deleted in batches of 500 and counted once the broker confirms them, and you can stop between batches.
 - **Empty a live queue or subscription.** The dialog says how many messages are waiting, and no more than that are deleted, oldest first, so those that arrive later are normally kept. If another app receives at the same time, some of them can be deleted in place of the ones it took. Scheduled messages stay.
+- **Sessions**: see which ones have messages, read or clear the state of one, and empty or move a queue that requires them. Messages that a receiver deferred are marked and can be deleted.
 - **Create and edit** queues, topics and subscriptions: lock duration, expiry, maximum deliveries, sessions and duplicate detection. An edit changes only what you changed and keeps every other setting.
-- **Filter** what a subscription receives, with SQL or with exact values, and change matching messages with an SQL action. It warns you when a filter such as `$Default` still lets everything through. Filters that it could not write back completely, such as those with numbers as property values, are only shown.
+- **Pause** a queue, or stop only sending or receiving. **Forward** its messages, or only the failed ones, to another queue or topic. **Create another** one with the same settings.
+- **Access policies** of a queue or topic: add, delete, renew keys, and copy a connection string. Keys are never shown or logged.
+- **Filter** what a subscription receives, with SQL or with exact values, and change matching messages with an SQL action. It warns you when a filter such as `$Default` still lets everything through. Filters that it could not write back completely, such as those with numbers as property values, are only shown. **Try** a filter on the messages that are there before you save it.
+- **Log of changes**: what BusMender changed, where and when, from the window, the command line or an AI assistant. Never message bodies or keys.
 - **Delete** a queue, topic or subscription with everything in it. You type its name to confirm, and it cannot be undone.
 
 Replay has one trap that is easy to miss. A queue with duplicate detection accepts a message whose ID it has already seen, then silently drops it. Replaying with the original ID would then delete the dead letter and deliver nothing. BusMender asks for a new ID when the target has duplicate detection, or when it cannot tell. A group replay gives every copy a new ID in those cases.
 
 ## What isn't built yet
 
-- Editing forwarding or access rules
-- Emptying a live queue or subscription that requires sessions
+- Access policies of the whole namespace
+- Finding sessions that have a state but no messages
 - Removing a custom property or the subject from a copy
-- Creating or editing entities from the command line
+- Creating a queue from the command line without another one to copy the settings of
 - Replaying a message that is not among the first 4,000 dead letters
 - Microsoft Entra sign-in without the Azure CLI, and for Azure Government or Azure China
 - A window for Linux, saved connections on Linux, and anything for Windows
@@ -234,6 +259,14 @@ sb_app/          The app
   settings       What the app remembers between two starts
   connections    Opening, saving and deleting connections
   namespaces     The open namespaces, and switching between them
+  import, copy_across   Sending the messages of a file, and copying to another namespace
+  cancel_all     Cancelling everything that is scheduled
+  templates      Saved messages
+  changes        The log of changes
+  compare, watch Two messages side by side, and new messages as they arrive
+  try_filter     What a filter would match
+  policies       Access policies
+  sessions       Sessions and their states
   text_box       The editor for message bodies
   live           Hands work to the worker threads and applies the results
   views, sidebar, toolbar, message_table, inspector, theme   Drawing
@@ -252,7 +285,7 @@ Run `blood check`, `blood lint` and `blood test` before you send a change.
 
 ### Test the window on Azure
 
-One more test needs a real namespace. It clicks through the window, without showing it, and Microsoft's own library checks every result in Azure: that a replay stopped halfway loses nothing, that a move keeps every message and its order, that a filter lets the right messages through, that only the ticked messages are deleted, and that nothing changes while Read-Only is on. It takes a few minutes:
+One more test needs a real namespace. It clicks through the window, without showing it, and Microsoft's own library checks every result in Azure: that a replay stopped halfway loses nothing, that a move keeps every message and its order, that a filter lets the right messages through, that only the ticked messages are deleted, that sessions keep their order, and that nothing changes while Read-Only is on. It takes a few minutes. To also test copying to another namespace, put the connection string of a second test namespace in `BUSMENDER_SECOND_NAMESPACE`:
 
 ```sh
 pip install azure-servicebus azure-identity

@@ -1,0 +1,362 @@
+namespace sb_app
+
+pub enum SessionAct {
+    Open
+    SetSearch { text: str }
+    /// Shows only the messages of this session.
+    Show { id: str }
+    ShowState { id: str }
+    CopyState
+    AskClear
+    Keep
+    ConfirmClear
+}
+
+/// The state that was read of one session, which may have none.
+pub struct ShownState {
+    id: str
+    data: Option<Vec<u8>>
+}
+
+/// The dialog with the sessions of one queue or subscription.
+@derive(std.Default)
+pub struct SessionsDialog {
+    config: sb_core.ConnectionConfig = sb_core.ConnectionConfig {}
+    entity: str = ""
+    list: sb_core.SessionList = sb_core.SessionList {}
+    search: str = ""
+    loading: bool = false
+    error: str = ""
+    /// Tell the answers for this dialog from late ones for earlier dialogs.
+    list_id: u64 = 0
+    state_id: u64 = 0
+    reading: bool = false
+    shown: Option<ShownState> = .None
+    /// The user asked to clear the state that is shown, and has yet to confirm.
+    asking: bool = false
+    clearing: bool = false
+}
+
+fn AppState.on_session(mut s: AppState, move act: SessionAct) {
+    match move act {
+        .Open => { s.open_sessions() }
+        .SetSearch { text } => { s.sessions.search = text.clone() }
+        .Show { id } => { s.show_session(id) }
+        .ShowState { id } => { s.show_state(id) }
+        .CopyState => { s.copy_state() }
+        .AskClear => { if s.can_clear_state() { s.sessions.asking = true } }
+        .Keep => { s.sessions.asking = false }
+        .ConfirmClear => { s.confirm_clear() }
+    }
+}
+
+priv fn AppState.open_sessions(mut s: AppState) {
+    let .Some(e) = s.selected_entity_info() else { return }
+    if !e.requires_session { return }
+    s.modal = .Sessions
+    s.sessions = SessionsDialog { config: s.config.clone(), entity: e.path.clone(), list_id: s.sessions.list_id + 1, state_id: s.sessions.state_id + 1 }
+    if s.config.mode != .Demo {
+        s.sessions.loading = true
+        s.pending_sessions = .Some(sb_client.SettingsRequest { id: s.sessions.list_id, config: s.config.clone(), path: e.path.clone() })
+        return
+    }
+    provide { sb_core.MemRead(s.mem_store.clone()) } {
+        try {
+            s.sessions.list = sb_core.find_sessions(e.path, sb_core.SESSION_REACH)?
+        } catch { err => { s.sessions.error = "Could not look for sessions: ${sb_core.error_text(err)}" } }
+    }
+}
+
+fn AppState.apply_sessions(mut s: AppState, r: sb_client.SettingsRequest, list: sb_core.SessionList, error: str) {
+    s.reads_running -= 1
+    if s.modal != .Sessions || !s.sessions.loading || s.sessions.list_id != r.id || r.config != s.config { return }
+    s.sessions.loading = false
+    if !error.is_empty() {
+        s.sessions.error = "Could not look for sessions: $error"
+        return
+    }
+    s.sessions.list = list.clone()
+}
+
+/// Those whose ID holds what is typed, in any case.
+fn AppState.listed_sessions(s: AppState) -> Vec<sb_core.SessionInfo> {
+    let needle = std.text.ascii_lower_str(s.sessions.search.trim())
+    s.sessions.list.sessions.filter { x => needle.is_empty() || std.text.ascii_lower_str(x.id).contains(needle) }
+}
+
+/// Searches the message list for the session, in the tab that has some of its messages.
+priv fn AppState.show_session(mut s: AppState, id: str) {
+    let wanted = s.sessions.list.sessions.filter { x => x.id == id }
+    if wanted.is_empty() { return }
+    let info = wanted[0].clone()
+    let sub_queue: sb_core.SubQueue = if info.waiting + info.deferred + info.scheduled == 0 {
+        .DeadLetter
+    } else if info.failed == 0 {
+        .Active
+    } else {
+        s.sub_queue
+    }
+    s.modal = .None
+    s.message_filter = sb_core.session_search(id)
+    if sub_queue != s.sub_queue {
+        let cmds = ui.Cmds.new<Msg>()
+        apply_msg(mut s, .SelectSubQueue { sq: sub_queue }, mut cmds)
+    } else {
+        s.ensure_selection_valid()
+    }
+}
+
+/// Reading takes the session from its receiver for a moment, so it needs Read-Only off.
+fn AppState.can_read_state(s: AppState) -> bool { !s.read_only && !s.sessions.reading && !s.sessions.clearing }
+
+priv fn AppState.can_clear_state(s: AppState) -> bool {
+    s.can_write() && !s.sessions.reading && s.sessions.shown is .Some(shown) && shown.data is .Some(_)
+}
+
+priv fn AppState.show_state(mut s: AppState, id: str) {
+    if !s.can_read_state() { return }
+    s.sessions.shown = .None
+    s.sessions.asking = false
+    s.sessions.error = ""
+    if s.config.mode != .Demo {
+        s.sessions.state_id += 1
+        s.sessions.reading = true
+        s.pending_session_state = .Some(sb_client.SessionRequest { id: s.sessions.state_id, config: s.config.clone(), path: s.sessions.entity.clone(), session_id: id.clone() })
+        return
+    }
+    try {
+        let data = s.mem_store.session_state(s.sessions.entity, id)?
+        s.sessions.shown = .Some(ShownState { id: id.clone(), data })
+    } catch { e => { s.sessions.error = "Could not read the state: ${sb_core.error_text(e)}" } }
+}
+
+fn AppState.apply_session_state(mut s: AppState, r: sb_client.SessionRequest, state: Option<Vec<u8>>, error: str) {
+    s.reads_running -= 1
+    if s.modal != .Sessions || !s.sessions.reading || s.sessions.state_id != r.id || r.config != s.config { return }
+    s.sessions.reading = false
+    if !error.is_empty() {
+        s.sessions.error = "Could not read the state: $error"
+        return
+    }
+    s.sessions.shown = .Some(ShownState { id: r.session_id.clone(), data: state.clone() })
+}
+
+priv fn AppState.copy_state(mut s: AppState) {
+    let .Some(shown) = s.sessions.shown else { return }
+    let .Some(data) = shown.data else { return }
+    let name = sb_core.message_preview(shown.id, 40)
+    match sb_core.state_text(data) {
+        .Some(text) => s.copy_text(text, "the state of $name")
+        .None => s.copy_text(std.enc.base64_str(data.view_of(), .Standard), "the state of $name as Base64")
+    }
+}
+
+priv fn AppState.confirm_clear(mut s: AppState) {
+    if !s.sessions.asking || !s.can_clear_state() || s.write_must_wait() { return }
+    let .Some(shown) = s.sessions.shown else { return }
+    s.sessions.asking = false
+    s.sessions.error = ""
+    let request = sb_client.SessionRequest { id: s.sessions.state_id, config: s.sessions.config.clone(), path: s.sessions.entity.clone(), session_id: shown.id.clone() }
+    s.sessions.clearing = true
+    if s.config.mode != .Demo {
+        s.pending_session_clear = .Some(request)
+        s.status_text = "Clearing the state of the session ${sb_core.message_preview(shown.id, 40)}..."
+        s.status_is_error = false
+        return
+    }
+    let error = try {
+        s.mem_store.clear_session_state(request.path, request.session_id)?
+        ""
+    } catch { e => sb_core.error_text(e) }
+    s.finish_clear(request, error)
+}
+
+fn AppState.apply_session_cleared(mut s: AppState, r: sb_client.SessionRequest, error: str) {
+    s.write_running = false
+    s.finish_clear(r, error)
+}
+
+/// Says how a clear went, also to the dialog when it still shows that queue.
+priv fn AppState.finish_clear(mut s: AppState, r: sb_client.SessionRequest, error: str) {
+    let name = sb_core.message_preview(r.session_id, 40)
+    let unclear = !error.is_empty() && sb_core.change_outcome(error, false) == "unclear"
+    s.status_is_error = !error.is_empty()
+    s.status_text = if error.is_empty() {
+        "Cleared the state of the session $name of ${r.path}"
+    } else if unclear {
+        "It is not known whether the state of the session $name was cleared: $error"
+    } else {
+        "Could not clear the state of the session $name: $error"
+    }
+    if s.sessions.entity != r.path || s.sessions.config != r.config { return }
+    s.sessions.clearing = false
+    if s.modal != .Sessions || r.config != s.config { return }
+    if !error.is_empty() { s.sessions.error = s.status_text.clone() }
+    let .Some(shown) = s.sessions.shown else { return }
+    if shown.id != r.session_id { return }
+    if error.is_empty() {
+        s.sessions.shown = .Some(ShownState { id: r.session_id.clone(), data: .None })
+    } else if unclear {
+        s.sessions.shown = .None
+    }
+}
+
+/// Bytes of a state that the dialog draws; more would make every frame slow.
+const STATE_SHOWN_BYTES: u64 = 4000
+const HEX_BYTES: u64 = 64
+
+/// What to show for the state that was read; empty when none was.
+fn AppState.state_shown(s: AppState) -> str {
+    let .Some(shown) = s.sessions.shown else { return "" }
+    let .Some(data) = shown.data else { return "No state" }
+    let .Some(text) = sb_core.state_text(data) else {
+        let count = std.num.min(data.len(), HEX_BYTES)
+        let hex = std.enc.hex_str(data[0..count])
+        let pairs = ""
+        for i in 0..count {
+            if i > 0 { pairs.push(" ") }
+            let at = i * 2
+            pairs.push(hex[at..at + 2])
+        }
+        return "Not text: ${data.len()} bytes\nThe first $count in hex:\n$pairs"
+    }
+    let pretty = sb_core.pretty_json_or_raw(text)
+    if pretty.len() <= STATE_SHOWN_BYTES { return pretty }
+    let head: view str = pretty[0..pretty.floor_char_boundary(STATE_SHOWN_BYTES)]
+    "$head…\nThe rest is not shown. Copy takes all of it."
+}
+
+/// The loaded waiting messages that a receiver set aside.
+fn AppState.set_aside_count(s: AppState) -> u64 {
+    if s.sub_queue.is_dlq() { return 0 }
+    s.messages.count { m => m.deferred }
+}
+
+/// For the dialogs that delete or move all waiting messages.
+fn AppState.set_aside_note(s: AppState) -> str {
+    if s.set_aside_count() == 0 { "" } else { "Messages that a receiver set aside stay." }
+}
+
+fn set_aside_text(m: sb_core.ServiceBusMessage) -> str {
+    "A receiver set this message aside (deferred). Only that receiver can fetch it, by its number #${m.sequence_number}. You can send a copy with Edit & Resend, or delete it."
+}
+
+const SESSION_CARD_W: f32 = 640.0
+const SESSION_ROW_H: f32 = 44.0
+/// The list scrolls once it is taller than this, and it is lower while a state is shown below it.
+const SESSIONS_MAX_H: f32 = 240.0
+const SESSIONS_SHORT_H: f32 = 92.0
+const STATE_BOX_H: f32 = 84.0
+/// More rows would make every frame slow; the search finds the others.
+const SESSION_ROWS: u64 = 200
+/// With more sessions than this, their IDs can be searched.
+const SEARCH_FROM: u64 = 8
+
+fn draw_sessions_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let note_st = text_style(mut v, col_text_muted(), font_regular(12.0))
+    let d = s.sessions
+    v.col("ses_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
+        v.col("ses_card", ui.Box { w: ui.Sizing.fixed(SESSION_CARD_W), h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+            v.text("ses_title", fit_text(mut v, "Sessions of ${d.entity}", font_bold(15.0), 600.0), text_style(mut v, col_text(), font_bold(15.0)))
+            draw_where(s, mut v)
+            v.text("ses_ro", if s.read_only { "To show a state, turn Read-Only off: it takes the session for a moment." } else { "Showing a state takes the session for a moment." }, note_st)
+            if d.loading {
+                v.text("ses_loading", "Looking…", note_st)
+            } else {
+                draw_session_list(s, mut v)
+            }
+            if d.reading { v.text("ses_reading", "Reading the state…", note_st) }
+            if d.shown is .Some(shown) { draw_state(s, shown.id, shown.data is .Some(_), mut v) }
+            if !d.loading {
+                let reach = d.list.reach_note()
+                if !reach.is_empty() { v.text("ses_reach", reach, note_st) }
+                v.text("ses_empty_note", "Sessions without messages cannot be found.", note_st)
+            }
+            if !d.error.is_empty() { v.text_box("ses_error", d.error, .Fill, .Hug, text_style(mut v, col_red(), font_regular(12.0))) }
+            v.row("ses_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("ses_sp", .Fill, .Hug)
+                v.button_styled("ses_close", "Close", btn_secondary_style(mut v), .CloseModal)
+            }
+        }
+    }
+}
+
+priv fn draw_session_list(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let d = s.sessions
+    let note_st = text_style(mut v, col_text_muted(), font_regular(12.0))
+    if d.list.sessions.is_empty() {
+        if d.error.is_empty() { v.text("ses_none", "No message with a session ID was found.", note_st) }
+        return
+    }
+    if d.list.sessions.len() > SEARCH_FROM {
+        v.field("ses_search", "Search by ID", d.search, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(30.0), style: input_style(mut v, d.search) }, { move text => Msg.Session { act: .SetSearch { text } } })
+    }
+    let listed = s.listed_sessions()
+    if listed.is_empty() {
+        v.text("ses_nomatch", "Nothing matches.", note_st)
+        return
+    }
+    let shown = std.num.min(listed.len(), SESSION_ROWS)
+    if listed.len() > shown { v.text("ses_more", "Showing the first $shown of ${listed.len()}. Search to find the others.", note_st) }
+    let max = if d.shown is .Some(_) || d.reading { SESSIONS_SHORT_H } else { SESSIONS_MAX_H }
+    let wanted = (SESSION_ROW_H + 4.0) * shown.to_f32()
+    let height = if wanted > max { max } else { wanted }
+    v.scroll("ses_list", ui.Box { w: .Fill, h: ui.Sizing.fixed(height), gap: 4.0 }) { mut v =>
+        for i in 0..shown { draw_session_row(s, listed[i], mut v, i) }
+    }
+}
+
+priv fn counts_text(x: sb_core.SessionInfo) -> str {
+    let parts: Vec<str> = []
+    if x.waiting > 0 { parts.push("${x.waiting} waiting") }
+    if x.deferred > 0 { parts.push("${x.deferred} set aside") }
+    if x.scheduled > 0 { parts.push("${x.scheduled} scheduled") }
+    if x.failed > 0 { parts.push("${x.failed} failed") }
+    let out = ""
+    for i in 0..parts.len() { out = if i == 0 { parts[i].clone() } else { "$out, ${parts[i]}" } }
+    out
+}
+
+priv fn draw_session_row(s: AppState, x: sb_core.SessionInfo, mut v: ui.View<Msg>, ix: u64) needs { Look } {
+    let row_st = v.style(ui.Style { bg: .Some(col_card()), border: .Some(col_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 4.0) })
+    let texts_st = v.style(ui.Style { bg: .Some(col_clear()), hover_bg: .Some(col_card_hover()), radius: 4.0 })
+    let about = if x.oldest_utc.is_empty() { counts_text(x) } else { "${counts_text(x)}  •  oldest ${friendly_time(x.oldest_utc, s.clock_secs)}" }
+    v.row_ix(ix, ui.Box { w: .Fill, h: ui.Sizing.fixed(SESSION_ROW_H), gap: 8.0, align: .Center, style: row_st }) { mut v =>
+        v.col("s_text", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: texts_st }) { mut v =>
+            v.on_click(.Session { act: .Show { id: x.id.clone() } })
+            v.describe_label("Show the messages of ${x.id}")
+            v.text("s_id", fit_text(mut v, x.id, font_semibold(12.0), 450.0), text_style(mut v, col_text(), font_semibold(12.0)))
+            v.text("s_about", fit_text(mut v, about, font_regular(11.0), 450.0), text_style(mut v, col_text_secondary(), font_regular(11.0)))
+        }
+        v.button_styled("s_state", "Show State", small_button_style(mut v, s.can_read_state()), .Session { act: .ShowState { id: x.id.clone() } })
+    }
+}
+
+priv fn draw_state(s: AppState, id: str, has_state: bool, mut v: ui.View<Msg>) needs { Look } {
+    let code_st = v.style(ui.Style { bg: .Some(col_code_bg()), border: .Some(col_border()), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(8.0) })
+    let text = s.state_shown()
+    v.col("ses_state", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.text("ses_of", fit_text(mut v, "State of $id", font_semibold(12.0), 600.0), text_style(mut v, col_text(), font_semibold(12.0)))
+        v.scroll("ses_box", ui.Box { w: .Fill, h: ui.Sizing.fixed(if has_state { STATE_BOX_H } else { 34.0 }), style: code_st }) { mut v =>
+            v.text_box("ses_value", text, .Fill, .Hug, text_style(mut v, col_text(), font_mono(11.5)))
+        }
+        if !has_state { return }
+        if s.sessions.asking {
+            v.col("ses_warn", ui.Box { w: .Fill, h: .Hug, style: warning_box_style(mut v) }) { mut v =>
+                v.text_box("ses_warn_txt", "The app that handles this session loses what it stored there.", .Fill, .Hug, text_style(mut v, col_alert(), font_regular(12.0)))
+            }
+        }
+        v.row("ses_acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.spacer("ses_acts_sp", .Fill, .Hug)
+            if s.sessions.asking {
+                v.button_styled("ses_keep", "Keep", btn_secondary_style(mut v), .Session { act: .Keep })
+                v.button_styled("ses_sure", "Clear State", btn_danger_style(mut v, s.can_write()), .Session { act: .ConfirmClear })
+            } else {
+                v.button_styled("ses_copy", "Copy", small_button_style(mut v, true), .Session { act: .CopyState })
+                v.button_styled("ses_clear", "Clear State…", small_button_style(mut v, s.can_write() && !s.sessions.clearing), .Session { act: .AskClear })
+            }
+        }
+    }
+}

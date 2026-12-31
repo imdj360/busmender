@@ -8,15 +8,21 @@ This guide starts with a five-minute tour on sample data, so you need no Azure a
 - [Find out why messages failed](#find-out-why-messages-failed)
 - [Search the messages](#search-the-messages)
 - [Follow one order through all queues](#follow-one-order-through-all-queues)
+- [Watch a queue](#watch-a-queue)
+- [Compare two messages](#compare-two-messages)
 - [Send failed messages again](#send-failed-messages-again)
 - [Delete failed messages](#delete-failed-messages)
 - [Empty a live queue](#empty-a-live-queue)
+- [Work with sessions](#work-with-sessions)
 - [Send and schedule messages](#send-and-schedule-messages)
 - [Save messages to a file](#save-messages-to-a-file)
 - [Send the messages of a file](#send-the-messages-of-a-file)
 - [Copy messages to another namespace](#copy-messages-to-another-namespace)
 - [Create and change queues, topics and subscriptions](#create-and-change-queues-topics-and-subscriptions)
+- [Pause, forward and copy settings](#pause-forward-and-copy-settings)
+- [Access policies](#access-policies)
 - [Choose what a subscription receives](#choose-what-a-subscription-receives)
+- [See what BusMender changed](#see-what-busmender-changed)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [When something does not work](#when-something-does-not-work)
 
@@ -30,6 +36,8 @@ To install BusMender, see [Download](../README.md#download) and [Build it](../RE
 | **Topic** | A place to send messages that several programs want. It keeps no messages itself. |
 | **Subscription** | One program's own copy of what arrives at a topic. |
 | **Dead letter** | A message that failed and was put aside. BusMender lists these under **Failed**. |
+| **Session** | Messages that belong together, such as those of one order. One receiver at a time handles them, in order. |
+| **Deferred** | A receiver set the message aside to fetch it later. BusMender marks these **Set aside**. |
 
 ## Take the tour
 
@@ -132,6 +140,20 @@ It also finds the message that has this ID as its own message ID, which is often
 - **Long queues:** BusMender searches the first 500 waiting and the first 500 failed messages of each queue. It names the queues that hold more, and **Search Further** goes on from there.
 - Only the namespace that you are in is searched.
 
+## Watch a queue
+
+Click **Watch**, next to **Refresh**. Every 5 seconds, BusMender looks for new messages and marks them **New**. It does not lock any.
+
+Messages that a receiver takes stay in the list until you click **Refresh**, so you can still read them. Watching stops when you open something else, click **Watching**, or after 30 minutes. At most 1,000 messages stay in the list.
+
+## Compare two messages
+
+Did one order work and the next one fail? Tick both and click **Compare** below the list. The older message is on the left.
+
+![Two orders side by side, with the fields and lines that differ](guide-compare.png)
+
+First you see the fields and properties that differ, then the bodies line by line. In JSON, the order of the fields does not count as a difference. **Copy Differences** copies all of it as text.
+
 ## Send failed messages again
 
 First make sure that the cause is fixed. Otherwise the messages will fail again.
@@ -147,7 +169,7 @@ First make sure that the cause is fixed. Otherwise the messages will fail again.
 
 BusMender removes a failed message only after Azure has accepted the new copy.
 
-**Moving everything somewhere else:** open the queue, choose **Waiting** or **Failed**, then click **···** at the top right and **Move All Waiting…** or **Move All Failed…**. Choose the queue or topic to move the messages to. BusMender says how many it will move, and messages that arrive later stay where they are. The oldest go first, scheduled messages stay, and you can click **Stop** at the bottom. If the target refuses a message, for example because it is full, the move stops there and the rest stays. Waiting messages of a queue with sessions cannot be moved yet.
+**Moving everything somewhere else:** open the queue, choose **Waiting** or **Failed**, then click **···** at the top right and **Move All Waiting…** or **Move All Failed…**. Choose the queue or topic to move the messages to. BusMender says how many it will move, and messages that arrive later stay where they are. The oldest go first, scheduled messages stay, and you can click **Stop** at the bottom. If the target refuses a message, for example because it is full, the move stops there and the rest stays. Messages that a receiver [set aside](#the-words-azure-uses) stay too. In a queue with sessions, the messages of each session keep their order.
 
 ![The menu behind the three dots, with settings, moving and deleting](guide-menu.png)
 
@@ -175,7 +197,17 @@ These are messages that your apps have not processed yet, so be sure that nobody
 
 BusMender deletes that many messages, the oldest first. Messages that arrive later are normally kept, but if another app is receiving at the same time, some of them can be deleted in place of the ones it took. Scheduled messages stay. It cannot be undone, so [save the messages to a file](#save-messages-to-a-file) first if you may need them.
 
-This does not work yet for queues and subscriptions that require sessions.
+Messages that a receiver [set aside](#the-words-azure-uses) stay as well. To delete one, tick it. In a queue with sessions, a session that a receiver is using stays, so run it again later.
+
+## Work with sessions
+
+A queue with an **S** next to its name requires sessions. Click **···** and then **Sessions…** to see which ones have messages, and how many are waiting, set aside or failed. Click one to see only its messages.
+
+![The sessions of a queue, with the state of one of them](guide-sessions.png)
+
+An app can store a note with a session, for example how far it got. **Show State** shows it. This takes the session for about a second, so a receiver may have to wait. That is why **Read-Only** has to be off. It does not work while a receiver is using the session. **Clear State…** removes the note, and the app that handles the session loses what it stored there.
+
+Azure does not list sessions. BusMender finds them by looking at the first 1,000 waiting and 1,000 failed messages, so a session without messages does not show up.
 
 ## Send and schedule messages
 
@@ -189,9 +221,19 @@ To send it later, fill in **Deliver At** with a delay such as `30m`, `2h` or `1d
 
 A scheduled message is listed under **Waiting**. To cancel it, click it and then **Cancel Message…**.
 
+**All of them:** click **···** and then **Cancel All Scheduled…**. BusMender looks for them and shows how many there are, with the first and last time. Type the name of the queue and click **Cancel All**. This deletes them for good. Up to 5,000 go at once, so run it again for more. If one is delivered in that same minute, Azure may still answer that it was cancelled.
+
 Topics are different: Azure does not list what is scheduled on them. BusMender shows you a number when you schedule one. Keep it, as it is the only way to cancel that message.
 
 To send a copy of a waiting message, click it and then **Edit & Resend**. The original stays.
+
+### Templates
+
+Do you often send the same test message? Fill in the dialog and click **Save as Template…**. Later, click **Template** and choose it. Everything is filled in except the queue and the delivery time.
+
+Write `{{guid}}` for a new unique ID and `{{now}}` for the current time, in the body or the message ID. They are filled in when the message is sent.
+
+Templates are saved on your Mac with the message body, in `~/Library/Application Support/BusMender/templates.json`. Only you can read that file, but do not put passwords in it.
 
 ## Save messages to a file
 
@@ -250,6 +292,39 @@ The last two can only be chosen when you create something. Azure does not let yo
 
 To delete one, click **Delete…** in its settings and type its name. Everything in it is deleted too.
 
+## Pause, forward and copy settings
+
+Open the settings: click **···** and then **Settings…**, or **Settings** next to a topic.
+
+![The settings of a queue, with its status and where it forwards messages to](guide-settings.png)
+
+**Status**
+
+| Status | What it does |
+|---|---|
+| **Working** | The normal state. |
+| **No receiving** | New messages come in, but no app gets them. Use this to stop a broken receiver without losing anything. |
+| **No sending** | Apps can empty the queue, but nothing new comes in. |
+| **Paused** | Neither. You can still look at the messages. |
+
+A queue that is not fully working is marked in the list.
+
+**Forward messages to** passes every message on to another queue or topic of the same namespace. The queue itself then stays empty. **Forward failed messages to** collects the failed messages of several queues in one place. Leave a field empty to stop forwarding. A queue with sessions cannot forward its messages. When Azure cannot deliver a message to the target, for example because that is paused, it puts the message under **Failed** of the queue it came from.
+
+**New With These Settings…** creates another queue, topic or subscription that works the same way. Type a name and click **Create**. Settings that BusMender does not show, such as the size limit, are copied too. Messages, access policies, the status and the filters of a subscription are not.
+
+## Access policies
+
+An access policy is a name with keys that lets an app use one queue or topic, and nothing else. Open its settings and click **Access Policies…**.
+
+![The access policies of a queue, with their rights](guide-policies.png)
+
+- **Add one:** type a name, tick what the app may do, and click **+ New Policy**. **Manage** includes the other two.
+- **Copy Connection String** puts it on the clipboard for the settings of your app. It holds a key, so treat it like a password. BusMender never shows a key and never writes one down.
+- **New Keys…** replaces both keys, for example when one got out. Apps that use the old ones stop working.
+
+Subscriptions have no policies of their own. Those of the whole namespace are in the Azure portal.
+
 ## Choose what a subscription receives
 
 Open a subscription, click **···** and then **Filters…**. A message arrives when *at least one* filter matches.
@@ -265,7 +340,15 @@ There are two kinds:
 
 Names such as `amount` are properties of the message, not fields in its body. `sys.Label` is the subject.
 
+**Try It** shows what the filter would do before you save it. BusMender checks it against messages that are still in the subscription, and in others of the same topic. It shows how many match, with examples of both. The check runs on your Mac and changes nothing. If it cannot judge something, it says so, and Azure always has the last word.
+
 **Change matching messages** is optional. `SET priority = 'high'` adds that property to every message that this filter lets through.
+
+## See what BusMender changed
+
+BusMender writes down every change it makes to a namespace: what was done, where, how many messages, and how it ended. That includes changes from the command line and from AI assistants. Click **···** and then **Log of Changes…**.
+
+It never writes down message bodies, the values of properties, or keys. The file is `~/Library/Application Support/BusMender/changes.jsonl`, and only you can read it.
 
 ## Keyboard shortcuts
 

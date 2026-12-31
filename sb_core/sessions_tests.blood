@@ -1,0 +1,90 @@
+namespace sb_core
+
+priv fn msg(seq: u64, session: str, at: str) -> ServiceBusMessage {
+    ServiceBusMessage { sequence_number: seq, session_id: session.clone(), enqueued_time_utc: at.clone() }
+}
+
+priv fn ids(list: Vec<SessionInfo>) -> Vec<str> { list.map { x => x.id.clone() } }
+
+test "sessions are counted from waiting and failed messages, the busiest first" {
+    let held = msg(3, "b", "2026-12-30T10:00:00Z")
+    held.deferred = true
+    let later = msg(4, "b", "2026-12-30T12:00:00Z")
+    later.scheduled_for_utc = "2027-01-01T00:00:00Z"
+    let waiting: Vec<ServiceBusMessage> = [msg(1, "c", "2026-12-30T11:00:00Z"), msg(2, "b", "2026-12-30T11:00:00Z"), held, later, msg(5, "", ""), msg(6, "a", "2026-12-30T11:30:00Z")]
+    let found = sessions_of(waiting, [msg(7, "d", "2026-12-30T09:00:00Z"), msg(8, "c", "2026-12-30T08:00:00Z"), msg(9, "", "")])
+    assert ids(found) == ["b", "a", "c", "d"]
+    let b = found[0].clone()
+    assert b.waiting == 1 && b.deferred == 1 && b.scheduled == 1 && b.failed == 0 && b.oldest_utc == "2026-12-30T10:00:00Z"
+    assert found[2].waiting == 1 && found[2].failed == 1 && found[2].oldest_utc == "2026-12-30T08:00:00Z"
+    assert found[3].failed == 1 && found[3].waiting == 0
+}
+
+test "how far the sessions were looked for is said only when a list holds more" {
+    let store = MemStore.seeded()
+    provide { MemRead(store) } {
+        let all = find_sessions("payments", 1000)?
+        assert all.waiting_reached_end && all.failed_reached_end && all.reach_note() == ""
+        assert ids(all.sessions) == ["acct-117", "acct-402", "acct-891"]
+        let cut = find_sessions("payments", 1)?
+        assert !cut.waiting_reached_end && cut.reach_note() == "Looked at the first 1 waiting and 1 failed messages."
+    }
+    assert SessionList { waiting_reached_end: false, reach: SESSION_REACH }.reach_note() == "Looked at the first 1,000 waiting and 1,000 failed messages."
+}
+
+test "a state is text only when it is UTF-8 without control characters" {
+    assert state_text(std.bytes.of_str("{\"a\":1}\r\n\té")) == .Some("{\"a\":1}\r\n\té")
+    assert state_text(std.bytes.of_str("")) == .Some("")
+    let raw: Vec<u8> = [0xFFu8, 0xFEu8]
+    assert state_text(raw) is .None
+    assert state_text(std.bytes.of_str("a\u{1B}[2J")) is .None
+    assert state_text(std.bytes.of_str("a\u{9B}2J")) is .None
+}
+
+test "the search for a session finds exactly its messages, whatever its ID holds" {
+    let names = ["acct-402", "two words", "say \"hi\" now", "\"quoted\"", "a \" b", "x=1 y=2", "tail \"", "é ü"]
+    let messages: Vec<ServiceBusMessage> = []
+    for i in 0..names.len() { messages.push(msg(i + 1, names[i].clone(), "")) }
+    for i in 0..names.len() {
+        let query = session_search(names[i])
+        assert condition_count(query) == 1
+        let found = filter_messages(messages, query)
+        assert found.len() == 1 && found[0].session_id == names[i]
+    }
+    assert session_search("two words") == "session=\"two words\""
+}
+
+test "the state of a sample session is read and cleared" {
+    let store = MemStore.seeded()
+    let state = store.session_state("payments", "acct-402")?
+    let .Some(bytes) = state else { assert false; return }
+    let .Some(text) = state_text(bytes) else { assert false; return }
+    assert pretty_json(text) is .Some(_)
+    assert store.session_state("payments", "acct-891")? is .None
+    store.clear_session_state("payments", "acct-402")?
+    assert store.session_state("payments", "acct-402")? is .None
+    assert (try store.session_state("nope", "a")).is_err()
+}
+
+test "a deferred sample message stays when the others are purged or moved, and can be deleted" {
+    let s = MemStore.seeded()
+    for b in mut s.buckets { if b.entity.path == "payments" { b.entity.requires_session = false } }
+    let before = s.peek("payments", .Active, 0, 10)?
+    assert before.len() == 2 && before[1].deferred && before[1].sequence_number == 411
+    assert s.purge("payments", .Active, 0)? == 1
+    assert s.peek("payments", .Active, 0, 10)?.len() == 1
+    let moving = MemStore.seeded()
+    for b in mut moving.buckets { if b.entity.path == "payments" { b.entity.requires_session = false } }
+    assert moving.move_messages("payments", .Active, "inventory-sync", 9)? == 1
+    let left = moving.peek("payments", .Active, 0, 10)?
+    assert left.len() == 1 && left[0].deferred
+    let report = moving.delete_messages("payments", .Active, [411])?
+    assert report.deleted == [411] && moving.peek("payments", .Active, 0, 10)?.is_empty()
+}
+
+test "a copy of a deferred message waits like any other" {
+    let s = MemStore.seeded()
+    let _ = s.resend("payments", "payments", 411, MessageDraft { content_type: "", keep_body: true })?
+    let all = s.peek("payments", .Active, 0, 10)?
+    assert all.len() == 3 && !all[2].deferred
+}

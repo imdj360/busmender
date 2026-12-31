@@ -38,6 +38,7 @@ fn draw_inspector(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
                 v.button_styled("btn_cancel_sched", "Cancel Message…", btn_danger_style(mut v, s.can_write()), .AskCancelScheduled)
             }
         }
+        if m.deferred { v.text_box("aside_note", set_aside_text(m), .Fill, .Hug, muted_st) }
         v.row("insp_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             v.row("tabs", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: segments_style(mut v) }) { mut v =>
                 if s.sub_queue.is_dlq() { v.button_styled("tab_failure", "Failure", segment_style(mut v, tab == .Failure), .SetInspectorTab { tab: .Failure }) }

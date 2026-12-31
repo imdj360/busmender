@@ -66,6 +66,7 @@ priv fn draw_window(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             .Log => draw_log_modal(s, mut v)
             .Policies => draw_policies_modal(s, mut v)
             .Compare => draw_compare_modal(s, mut v)
+            .Sessions => draw_sessions_modal(s, mut v)
             .None => ()
         }
     }
@@ -355,6 +356,7 @@ priv fn draw_purge_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             draw_where(s, mut v)
             v.col("prg_warn", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>
                 v.text("prg_warn_all", s.purge.warning(), warn_st)
+                if !s.set_aside_note().is_empty() { v.text("prg_aside", s.set_aside_note(), warn_st) }
                 v.text("prg_warn_undo", "It cannot be undone. Export the messages first if you may need them.", warn_st)
             }
             v.text("prg_ask", "Type ${s.purge.entity} to confirm:", sub_st)

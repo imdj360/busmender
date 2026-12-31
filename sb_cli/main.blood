@@ -10,6 +10,9 @@ const HELP: str = """
       list                 Queues, topics and subscriptions
       peek [entity]        Messages, without locking them
       reasons [entity]     Dead letters, counted by reason
+      sessions [entity]    Sessions of the waiting and failed messages, with their counts
+      session-state [entity]
+                           The state that a receiver stored for one session, or clear it
       trace <id>           Messages with this correlation ID or message ID, in every queue and
                            subscription, oldest first
       replay [entity]      Put dead letters back on their queue or topic
@@ -55,6 +58,7 @@ const HELP: str = """
       --dlq                peek, move, copy: dead letters instead of active messages
       --from <sequence>    peek: start at this sequence number
       --max <number>       peek, reasons: messages to read (default 50 and 500, at most 5000)
+                           sessions: waiting and failed messages to read, each (default 1000)
                            trace: messages to search per queue, waiting and failed each (default 500)
 
     replay, purge, move, copy, cancel, delete and delete-filter only tell what they would do, until you add --yes:
@@ -94,6 +98,10 @@ const HELP: str = """
     create does not ask:
       --like <entity>      Where to take the settings from. Filters of a subscription are not copied.
                            A subscription is named as <topic>/Subscriptions/<name>
+
+    session-state takes the session for a moment, so a receiver may have to wait:
+      --session <id>       The session, as 'sessions' lists it
+      --clear              Remove the state; only tells what it would do until you add --yes
 
     add-policy does not ask; delete-policy and renew-policy only tell what they would do until --yes:
       --name <name>        The policy; also for policy-connection
@@ -192,6 +200,13 @@ pub fn main() -> u8 {
                     } else if call.command.is_policy() {
                         let terminal = std.sys.Stdio.is_tty(1)
                         let ran = try run_policy(read, cfg, terminal)
+                        warn_if(record_change(log, read.command, ran))
+                        match ran {
+                            .Ok(out) => out.clone()
+                            .Err(e) => fail failed(e)
+                        }
+                    } else if call.command is .SessionState { .. } {
+                        let ran = try run_session_state(read, cfg)
                         warn_if(record_change(log, read.command, ran))
                         match ran {
                             .Ok(out) => out.clone()

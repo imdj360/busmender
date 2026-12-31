@@ -30,11 +30,13 @@ pub fn main() -> u8 {
                 mut state,
                 { mut s =>
                     let _ = s.pump_vault(vault_jobs, vault_results)
+                    let _ = s.pump_watch(std.time.wall_ns())
                     let _ = s.pump_live(jobs, results)
                 },
                 match args[0] {
                     "messages" => .Messages
                     "flows" => .Flows
+                    "tools" => .Tools
                     _ => .Entities
                 },
                 args[1],

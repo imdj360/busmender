@@ -85,3 +85,39 @@ test "the state of a session is read and cleared" {
         assert b.waiting() == 3 && b.waiting_locked() == 0
     }
 }
+
+priv fn session_request(cfg: sb_core.ConnectionConfig, session_id: str) -> SessionRequest {
+    SessionRequest { id: 7, config: cfg.clone(), path: "orders", session_id: session_id.clone() }
+}
+
+test "the jobs of the sessions dialog find, read and clear" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, FixedToken("unused") } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 6, dlq_messages: 1, sessions: true })
+        defer b.stop()
+        let cfg = broker_config(b)
+        let listed = run_live_job(.ReadSessions { request: SettingsRequest { id: 3, config: cfg.clone(), path: "orders" } })
+        let .Sessions { request, list, error } = listed else { assert false; return }
+        assert request.id == 3 && error == "" && list.sessions.len() == 3 && list.waiting_reached_end && list.failed_reached_end
+
+        let read = run_live_job(.ReadSessionState { request: session_request(cfg, "s1") })
+        let .SessionState { state, error: unread, .. } = read else { assert false; return }
+        assert unread == "" && state == .Some(std.bytes.of_str("halfway"))
+
+        let cleared = run_live_job(.ClearSession { request: session_request(cfg, "s1") })
+        let .SessionCleared { error: kept, .. } = cleared else { assert false; return }
+        assert kept == ""
+        assert amqp_session_state(cfg, "orders", "s1", false, "", 2_000u32)? is .None
+    }
+}
+
+test "a clear that gets no answer is reported as unclear" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 3, sessions: true, ignore_sends: true })
+        defer b.stop()
+        let failed = try amqp_session_state(broker_config(b), "orders", "s1", true, "", 1_000u32)
+        let .Err(e) = failed else { assert false; return }
+        let text = sb_core.error_text(e)
+        assert text.contains("may or may not have been cleared")
+        assert sb_core.change_outcome(text, false) == "unclear"
+    }
+}

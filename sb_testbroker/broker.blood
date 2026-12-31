@@ -24,7 +24,7 @@ pub struct BrokerOptions {
     reject_sends: bool = false
     /// Never confirm removal of a dead-letter message.
     ignore_completion: bool = false
-    /// Never answer a sent message.
+    /// Never answer a sent message, or a request to clear the state of a session.
     ignore_sends: bool = false
     /// Accept but discard any message whose ID was already used, by a dead-letter message or a copy.
     detect_duplicates: bool = false

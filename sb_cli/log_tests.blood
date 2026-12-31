@@ -127,6 +127,7 @@ test "every command that changes something is logged" {
         "delete-filter t/Subscriptions/s --name n --yes", "delete orders --yes", "change-settings orders --status paused --yes",
         "create b --like orders",
         "add-policy orders --name n --rights send", "delete-policy orders --name n --yes", "renew-policy orders --name n --yes",
+        "session-state orders --session s --clear --yes",
     ]
     for line in changing {
         let command = parse_args(line.split(" "))?.command

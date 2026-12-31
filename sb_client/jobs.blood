@@ -145,6 +145,14 @@ pub struct PolicyKeyRequest {
     name: str
 }
 
+/// Reads or clears the state of one session. `id` tells the answers apart.
+pub struct SessionRequest {
+    id: u64
+    config: sb_core.ConnectionConfig
+    path: str
+    session_id: str
+}
+
 @derive(Eq)
 pub enum EntityAction {
     Create { kind: sb_core.EntityKind, settings: Vec<sb_core.EntitySetting> }
@@ -167,6 +175,7 @@ pub struct EntityChange {
 pub enum LiveJob {
     CancelScheduled { batch: CancelBatch }
     ChangePolicy { change: PolicyChange }
+    ClearSession { request: SessionRequest }
     CopyAcross { batch: AcrossBatch }
     Delete { batch: DeleteBatch }
     FindScheduled { request: ScheduledRequest }
@@ -179,6 +188,8 @@ pub enum LiveJob {
     ReadPolicies { request: SettingsRequest }
     ReadPolicyKey { request: PolicyKeyRequest }
     ReadRules { request: SettingsRequest }
+    ReadSessions { request: SettingsRequest }
+    ReadSessionState { request: SessionRequest }
     ReadSettings { request: SettingsRequest }
     Trace { request: TraceRequest, place: sb_core.TracePlace }
     /// Asks where the trace has to look.
@@ -195,6 +206,9 @@ pub enum LiveResult {
     Delete { batch: DeleteBatch, report: sb_core.DeleteReport }
     FollowCopies { request: CopyCheck, report: sb_core.CopyReport, error: str }
     ChangePolicy { change: PolicyChange, error: str }
+    Sessions { request: SettingsRequest, list: sb_core.SessionList, error: str }
+    SessionState { request: SessionRequest, state: Option<Vec<u8>>, error: str }
+    SessionCleared { request: SessionRequest, error: str }
     ReadPolicies { request: SettingsRequest, policies: Vec<sb_core.Policy>, error: str }
     /// `connection` holds a key: it goes to the clipboard at once and nowhere else.
     PolicyKey { request: PolicyKeyRequest, connection: str, error: str }
@@ -282,6 +296,26 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
                     .Manage { change: change.clone(), error: "" }
                 } catch { e => .Manage { change: change.clone(), error: sb_core.error_text(e) } }
             }
+        }
+        .ReadSessions { request } => {
+            provide { BrokerRead(request.config.clone()) } {
+                try {
+                    let list = sb_core.find_sessions(request.path, sb_core.SESSION_REACH)?
+                    .Sessions { request: request.clone(), list, error: "" }
+                } catch { e => .Sessions { request: request.clone(), list: sb_core.SessionList {}, error: sb_core.error_text(e) } }
+            }
+        }
+        .ReadSessionState { request } => {
+            try {
+                let state = live_session_state(request.config, request.path, request.session_id, false)?
+                .SessionState { request: request.clone(), state, error: "" }
+            } catch { e => .SessionState { request: request.clone(), state: .None, error: sb_core.error_text(e) } }
+        }
+        .ClearSession { request } => {
+            try {
+                let _ = live_session_state(request.config, request.path, request.session_id, true)?
+                .SessionCleared { request: request.clone(), error: "" }
+            } catch { e => .SessionCleared { request: request.clone(), error: sb_core.error_text(e) } }
         }
         .ReadPolicies { request } => {
             try {

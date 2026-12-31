@@ -1,0 +1,183 @@
+namespace sb_app.clicks
+
+fn Drive.settings(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), path: str) needs { std.sys.Stdio, std.sys.Clock } {
+    d.open(mut s, turn, path)
+    d.press(mut s, "$QUEUE/btn_more")
+    d.click(mut s, turn, "$MENU/ent_settings")
+}
+
+fn pause_and_forward(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
+    say("PAUSE, FORWARD, COPY SETTINGS")
+    d.settings(mut s, turn, TOOL)
+    d.press(mut s, "$FORM/ef_status/ef_st_Disabled")
+    d.type_in(mut s, "$FORM/ef_forward/ef_${sb_app.EntityField.ForwardDead}/f", TOOL_FAILED)
+    d.click(mut s, turn, "$FORM/ef_btns/ef_go")
+    d.check(s.modal == .None && !s.status_is_error, "pauses a queue and forwards its failed messages", s)
+    d.click(mut s, turn, "$QUEUE/btn_refresh")
+    d.check(entity(s, TOOL) is .Some(e) && e.status == "Disabled" && s.messages.len() == 3, "the paused queue is marked, and its messages can be seen", s)
+    ask("tool-paused")
+
+    d.settings(mut s, turn, TOOL)
+    d.check(s.entity_form.forward_dead == TOOL_FAILED && s.entity_form.status == "Disabled", "reads both back", s)
+    d.press(mut s, "$FORM/ef_btns/ef_like")
+    d.type_in(mut s, "$FORM/ef_names/ef_${sb_app.EntityField.Name}/f", TOOL_LIKE)
+    d.click(mut s, turn, "$FORM/ef_btns/ef_go")
+    d.check(s.modal == .None && !s.status_is_error && entity(s, TOOL_LIKE) is .Some(_), "creates another queue with the same settings", s)
+    ask("tool-copied")
+
+    d.settings(mut s, turn, TOOL)
+    d.press(mut s, "$FORM/ef_status/ef_st_Active")
+    d.type_in(mut s, "$FORM/ef_forward/ef_${sb_app.EntityField.ForwardDead}/f", "")
+    d.click(mut s, turn, "$FORM/ef_btns/ef_go")
+    d.check(s.modal == .None && !s.status_is_error, "the queue works again", s)
+    ask("tool-working")
+}
+
+fn watch(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
+    say("WATCH")
+    d.open(mut s, turn, TOOL)
+    d.click(mut s, turn, "$QUEUE/subq_tabs/tab_active")
+    let before = s.messages.len()
+    d.press(mut s, "$QUEUE/btn_watch")
+    ask("tool-one-more")
+    let end = std.time.wall_ns() + 20_000_000_000
+    while s.messages.len() == before && std.time.wall_ns() < end { pump(mut s, turn) }
+    let last = s.messages[s.messages.len() - 1].clone()
+    d.check(s.messages.len() == before + 1 && last.message_id == "t-new" && s.is_new(last.sequence_number), "a new message appears by itself, marked as new", s)
+    d.press(mut s, "$QUEUE/btn_watch")
+    d.check(!s.is_watching(), "a second click stops it", s)
+}
+
+fn compare(mut d: Drive, mut s: sb_app.AppState) needs { std.sys.Stdio } {
+    say("COMPARE")
+    d.press(mut s, "$PANE/msg_scroll/#0/tick")
+    d.press(mut s, "$PANE/msg_scroll/#1/tick")
+    d.press(mut s, "$PANE/msg_foot/tick_compare")
+    d.check(s.modal == .Compare && s.compared is .Some(_), "shows two messages side by side", s)
+    d.escape(mut s)
+    d.press(mut s, "$PANE/msg_foot/tick_clear")
+}
+
+fn cancel_all(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
+    say("CANCEL ALL SCHEDULED")
+    ask("tool-schedule")
+    d.click(mut s, turn, "$QUEUE/btn_refresh")
+    d.press(mut s, "$QUEUE/btn_more")
+    d.click(mut s, turn, "$MENU/btn_cancel_all")
+    d.check(s.modal == .CancelAll && s.cancel_all.found.seqs.len() == 60, "finds 60 scheduled messages: ${s.cancel_all.found.seqs.len()}", s)
+    d.type_in(mut s, "$CARD/ca_name", TOOL)
+    d.click(mut s, turn, "$CARD/ca_btns/ca_go")
+    d.check(!s.status_is_error && s.status_text.contains("Cancelled 60"), s.status_text, s)
+    ask("tool-cancelled")
+}
+
+fn import(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), folder: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    say("IMPORT")
+    ask("tool-file")
+    d.open(mut s, turn, TOOL_FILE)
+    d.press(mut s, "$QUEUE/btn_more")
+    d.press(mut s, "$MENU/btn_import")
+    d.type_in(mut s, "im_backdrop/im_card/im_file/im_path", "$folder/tool.json")
+    d.press(mut s, "im_backdrop/im_card/im_file/im_read")
+    let _ = s.read_import("/")
+    d.render(s)
+    d.click(mut s, turn, "im_backdrop/im_card/im_btns/im_go")
+    d.check(!s.status_is_error && s.status_text.starts_with("Sent 120 messages"), s.status_text, s)
+    ask("tool-imported")
+}
+
+fn policies(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
+    say("ACCESS POLICIES")
+    d.settings(mut s, turn, TOOL)
+    d.click(mut s, turn, "$FORM/ef_policies/ef_access")
+    d.check(s.modal == .Policies && s.policy.policies.is_empty(), "there are none yet", s)
+    d.type_in(mut s, "$POLICIES/pol_new/pol_name", "worker")
+    d.press(mut s, "$POLICIES/pol_new/pol_manage/tick")
+    d.click(mut s, turn, "$POLICIES/pol_new/pol_add")
+    d.check(s.policy.policies.len() == 1 && s.policy.error.is_empty(), "adds one: ${s.policy.error}", s)
+    ask("tool-policy")
+    d.click(mut s, turn, "$POLICIES/pol_scroll/#0/p_copy")
+    d.check(s.policy.copied == "worker", "reads its connection string", s)
+    d.press(mut s, "$POLICIES/pol_scroll/#0/p_renew")
+    d.click(mut s, turn, "$POLICIES/pol_ask/pol_sure")
+    d.check(s.policy.error.is_empty() && !s.status_is_error, "replaces its keys: ${s.status_text}", s)
+    ask("tool-renewed")
+    d.press(mut s, "$POLICIES/pol_scroll/#0/p_del")
+    d.click(mut s, turn, "$POLICIES/pol_ask/pol_sure")
+    d.check(s.policy.policies.is_empty() && s.policy.error.is_empty(), "deletes it", s)
+    d.escape(mut s)
+}
+
+fn try_filter(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
+    say("TRY A FILTER")
+    d.open(mut s, turn, TOOL_SUB)
+    d.press(mut s, "$QUEUE/btn_more")
+    d.click(mut s, turn, "$MENU/ent_rules")
+    d.press(mut s, "$RULES/rul_btns/rul_new")
+    d.rule(mut s, .Name, "tried")
+    d.rule(mut s, .Filter, "amount > 7")
+    d.click(mut s, turn, "$RULES/rf_btns/rf_try")
+    let headline = if s.rules.trial.result is .Some(t) { t.headline() } else { "" }
+    d.check(headline == "Matches 3 of 10 messages", "says what it would match: $headline", s)
+    d.escape(mut s)
+}
+
+fn sessions(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
+    say("SESSIONS")
+    let card = "ses_backdrop/ses_card"
+    d.open(mut s, turn, TOOL_SESSIONS)
+    d.click(mut s, turn, "$QUEUE/subq_tabs/tab_active")
+    d.check(s.messages.len() == 12 && s.messages.any({ m => m.deferred && m.message_id == "e1" }), "tells which message was set aside", s)
+    d.press(mut s, "$QUEUE/btn_more")
+    d.click(mut s, turn, "$MENU/ent_sessions")
+    let list = s.sessions.list.sessions
+    d.check(list.len() == 3 && list.any({ x => x.id == "cust 1" && x.waiting == 3 && x.deferred == 1 }), "lists three sessions", s)
+    let row: u64 = 0
+    for i in 0..list.len() { if list[i].id == "cust 1" { row = i } }
+    d.click(mut s, turn, "$card/ses_list/#$row/s_state")
+    let state = if s.sessions.shown is .Some(shown) && shown.data is .Some(bytes) { sb_core.state_text(bytes) ?? "" } else { "" }
+    d.check(state == "{\"step\":2}", "shows its state: $state${s.sessions.error}", s)
+    d.press(mut s, "$card/ses_state/ses_acts/ses_clear")
+    d.click(mut s, turn, "$card/ses_state/ses_acts/ses_sure")
+    d.check(!s.status_is_error && s.sessions.error.is_empty(), s.status_text, s)
+    ask("tool-state-cleared")
+    d.press(mut s, "$card/ses_list/#$row/s_text")
+    d.check(s.modal == .None && sb_core.filter_messages(s.messages, s.message_filter).len() == 4, "a click on it shows its four messages", s)
+    d.type_in(mut s, "$PANE/msg_top/msg_search", "")
+    for i in 0..s.messages.len() { if s.messages[i].message_id == "e1" { d.press(mut s, "$PANE/msg_scroll/#$i/tick") } }
+    d.press(mut s, "$PANE/msg_foot/tick_delete")
+    d.click(mut s, turn, "dm_backdrop/dm_card/dm_btns/dm_go")
+    d.check(!s.status_is_error, s.status_text, s)
+    ask("tool-aside-deleted")
+    d.press(mut s, "$QUEUE/btn_more")
+    d.press(mut s, "$MENU/btn_purge")
+    d.type_in(mut s, "prg_backdrop/prg_card/prg_name", TOOL_SESSIONS)
+    d.click(mut s, turn, "prg_backdrop/prg_card/prg_btns/prg_go")
+    d.check(!s.status_is_error, s.status_text, s)
+    ask("tool-sessions-emptied")
+}
+
+/// Needs a second namespace, given as a connection string.
+fn copy_across(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    say("COPY TO ANOTHER NAMESPACE")
+    let second = std.sys.Env.var("BUSMENDER_SECOND_NAMESPACE") ?? ""
+    if second.is_empty() {
+        say("  skip  set BUSMENDER_SECOND_NAMESPACE to the connection string of another test namespace")
+        return
+    }
+    let first = s.namespace_id
+    d.click(mut s, turn, "$BAR/btn_connect")
+    d.type_in(mut s, "$CONNECT/cm_input", second)
+    d.click(mut s, turn, "$CONNECT/cm_btns/cm_go")
+    d.press(mut s, "$BAR/ro_toggle")
+    let other = s.namespace_id
+    d.check(other != first && !s.read_only && entity(s, TOOL) is .Some(_), "opens a second namespace", s)
+    d.click(mut s, turn, row_in(s, first, TOOL_FILE))
+    d.click(mut s, turn, "$QUEUE/subq_tabs/tab_active")
+    for i in 0..3u64 { d.press(mut s, "$PANE/msg_scroll/#$i/tick") }
+    d.press(mut s, "$PANE/msg_foot/tick_copy")
+    d.type_in(mut s, "$CARD/ca_name", TOOL)
+    d.click(mut s, turn, "$CARD/ca_btns/ca_go")
+    d.check(!s.status_is_error && s.status_text.contains("Copied 3"), s.status_text, s)
+    ask("tool-copied-across")
+}

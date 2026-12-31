@@ -40,6 +40,8 @@ pub enum ModalKind {
     Policies
     /// Two messages side by side.
     Compare
+    /// The sessions of a queue or subscription.
+    Sessions
 }
 
 /// What the send dialog does when submitted.
@@ -187,6 +189,7 @@ pub enum Msg {
     TryFilter { act: TryFilterAct }
     Compare { act: CompareAct }
     Watch { act: WatchAct }
+    Session { act: SessionAct }
     Quit
 }
 
@@ -324,6 +327,10 @@ pub struct AppState {
     /// What the dialog that compares two messages shows.
     compared: Option<sb_core.Comparison> = .None
     watch: Watch = Watch {}
+    sessions: SessionsDialog = SessionsDialog {}
+    pending_sessions: Option<sb_client.SettingsRequest> = .None
+    pending_session_state: Option<sb_client.SessionRequest> = .None
+    pending_session_clear: Option<sb_client.SessionRequest> = .None
     pending_settings: Option<sb_client.SettingsRequest> = .None
     pending_rules: Option<sb_client.SettingsRequest> = .None
     pending_try: Option<sb_client.SettingsRequest> = .None
@@ -723,7 +730,7 @@ fn AppState.send_in_demo(mut s: AppState, due_ms: u64) -> u64 fails { sb_core.Sb
 }
 
 fn AppState.write_is_busy(s: AppState) -> bool {
-    s.group.paused || s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_delete is .Some(_) || s.pending_move is .Some(_) || s.pending_across is .Some(_) || s.pending_change is .Some(_) || s.pending_import is .Some(_) || s.pending_cancel_all is .Some(_) || s.pending_policy_change is .Some(_)
+    s.group.paused || s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_delete is .Some(_) || s.pending_move is .Some(_) || s.pending_across is .Some(_) || s.pending_change is .Some(_) || s.pending_import is .Some(_) || s.pending_cancel_all is .Some(_) || s.pending_policy_change is .Some(_) || s.pending_session_clear is .Some(_)
 }
 
 /// Reports and returns true while an earlier change is unfinished.
@@ -1124,6 +1131,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .TryFilter { act } => { s.on_try_filter(move act) }
         .Compare { act } => { s.on_compare(move act) }
         .Watch { act } => { s.on_watch(move act) }
+        .Session { act } => { s.on_session(move act) }
         .Quit => {
             cmds.quit()
         }

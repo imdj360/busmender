@@ -1,0 +1,97 @@
+namespace sb_cli
+
+priv fn state_line(line: str, cfg: sb_core.ConnectionConfig) -> Output needs { sb_client.AmqpNative, std.sys.Clock, sb_client.AccessTokens } fails { sb_core.SbError, UsageError } {
+    run_session_state(parse_args(line.split(" "))?, cfg)?
+}
+
+priv fn sessions_line(line: str) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError, UsageError } {
+    run_command(parse_args(line.split(" "))?, true)?
+}
+
+test "the session commands are read from their words" {
+    assert parse_args(["sessions", "payments", "--json"])?.command == .Sessions { entity: "payments", max: 1000 }
+    assert parse_args(["sessions", "--max", "5"])?.command == .Sessions { entity: "", max: 5 }
+    assert parse_args(["session-state", "payments", "--session", "a b"])?.command == .SessionState { entity: "payments", session_id: "a b", clear: false, confirmed: false }
+    assert parse_args(["session-state", "--session=s", "--clear", "--yes"])?.command == .SessionState { entity: "", session_id: "s", clear: true, confirmed: true }
+    assert with_entity(.Sessions { entity: "", max: 1 }, "payments")? == .Sessions { entity: "payments", max: 1 }
+    assert with_entity(.SessionState { entity: "", session_id: "s", clear: false, confirmed: false }, "payments")? == .SessionState { entity: "payments", session_id: "s", clear: false, confirmed: false }
+    for line in ["session-state payments", "session-state payments --session=", "session-state payments --session s --yes", "session-state payments --session s --json", "session-state payments --session s --clear --yes --demo", "sessions payments --clear", "sessions payments --session s", "peek payments --clear"] {
+        assert (try parse_args(line.split(" "))) is .Err(_)
+    }
+    assert parse_args("session-state payments --session s --demo".split(" "))?.source == .Demo
+}
+
+test "the sessions of a queue are listed, the busiest first" {
+    provide { sb_core.MemRead(sb_core.MemStore.seeded()) } {
+        let out = sessions_line("sessions payments")?
+        let lines = out.text.split("\n")
+        assert lines[0].starts_with("SESSION") && lines[0].contains("SET ASIDE") && lines.len() == 4
+        assert lines[1].starts_with("acct-117") && lines[1].contains("2026-12-30T15:20:00Z")
+        assert lines[2].starts_with("acct-402") && lines[3].starts_with("acct-891")
+        assert out.note == "Sessions without messages cannot be found."
+        let json = sessions_line("sessions payments --json")?.text
+        assert json.contains("\"sessionId\": \"acct-117\"") && json.contains("\"deferred\": 1") && json.contains("\"failed\": 1")
+        assert sessions_line("sessions payments --max 1")?.note.starts_with("Looked at the first 1 waiting and 1 failed messages.\n")
+        let none = sessions_line("sessions orders")?
+        assert none.text == "" && none.note.starts_with("No message with a session ID was found.")
+        assert sessions_line("sessions orders --json")?.text == "[]"
+    }
+}
+
+test "a state that is not text is printed as Base64 with a note" {
+    let raw: Vec<u8> = [0xFFu8, 0x00u8, 0x10u8]
+    let out = state_output("s", .Some(raw))
+    assert out.text == "/wAQ" && out.note == "The state is not text: 3 bytes, printed as Base64."
+    let text = state_output("s", .Some(std.bytes.of_str("{\"a\":1}")))
+    assert text.text == "{\"a\":1}" && text.note == ""
+    let none = state_output("s", .None)
+    assert none.text == "" && none.note == "This session has no state."
+}
+
+test "peek marks the messages that were set aside" {
+    provide { sb_core.MemRead(sb_core.MemStore.seeded()) } {
+        let lines = sessions_line("peek payments")?.text.split("\n")
+        assert lines[0].contains("STATE") && lines[2].contains("set aside") && !lines[1].contains("set aside")
+        assert !sessions_line("peek orders")?.text.contains("STATE")
+    }
+}
+
+test "the state of a session is read, and cleared only with yes" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 3, sessions: true })
+        defer b.stop()
+        provide { std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+            let cfg = config_of(b)
+            assert state_line("session-state orders --session s1", cfg)?.text == "halfway"
+            let preview = state_line("session-state orders --session s1 --clear", cfg)?
+            assert preview.text == "Would clear the state of the session s1 of orders. The app that handles this session loses what it stored there."
+            assert preview.note.contains("--yes") && preview.tally is .None
+            assert state_line("session-state orders --session s1", cfg)?.text == "halfway"
+            let done = state_line("session-state orders --session s1 --clear --yes", cfg)?
+            assert done.text == "Cleared the state of the session s1 of orders." && done.tally == .Some(Tally { count: 1 })
+            assert state_line("session-state orders --session s1", cfg)?.note == "This session has no state."
+        }
+    }
+}
+
+test "the state of a sample session is printed" {
+    provide { sb_client.AmqpNative, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+        let out = state_line("session-state payments --session acct-402 --demo", sb_core.ConnectionConfig.demo())?
+        assert out.text.contains("PAY-88012")
+    }
+}
+
+test "clearing a state is logged with the session" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let log = ChangeLog { path: "/home/changes.jsonl", from: "command line", r#namespace: "ns" }
+        let command = parse_args("session-state orders --session s1 --clear --yes".split(" "))?.command
+        assert command.manages() && !command.changes() && wanted(command) is .Some(_)
+        assert record_change(log, command, .Ok(Output { text: "", tally: .Some(Tally { count: 1 }) })) == ""
+        let lines = sb_core.read_changes(log.path, 5)
+        assert lines.len() == 1 && lines[0].change == "clear state" && lines[0].entity == "orders" && lines[0].target == "s1" && lines[0].count == 1
+        assert lines[0].sentence() == "Cleared the state of the session s1 of orders"
+        for line in ["session-state orders --session s1", "session-state orders --session s1 --clear", "sessions orders"] {
+            assert wanted(parse_args(line.split(" "))?.command) is .None
+        }
+    }
+}

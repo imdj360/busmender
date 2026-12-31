@@ -1,0 +1,114 @@
+namespace sb_core
+
+/// Waiting and failed messages read, each, to find the sessions.
+pub const SESSION_REACH: u32 = 1000
+
+/// What the peeked messages say about one session. Service Bus cannot list sessions.
+@derive(Eq)
+pub struct SessionInfo {
+    id: str
+    waiting: u64 = 0
+    deferred: u64 = 0
+    scheduled: u64 = 0
+    failed: u64 = 0
+    oldest_utc: str = ""
+}
+
+@derive(std.Default)
+pub struct SessionList {
+    /// Those with the most messages to receive first.
+    sessions: Vec<SessionInfo> = []
+    waiting_reached_end: bool = true
+    failed_reached_end: bool = true
+    reach: u32 = 0
+}
+
+pub fn sessions_of(waiting: Vec<ServiceBusMessage>, failed: Vec<ServiceBusMessage>) -> Vec<SessionInfo> {
+    let out: Vec<SessionInfo> = []
+    let at: Map<str, u64> = Map.new()
+    for (messages, dead) in [(waiting.clone(), false), (failed.clone(), true)] {
+        for m in messages {
+            if m.session_id.is_empty() { continue }
+            if !at.contains_str(m.session_id) {
+                at.insert(m.session_id.clone(), out.len())
+                out.push(SessionInfo { id: m.session_id.clone() })
+            }
+            let i = at.get(m.session_id) ?? 0
+            if dead {
+                out[i].failed += 1
+            } else if m.deferred {
+                out[i].deferred += 1
+            } else if !m.scheduled_for_utc.is_empty() {
+                out[i].scheduled += 1
+            } else {
+                out[i].waiting += 1
+            }
+            let arrived = m.enqueued_time_utc
+            if !arrived.is_empty() && (out[i].oldest_utc.is_empty() || arrived < out[i].oldest_utc) { out[i].oldest_utc = arrived.clone() }
+        }
+    }
+    out.sort_by { a, b =>
+        let (x, y) = (a.waiting + a.deferred, b.waiting + b.deferred)
+        if x != y { y.cmp(x) } else { a.id.cmp(b.id) }
+    }
+    out
+}
+
+/// Reads up to `max` waiting and `max` failed messages, without locking them.
+pub fn find_sessions(entity: str, max: u32) -> SessionList needs { ServiceBusRead } fails { SbError } {
+    let waiting = peek_up_to(entity, .Active, 0, max)?
+    let failed = peek_up_to(entity, .DeadLetter, 0, max)?
+    SessionList {
+        sessions: sessions_of(waiting, failed)
+        waiting_reached_end: waiting.len() < max.to_u64()
+        failed_reached_end: failed.len() < max.to_u64()
+        reach: max
+    }
+}
+
+/// How far it looked, when a list holds more than that; empty otherwise.
+pub fn SessionList.reach_note(l: SessionList) -> str {
+    if l.waiting_reached_end && l.failed_reached_end { return "" }
+    let n = l.reach
+    let count = if n < 1000 { "$n" } else { "${n / 1000},${"${1000 + n % 1000}"[1..4]}" }
+    "Looked at the first $count waiting and $count failed messages."
+}
+
+/// The state as text, or `.None` when it is not text that is safe to show.
+pub fn state_text(state: Vec<u8>) -> Option<str> {
+    let text = std.text.from_utf8_slice(state.view_of()) ?? return .None
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let control = (c < 0x20 && c != '\n' && c != '\r' && c != '\t') || c == 0x7F || (c == 0xC2 && text.byte(i + 1) < 0xA0)
+        if control { return .None }
+    }
+    .Some(text)
+}
+
+/// What to search for to see only the messages of a session.
+pub fn session_search(id: str) -> str { "session=\"${id.replace("\"", "\"\"")}\"" }
+
+/// A state that a receiver stored for a session, in the sample data.
+pub struct DemoState {
+    id: str
+    data: Vec<u8>
+}
+
+pub fn MemStore.session_state(s: MemStore, path: str, session_id: str) -> Option<Vec<u8>> fails { SbError } {
+    for b in s.buckets {
+        if b.entity.path != path { continue }
+        for x in b.states { if x.id == session_id { return .Some(x.data.clone()) } }
+        return .None
+    }
+    fail SbError.EntityNotFound { path: path.clone() }
+}
+
+pub fn MemStore.clear_session_state(mut s: MemStore, path: str, session_id: str) fails { SbError } {
+    for i in 0..s.buckets.len() {
+        if s.buckets[i].entity.path != path { continue }
+        let kept = s.buckets[i].states.filter { x => x.id != session_id }
+        s.buckets[i].states = kept
+        return
+    }
+    fail SbError.EntityNotFound { path: path.clone() }
+}

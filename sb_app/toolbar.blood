@@ -117,6 +117,7 @@ fn draw_menu(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             if s.selected_entity_info() is .Some(e) {
                 if e.kind == .Subscription { draw_menu_item(mut v, "ent_rules", "Filters…", col_text(), .OpenRules { path: e.path.clone() }) }
                 draw_menu_item(mut v, "ent_settings", "Settings…", col_text(), .EditEntity { path: e.path.clone() })
+                if e.requires_session && e.kind != .Topic { draw_menu_item(mut v, "ent_sessions", "Sessions…", col_text(), .Session { act: .Open }) }
                 draw_menu_item(mut v, "btn_import", "Import Messages…", if s.can_write() { col_text() } else { col_text_muted() }, .Import { act: .Ask })
                 draw_divider_h(mut v, "menu_div")
             }

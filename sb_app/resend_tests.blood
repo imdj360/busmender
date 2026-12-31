@@ -33,11 +33,11 @@ test "demo resend keeps subject, session and properties" {
     send_msg(mut s, .SubmitSend)
     assert !s.status_is_error
     let active = s.mem_store.peek("payments", .Active, 0, 50)?
-    assert active.len() == 2
-    assert active[1].body == "fixed"
-    assert active[1].subject == "PaymentCaptured"
-    assert active[1].session_id == "acct-402"
-    assert active[1].props == active[0].props
+    assert active.len() == 3
+    assert active[2].body == "fixed"
+    assert active[2].subject == "PaymentCaptured"
+    assert active[2].session_id == "acct-402"
+    assert active[2].props == active[0].props
 }
 
 test "editing a message that is not text keeps its body" {

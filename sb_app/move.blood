@@ -101,6 +101,7 @@ fn AppState.move_notes(s: AppState) -> Vec<str> {
     let m = s.moving
     let kept = if m.sub_queue.is_dlq() { "" } else { " Scheduled messages stay." }
     let notes: Vec<str> = ["The oldest go first. Messages that are not loaded or are hidden by the filter move as well.$kept"]
+    if !s.set_aside_note().is_empty() { notes.push(s.set_aside_note()) }
     if m.guessed { notes.push("BusMender cannot see how many messages there are, so it moves as many as are loaded.") }
     let target = sb_core.trim_entity_path(m.target)
     if target.is_empty() || !s.move_problem().is_empty() { return notes }

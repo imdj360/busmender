@@ -77,6 +77,7 @@ pub struct DemoBucket {
     settings: Vec<EntitySetting> = []
     rules: Vec<SubscriptionRule> = []
     policies: Vec<Policy> = []
+    states: Vec<DemoState> = []
     next_seq: u64 = 100
 }
 
@@ -234,6 +235,18 @@ pub fn MemStore.seeded() -> MemStore {
                 MessageProp { key: "idempotencyKey", value: "idem-9841-v1" },
             ]
         },
+        ServiceBusMessage {
+            sequence_number: 411
+            message_id: "pay-88013"
+            correlation_id: "corr-checkout-90aa"
+            session_id: "acct-117"
+            content_type: "application/json"
+            subject: "PaymentAwaitingApproval"
+            delivery_count: 1
+            enqueued_time_utc: "2026-12-30T15:20:00Z"
+            body: r#"{"paymentId":"PAY-88013","amount":1200.00,"currency":"EUR","status":"awaiting-approval"}"#
+            deferred: true
+        },
     ]
     let payments_dlq: Vec<ServiceBusMessage> = [
         ServiceBusMessage {
@@ -266,7 +279,8 @@ pub fn MemStore.seeded() -> MemStore {
         }
         active: payments_active
         dlq: payments_dlq
-        next_seq: 411
+        states: [DemoState { id: "acct-402", data: std.bytes.of_str(r#"{"lastPayment":"PAY-88012","captured":1}"#) }]
+        next_seq: 412
     })
 
     // 3. inventory-sync queue
@@ -399,7 +413,6 @@ pub fn MemStore.peek(
 ) -> Vec<ServiceBusMessage> fails { SbError } {
     for b in s.buckets {
         if b.entity.path == entity_path {
-            if b.entity.status == "Disabled" { fail SbError.Refused { detail: "$entity_path is paused, so its messages cannot be read" } }
             let src = match sub_queue {
                 .Active => b.active
                 .DeadLetter => b.dlq
@@ -493,6 +506,7 @@ priv fn MemStore.deliver(mut s: MemStore, target_path: str, msg: ServiceBusMessa
             let copy = msg.clone()
             copy.sequence_number = b.next_seq
             copy.delivery_count = 0
+            copy.deferred = false
             copy.enqueued_time_utc = "2026-12-30T16:00:00Z"
             copy.dead_letter_reason = ""
             copy.dead_letter_error_description = ""
@@ -602,7 +616,7 @@ priv fn MemStore.stored(s: MemStore, entity_path: str, sub_queue: SubQueue, seq:
     fail SbError.EntityNotFound { path: entity_path.clone() }
 }
 
-/// Deletes the oldest messages, or all of them when `max_count` is 0. Scheduled ones stay.
+/// Deletes the oldest messages, or all of them when `max_count` is 0. Scheduled and deferred ones stay.
 pub fn MemStore.purge(mut s: MemStore, entity_path: str, sub_queue: SubQueue, max_count: u32) -> u32 fails { SbError } {
     s.check_receives(entity_path)?
     for b in mut s.buckets {
@@ -610,7 +624,7 @@ pub fn MemStore.purge(mut s: MemStore, entity_path: str, sub_queue: SubQueue, ma
             let kept: Vec<ServiceBusMessage> = []
             let removed: u32 = 0
             for m in if sub_queue.is_dlq() { b.dlq.clone() } else { b.active.clone() } {
-                if !m.scheduled_for_utc.is_empty() || (max_count > 0 && removed == max_count) {
+                if !m.scheduled_for_utc.is_empty() || m.deferred || (max_count > 0 && removed == max_count) {
                     kept.push(m.clone())
                 } else {
                     removed += 1
@@ -652,13 +666,13 @@ pub fn MemStore.delete_messages(mut s: MemStore, entity_path: str, sub_queue: Su
     fail SbError.EntityNotFound { path: entity_path.clone() }
 }
 
-/// Moves the oldest messages, up to `max_count`. Scheduled ones stay.
+/// Moves the oldest messages, up to `max_count`. Scheduled and deferred ones stay.
 pub fn MemStore.move_messages(mut s: MemStore, entity_path: str, sub_queue: SubQueue, target_path: str, max_count: u32) -> u32 fails { SbError } {
     s.check_receives(entity_path)?
     let moved: u32 = 0
     for m in s.peek(entity_path, sub_queue, 0, std.u32.MAX)? {
         if moved == max_count { break }
-        if !m.scheduled_for_utc.is_empty() { continue }
+        if !m.scheduled_for_utc.is_empty() || m.deferred { continue }
         let _ = s.deliver(target_path, m)?
         moved += 1
     }

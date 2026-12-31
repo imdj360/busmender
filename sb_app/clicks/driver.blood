@@ -121,7 +121,8 @@ fn settle(mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std
 }
 
 fn is_busy(s: sb_app.AppState) -> bool {
-    s.is_loading() || s.is_working() || !s.pending_listings.is_empty() || (s.group.running && !s.group.paused) || s.purge.running || s.moving.running || s.trace.is_busy() || s.deletion.running
+    s.is_loading() || s.is_working() || s.importing.running || s.across.running || s.cancel_all.running || s.cancel_all.scanning || s.policy.loading || s.policy.saving || s.sessions.loading || s.sessions.reading || s.sessions.clearing
+        || s.pending_policy_key is .Some(_) || !s.pending_listings.is_empty() || (s.group.running && !s.group.paused) || s.purge.running || s.moving.running || s.trace.is_busy() || s.deletion.running
         || s.entity_form.saving || s.rules.loading || s.rules.saving || s.pending_settings is .Some(_)
         || s.pending_write is .Some(_) || s.pending_change is .Some(_) || s.pending_purge is .Some(_) || s.pending_move is .Some(_)
         || s.vault_running || !s.vault_queue.is_empty()

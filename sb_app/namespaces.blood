@@ -212,6 +212,15 @@ fn AppState.stop_changes_in(mut s: AppState, cfg: sb_core.ConnectionConfig) {
     if s.importing.running && s.importing.config == cfg { s.stop_import() }
     if s.across.running && (s.across.source == cfg || s.across.target_config == cfg) { s.stop_across() }
     if s.cancel_all.running && s.cancel_all.config == cfg { s.stop_cancel_all() }
+    // Reading a state takes the session, so it is dropped like a change.
+    if s.pending_session_state is .Some(r) && r.config == cfg {
+        s.pending_session_state = .None
+        s.sessions.reading = false
+    }
+    if s.pending_session_clear is .Some(r) && r.config == cfg {
+        s.pending_session_clear = .None
+        s.sessions.clearing = false
+    }
 }
 
 priv fn AppState.list_later(mut s: AppState, id: u64) {

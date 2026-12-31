@@ -2618,7 +2618,7 @@ int32_t sb_amqp_session_state(
     pn_session_t *ssn = pn_session(ctx.driver.connection);
     pn_session_open(ssn);
     const int64_t item_ms = timeout_ms > 0 ? timeout_ms : 10000;
-    bool ok = false, too_large = false;
+    bool ok = false, too_large = false, unanswered = false;
     if (sb_cbs_auth(&ctx, ssn, host, &(sb_grant){ entity_path, sas_token }, 1) == 0) {
         pn_link_t *held = sb_session_link(ssn, 0, entity_path, session_id, item_ms);
         if (sb_await_session(&ctx, held, item_ms) == SB_SESSION_HELD) {
@@ -2638,13 +2638,17 @@ int32_t sb_amqp_session_state(
             pn_message_free(req);
             if (answer && !clear) *found = sb_read_state(answer, out_buf, out_cap, out_len, &too_large) ? 1 : 0;
             ok = answer != NULL && !too_large;
+            unanswered = clear && sent && !answer && !refused;
             pn_message_free(answer);
             pn_link_close(held);
         } else if (!ctx.err[0]) {
             snprintf(ctx.err, sizeof(ctx.err), "the session is in use");
         }
     }
-    if (!ok) snprintf(err, sizeof(err), "%s", too_large ? "the state is too large to show" : ctx.err[0] ? ctx.err : "the state could not be read");
+    if (!ok) {
+        const char *why = too_large ? "the state is too large to show" : ctx.err[0] ? ctx.err : clear ? "no answer" : "the state could not be read";
+        snprintf(err, sizeof(err), "%s%s", unanswered ? "the state may or may not have been cleared: " : "", why);
+    }
     sb_ctx_close(&ctx);
     if (!ok) return write_err(err_buf, err_cap, err_len, err);
     *err_len = 0;

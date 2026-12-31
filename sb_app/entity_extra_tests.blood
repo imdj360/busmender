@@ -109,13 +109,13 @@ test "read-only mode does not start a copy" {
     assert !s.entity_form.is_new()
 }
 
-test "a paused queue is marked, and peeking it says why" {
+test "a paused queue is marked, and its messages can still be seen" {
     let s = demo_window()
     s.read_only = false
     send_msg(mut s, .EditEntity { path: "orders" })
     send_msg(mut s, .EntityExtra { act: .SetStatus { status: "Disabled" } })
     send_msg(mut s, .SubmitEntity)
-    assert s.status_text.contains("paused") || s.status_text.contains("disabled")
+    assert !s.status_is_error && !s.messages.is_empty()
     let scene = demo_scene(s)
     let ix = 0u64
     while ix < s.entities.len() && s.entities[ix].path != "orders" { ix += 1 }

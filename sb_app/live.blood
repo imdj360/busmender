@@ -77,6 +77,12 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         s.write_running = true
         return .Some(.ChangePolicy { change })
     }
+    if s.pending_session_clear is .Some(r) {
+        let request = r.clone()
+        s.pending_session_clear = .None
+        s.write_running = true
+        return .Some(.ClearSession { request })
+    }
     if s.take_scan_job() is .Some(job) { return .Some(job) }
     if s.take_try_job() is .Some(job) { return .Some(job) }
     if s.take_watch_job() is .Some(job) { return .Some(job) }
@@ -103,6 +109,18 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         s.pending_policy_key = .None
         s.reads_running += 1
         return .Some(.ReadPolicyKey { request })
+    }
+    if s.pending_sessions is .Some(r) && s.reads_running < MAX_READS {
+        let request = r.clone()
+        s.pending_sessions = .None
+        s.reads_running += 1
+        return .Some(.ReadSessions { request })
+    }
+    if s.pending_session_state is .Some(r) && s.reads_running < MAX_READS {
+        let request = r.clone()
+        s.pending_session_state = .None
+        s.reads_running += 1
+        return .Some(.ReadSessionState { request })
     }
     if s.pending_rules is .Some(r) && s.reads_running < MAX_READS {
         let request = r.clone()
@@ -185,6 +203,12 @@ pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult)
         }
         .ReadRules { request, rules, error } => s.apply_rules(request, rules, error)
         .ReadPolicies { request, policies, error } => s.apply_policies(request, policies, error)
+        .Sessions { request, list, error } => s.apply_sessions(request, list, error)
+        .SessionState { request, state, error } => s.apply_session_state(request, state, error)
+        .SessionCleared { request, error } => {
+            s.apply_session_cleared(request, error)
+            s.name_status(request.config)
+        }
         // Only `pump_live_copying` takes the key to the clipboard; here it is dropped.
         .PolicyKey { request, connection, error } => { let _ = s.take_policy_key(request, connection, error) }
         .ChangePolicy { change, error } => {

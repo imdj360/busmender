@@ -48,6 +48,7 @@ fn wanted(command: Command) -> Option<Wanted> {
         .ChangeFilter { entity, name, .. } => .Some(Wanted { change: "change filter", entity: entity.clone(), target: name.clone() })
         .DeleteFilter { entity, name, .. } => .Some(Wanted { change: "delete filter", entity: entity.clone(), target: name.clone() })
         .Delete { entity, .. } => .Some(Wanted { change: "delete entity", entity: entity.clone() })
+        .SessionState { entity, session_id, .. } => .Some(Wanted { change: "clear state", entity: entity.clone(), target: session_id.clone() })
         .CancelAll { entity, .. } => .Some(Wanted { change: "cancel", entity: entity.clone() })
         .ChangeSettings { entity, .. } => .Some(Wanted { change: "update", entity: entity.clone() })
         .Create { path, .. } => .Some(Wanted { change: "create", entity: path.clone() })

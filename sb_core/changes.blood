@@ -129,6 +129,7 @@ pub fn Change.sentence(c: Change) -> str {
         "add policy" => "Added the policy $target to $entity"
         "delete policy" => "Deleted the policy $target from $entity"
         "renew policy" => "Renewed the keys of the policy $target of $entity"
+        "clear state" => "Cleared the state of the session $target of $entity"
         _ => "${c.change}: $n on $entity"
     }
     let how = match c.outcome {

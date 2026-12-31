@@ -1,0 +1,59 @@
+namespace sb_cli
+
+fn list_sessions(entity: str, max: u32, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let found = sb_core.find_sessions(entity, max)?
+    let notes: Vec<str> = []
+    if found.sessions.is_empty() { notes.push("No message with a session ID was found.") }
+    let reach = found.reach_note()
+    if !reach.is_empty() { notes.push(reach) }
+    notes.push("Sessions without messages cannot be found.")
+    let note = notes[0].clone()
+    for i in 1..notes.len() { note = "$note\n${notes[i]}" }
+    let text = if json { sessions_to_json(found.sessions) } else if found.sessions.is_empty() { "" } else { session_table(found.sessions) }
+    Output { text, note }
+}
+
+priv fn session_table(sessions: Vec<sb_core.SessionInfo>) -> str {
+    let rows: Vec<Vec<str>> = [["SESSION", "WAITING", "SET ASIDE", "SCHEDULED", "FAILED", "OLDEST ARRIVAL"]]
+    for s in sessions {
+        rows.push([printable(s.id), "${s.waiting}", "${s.deferred}", "${s.scheduled}", "${s.failed}", printable(s.oldest_utc)])
+    }
+    table(rows)
+}
+
+priv fn sessions_to_json(sessions: Vec<sb_core.SessionInfo>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for s in sessions {
+        w.begin_object()
+        w.field_str("sessionId", s.id)
+        w.field_u64("waiting", s.waiting)
+        w.field_u64("deferred", s.deferred)
+        w.field_u64("scheduled", s.scheduled)
+        w.field_u64("failed", s.failed)
+        w.field_str("oldestEnqueuedTimeUtc", s.oldest_utc)
+        w.end_object()
+    }
+    w.end_array()
+    pretty(w.finish())
+}
+
+fn state_output(session_id: str, state: Option<Vec<u8>>) -> Output {
+    let .Some(bytes) = state else { return Output { text: "", note: "This session has no state." } }
+    if sb_core.state_text(bytes) is .Some(text) { return Output { text: text.clone() } }
+    Output { text: std.enc.base64_str(bytes.view_of(), .Standard), note: "The state is not text: ${bytes.len()} bytes, printed as Base64." }
+}
+
+/// Reads or clears the state of a session, which takes the session for a moment.
+pub fn run_session_state(call: Invocation, cfg: sb_core.ConnectionConfig) -> Output needs { sb_client.AmqpNative, std.sys.Clock, sb_client.AccessTokens } fails { sb_core.SbError } {
+    let .SessionState { entity, session_id, clear, confirmed } = call.command else { return Output { text: "" } }
+    let session = "the session ${printable(session_id)} of ${printable(entity)}"
+    if clear && !confirmed {
+        return Output { text: "Would clear the state of $session. The app that handles this session loses what it stored there.", note: "Nothing was changed. Add --yes to do it." }
+    }
+    // Only a read reaches the sample data, as --demo cannot be combined with --yes.
+    if cfg.mode == .Demo { return state_output(session_id, sb_core.MemStore.seeded().session_state(entity, session_id)?) }
+    let state = sb_client.live_session_state(cfg, entity, session_id, clear)?
+    if clear { return Output { text: "Cleared the state of $session.", tally: .Some(Tally { count: 1 }) } }
+    state_output(session_id, state)
+}

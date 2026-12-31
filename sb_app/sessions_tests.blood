@@ -1,0 +1,329 @@
+namespace sb_app
+
+priv fn ses(mut s: AppState, move a: SessionAct) { send_msg(mut s, .Session { act: a }) }
+
+priv fn session(id: str, waiting: u64, failed: u64) -> sb_core.SessionInfo { sb_core.SessionInfo { id: id.clone(), waiting, failed } }
+
+priv fn demo_sessions() -> AppState {
+    let s = demo_window()
+    send_msg(mut s, .SelectEntity { path: "payments" })
+    ses(mut s, .Open)
+    s
+}
+
+priv fn session_queue() -> AppState {
+    let s = live_state(1u16, "orders")
+    s.entities = [sb_core.EntityInfo { kind: .Queue, name: "orders", path: "orders", requires_session: true }]
+    s
+}
+
+priv fn asked_list(mut s: AppState) -> sb_client.SettingsRequest {
+    let .Some(.ReadSessions { request }) = s.take_live_job() else {
+        assert false
+        return sb_client.SettingsRequest { id: 0, config: sb_core.ConnectionConfig.demo(), path: "" }
+    }
+    request.clone()
+}
+
+priv fn asked_state(mut s: AppState) -> sb_client.SessionRequest {
+    let .Some(.ReadSessionState { request }) = s.take_live_job() else {
+        assert false
+        return sb_client.SessionRequest { id: 0, config: sb_core.ConnectionConfig.demo(), path: "", session_id: "" }
+    }
+    request.clone()
+}
+
+priv fn asked_clear(mut s: AppState) -> sb_client.SessionRequest {
+    let .Some(.ClearSession { request }) = s.take_live_job() else {
+        assert false
+        return sb_client.SessionRequest { id: 0, config: sb_core.ConnectionConfig.demo(), path: "", session_id: "" }
+    }
+    request.clone()
+}
+
+/// A live dialog that lists the sessions `a` and `b`.
+priv fn live_sessions() -> AppState {
+    let s = session_queue()
+    ses(mut s, .Open)
+    let request = asked_list(mut s)
+    s.apply_live_result(.Sessions { request, list: sb_core.SessionList { sessions: [session("a", 2, 0), session("b", 0, 1)] }, error: "" })
+    s
+}
+
+/// A live dialog that shows the state of `a`.
+priv fn live_shown() -> AppState {
+    let s = live_sessions()
+    ses(mut s, .ShowState { id: "a" })
+    let request = asked_state(mut s)
+    s.apply_live_result(.SessionState { request, state: .Some(std.bytes.of_str("{\"step\":1}")), error: "" })
+    s
+}
+
+priv fn session_card() -> ui.Id { ui.Id.root().child("root").child("ses_backdrop").child("ses_card") }
+
+priv fn drawn(s: AppState, id: ui.Id) -> bool { demo_scene(s).rect_of(id) is .Some(_) }
+
+test "the menu offers the sessions only for a queue or subscription with sessions" {
+    let item = ui.Id.root().child("root").child("menu_backdrop").child("menu_card").child("ent_sessions")
+    let s = demo_window()
+    send_msg(mut s, .OpenMenu)
+    assert !drawn(s, item)
+    send_msg(mut s, .SelectEntity { path: "payments" })
+    send_msg(mut s, .OpenMenu)
+    let scene = demo_scene(s)
+    let .Some(at) = scene.rect_of(item) else { assert false; return }
+    let .Some(settings) = scene.rect_of(ui.Id.root().child("root").child("menu_backdrop").child("menu_card").child("ent_settings")) else { assert false; return }
+    assert at.y > settings.y
+    click_corner(mut scene, mut s, item)
+    assert s.modal == .Sessions && s.sessions.entity == "payments"
+}
+
+test "the sessions of the sample data are listed, and searched when there are many" {
+    let s = demo_sessions()
+    assert s.listed_sessions().map { x => x.id.clone() } == ["acct-117", "acct-402", "acct-891"]
+    assert !drawn(s, session_card().child("ses_search"))
+    let many: Vec<sb_core.SessionInfo> = []
+    for i in 0..9 { many.push(session("order-$i", 1, 0)) }
+    s.sessions.list = sb_core.SessionList { sessions: many }
+    assert drawn(s, session_card().child("ses_search"))
+    ses(mut s, .SetSearch { text: "R-7" })
+    assert s.listed_sessions().len() == 1 && s.listed_sessions()[0].id == "order-7"
+}
+
+test "a click on a session shows only its messages" {
+    let s = demo_sessions()
+    s.sub_queue = .Active
+    s.reload_demo_messages()
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, session_card().child("ses_list").index(0).child("s_text"))
+    assert s.modal == .None && s.message_filter == "session=\"acct-117\"" && s.sub_queue == .Active
+    assert sb_core.filter_messages(s.messages, s.message_filter).len() == 1 && s.selected_seq == 411
+
+    ses(mut s, .Open)
+    ses(mut s, .Show { id: "acct-891" })
+    assert s.sub_queue == .DeadLetter && s.selected_seq == 398
+    ses(mut s, .Open)
+    ses(mut s, .Show { id: "acct-402" })
+    assert s.sub_queue == .Active && s.selected_seq == 410
+}
+
+test "a state is shown only with Read-Only off" {
+    let s = demo_sessions()
+    ses(mut s, .ShowState { id: "acct-402" })
+    assert s.sessions.shown is .None && s.state_shown() == ""
+    s.read_only = false
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, session_card().child("ses_list").index(1).child("s_state"))
+    assert s.modal == .Sessions && s.message_filter == ""
+    assert s.state_shown() == "{\n  \"lastPayment\": \"PAY-88012\",\n  \"captured\": 1\n}"
+    ses(mut s, .ShowState { id: "acct-891" })
+    assert s.state_shown() == "No state"
+    assert !drawn(s, session_card().child("ses_state").child("ses_acts"))
+    ses(mut s, .AskClear)
+    assert !s.sessions.asking
+}
+
+test "a state that is not text is shown in hex and copied as Base64" {
+    let s = demo_sessions()
+    let data: Vec<u8> = []
+    for i in 0..312 { data.push((i % 256).to_u8()) }
+    s.sessions.shown = .Some(ShownState { id: "x", data: .Some(data) })
+    let shown = s.state_shown()
+    assert shown.starts_with("Not text: 312 bytes\nThe first 64 in hex:\n00 01 02 03 ") && shown.ends_with(" 3e 3f")
+    ses(mut s, .CopyState)
+    let .Copy { text } = s.clip else { assert false; return }
+    assert text.starts_with("AAECAwQF") && s.status_text == "Copied the state of x as Base64"
+}
+
+test "a long state is cut on screen and copied whole" {
+    let s = demo_sessions()
+    let long = "é"
+    for _ in 0..12 { long = "$long$long" }
+    s.sessions.shown = .Some(ShownState { id: "x", data: .Some(std.bytes.of_str(long)) })
+    assert s.state_shown().len() < 4200 && s.state_shown().ends_with("\nThe rest is not shown. Copy takes all of it.")
+    ses(mut s, .CopyState)
+    let .Copy { text } = s.clip else { assert false; return }
+    assert text == long
+}
+
+test "a sample state is cleared only after a second yes" {
+    let s = demo_sessions()
+    s.read_only = false
+    ses(mut s, .ShowState { id: "acct-402" })
+    ses(mut s, .ConfirmClear)
+    assert s.mem_store.session_state("payments", "acct-402")? is .Some(_)
+    ses(mut s, .AskClear)
+    assert s.sessions.asking
+    ses(mut s, .Keep)
+    ses(mut s, .ConfirmClear)
+    assert s.mem_store.session_state("payments", "acct-402")? is .Some(_)
+    ses(mut s, .AskClear)
+    ses(mut s, .ConfirmClear)
+    assert s.mem_store.session_state("payments", "acct-402")? is .None
+    assert s.state_shown() == "No state" && s.status_text == "Cleared the state of the session acct-402 of payments"
+}
+
+test "the sessions are read in the background and late answers are dropped" {
+    let s = session_queue()
+    ses(mut s, .Open)
+    assert s.sessions.loading
+    let late = asked_list(mut s)
+    assert late.path == "orders" && late.config == s.config
+    send_msg(mut s, .CloseModal)
+    ses(mut s, .Open)
+    s.apply_live_result(.Sessions { request: late, list: sb_core.SessionList { sessions: [session("old", 1, 0)] }, error: "" })
+    assert s.sessions.loading && s.listed_sessions().is_empty()
+    let now = asked_list(mut s)
+    s.apply_live_result(.Sessions { request: now, list: sb_core.SessionList {}, error: "access denied" })
+    assert s.sessions.error == "Could not look for sessions: access denied" && s.reads_running == 0
+}
+
+test "a state is read in the background and a late one is dropped" {
+    let s = live_sessions()
+    ses(mut s, .ShowState { id: "a" })
+    assert s.sessions.reading
+    let late = asked_state(mut s)
+    assert late.session_id == "a" && late.path == "orders" && late.config == s.config
+    send_msg(mut s, .CloseModal)
+    ses(mut s, .Open)
+    s.apply_live_result(.SessionState { request: late, state: .Some(std.bytes.of_str("old")), error: "" })
+    assert s.sessions.shown is .None
+    let list = asked_list(mut s)
+    s.apply_live_result(.Sessions { request: list, list: sb_core.SessionList { sessions: [session("b", 1, 0)] }, error: "" })
+    ses(mut s, .ShowState { id: "b" })
+    let failing = asked_state(mut s)
+    s.apply_live_result(.SessionState { request: failing, state: .None, error: "Service Bus refused: a receiver is using this session right now" })
+    assert s.sessions.shown is .None && !s.sessions.reading && s.sessions.error == "Could not read the state: Service Bus refused: a receiver is using this session right now"
+    assert s.journal.open is .None && s.reads_running == 0
+}
+
+test "clearing a live state is one change, written down with the session and never the state" {
+    let s = live_shown()
+    assert s.state_shown() == "{\n  \"step\": 1\n}"
+    ses(mut s, .AskClear)
+    ses(mut s, .ConfirmClear)
+    assert s.write_is_busy() && s.sessions.clearing
+    let request = asked_clear(mut s)
+    assert request.session_id == "a" && request.path == "orders" && request.config == s.config
+    assert s.write_running
+    s.apply_live_result(.SessionCleared { request, error: "" })
+    assert !s.write_running && !s.sessions.clearing && s.state_shown() == "No state"
+    assert s.status_text == "Cleared the state of the session a of orders" && !s.status_is_error
+    let .Some(open) = s.journal.open else { assert false; return }
+    let c = open.change.clone()
+    assert c.change == "clear state" && c.entity == "orders" && c.target == "a" && c.count == 1 && c.detail == ""
+}
+
+test "a clear that failed or has an unknown outcome says so" {
+    let s = live_shown()
+    ses(mut s, .AskClear)
+    ses(mut s, .ConfirmClear)
+    let refused = asked_clear(mut s)
+    s.apply_live_result(.SessionCleared { request: refused, error: "Service Bus refused: no" })
+    assert s.status_is_error && s.status_text == "Could not clear the state of the session a: Service Bus refused: no"
+    assert s.sessions.error == s.status_text && s.sessions.shown is .Some(_)
+
+    // The window writes the line of a change before the next one can be confirmed.
+    s.journal.open = .None
+    ses(mut s, .AskClear)
+    ses(mut s, .ConfirmClear)
+    let lost = asked_clear(mut s)
+    s.apply_live_result(.SessionCleared { request: lost, error: "connection failed: the state may or may not have been cleared: timed out" })
+    assert s.status_text.starts_with("It is not known whether the state of the session a was cleared: ")
+    assert s.sessions.shown is .None
+    let .Some(open) = s.journal.open else { assert false; return }
+    assert sb_core.change_outcome(open.change.detail, open.uncertain) == "unclear"
+}
+
+test "a clear waits for no other change, and Read-Only drops one that has not started" {
+    let s = live_shown()
+    s.write_running = true
+    ses(mut s, .AskClear)
+    ses(mut s, .ConfirmClear)
+    assert s.pending_session_clear is .None
+    s.write_running = false
+    ses(mut s, .AskClear)
+    ses(mut s, .ConfirmClear)
+    send_msg(mut s, .ToggleReadOnly)
+    assert s.read_only && s.pending_session_clear is .None && !s.write_is_busy() && !s.sessions.clearing
+    ses(mut s, .ShowState { id: "a" })
+    assert s.take_live_job() is .None
+}
+
+test "the dialog says how far it looked and that empty sessions are not found" {
+    let s = live_sessions()
+    assert !drawn(s, session_card().child("ses_reach"))
+    assert drawn(s, session_card().child("ses_empty_note"))
+    s.sessions.list.waiting_reached_end = false
+    s.sessions.list.reach = sb_core.SESSION_REACH
+    assert drawn(s, session_card().child("ses_reach"))
+}
+
+test "the sessions dialog fits in the smallest window" {
+    let s = live_shown()
+    s.parked = [Namespace { id: 9, config: sb_core.ConnectionConfig.demo() }]
+    let many: Vec<sb_core.SessionInfo> = []
+    for i in 0..30 {
+        let x = session("a-rather-long-session-id-0123456789-0123456789-0123456789-0123456789-$i", 1000, 1000)
+        x.deferred = 1000
+        x.scheduled = 1000
+        x.oldest_utc = "2026-12-30T15:48:15Z"
+        many.push(x)
+    }
+    let first = many[0].id.clone()
+    s.sessions.list = sb_core.SessionList { sessions: many, waiting_reached_end: false, reach: sb_core.SESSION_REACH }
+    let long = "{\"a\":1}"
+    for _ in 0..8 { long = "$long $long" }
+    s.sessions.shown = .Some(ShownState { id: first, data: .Some(std.bytes.of_str(long)) })
+    s.sessions.error = "Could not clear the state of the session a: Service Bus refused: a receiver is using this session right now"
+    for asking in [false, true] {
+        if asking { ses(mut s, .AskClear) }
+        let scene = ui.Scene.open<Msg>(1024, 960.0, 600.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+        let .Some(card) = scene.rect_of(session_card()) else { assert false; return }
+        assert card.y >= 0.0 && card.bottom() <= 600.0
+        let .Some(close) = scene.rect_of(session_card().child("ses_btns").child("ses_close")) else { assert false; return }
+        assert close.bottom() <= card.bottom()
+    }
+}
+
+test "messages that were set aside are counted, named before a purge or move, and can be deleted" {
+    let s = demo_window()
+    s.read_only = false
+    send_msg(mut s, .SelectSubQueue { sq: .Active })
+    assert s.set_aside_count() == 0 && s.set_aside_note() == ""
+    for b in mut s.mem_store.buckets { if b.entity.path == "orders" { b.active[1].deferred = true } }
+    s.reload_demo_messages()
+    assert s.set_aside_count() == 1
+    assert s.set_aside_note() == "Messages that a receiver set aside stay."
+    send_msg(mut s, .AskMove)
+    assert s.move_notes().contains("Messages that a receiver set aside stay.")
+    send_msg(mut s, .CloseModal)
+    let card = ui.Id.root().child("root").child("prg_backdrop").child("prg_card")
+    send_msg(mut s, .AskPurge)
+    assert drawn(s, card.child("prg_warn").child("prg_aside"))
+    send_msg(mut s, .CloseModal)
+
+    send_msg(mut s, .TickMessage { seq: 1043 })
+    send_msg(mut s, .AskDeleteTicked)
+    send_msg(mut s, .ConfirmDeleteMessages)
+    assert s.mem_store.peek("orders", .Active, 0, 50)?.all { m => m.sequence_number != 1043 }
+
+    send_msg(mut s, .SelectSubQueue { sq: .DeadLetter })
+    assert s.set_aside_note() == ""
+    send_msg(mut s, .AskPurge)
+    assert !drawn(s, card.child("prg_warn").child("prg_aside"))
+}
+
+test "the inspector says what a message that was set aside can do" {
+    let s = demo_window()
+    send_msg(mut s, .SelectSubQueue { sq: .Active })
+    let note = ui.Id.root().child("root").child("app_root").child("main_body").child("queue_area").child("panes").child("inspector").child("aside_note")
+    assert !drawn(s, note)
+    send_msg(mut s, .SelectEntity { path: "payments" })
+    send_msg(mut s, .SelectMessage { seq: 411 })
+    assert drawn(s, note)
+    let .Some(m) = s.selected_message() else { assert false; return }
+    assert set_aside_text(m) == "A receiver set this message aside (deferred). Only that receiver can fetch it, by its number #411. You can send a copy with Edit & Resend, or delete it."
+}

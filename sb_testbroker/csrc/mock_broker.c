@@ -855,7 +855,8 @@ static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
         c->mgmt_reply = NULL;
         if (is_operation(m, "com.microsoft:cancel-scheduled-message")) c->mgmt_reply = answer_cancel(c->b, m);
         else if (is_operation(m, "com.microsoft:receive-by-sequence-number")) c->mgmt_reply = answer_deferred(c, m);
-        else if (is_operation(m, "com.microsoft:get-session-state") || is_operation(m, "com.microsoft:set-session-state")) c->mgmt_reply = answer_state(c, m);
+        else if (is_operation(m, "com.microsoft:get-session-state")) c->mgmt_reply = answer_state(c, m);
+        else if (is_operation(m, "com.microsoft:set-session-state")) c->mgmt_reply = c->b->flags & FLAG_IGNORE_SENDS ? NULL : answer_state(c, m);
         else if (!is_operation(m, "com.microsoft:schedule-message")) c->mgmt_reply = refusal(501, "unknown operation");
         else if (!(c->b->flags & FLAG_IGNORE_SENDS)) c->mgmt_reply = answer_schedule(c->b, target, m);
     } else if (strstr(target, "/$management")) {

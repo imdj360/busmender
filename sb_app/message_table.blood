@@ -81,10 +81,11 @@ fn draw_message_list(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look 
         // There is no room for this next to the words about conditions.
         let plain = sb_core.condition_count(s.message_filter) == 0
         let scheduled = if plain && !s.sub_queue.is_dlq() && s.selected_entity_info() is .Some(e) && e.scheduled_count > 0 { ", ${e.scheduled_count} scheduled" } else { "" }
+        let aside = if plain && s.set_aside_count() > 0 { ", ${s.set_aside_count()} set aside" } else { "" }
         // As high with buttons as without, so that the rows stay where they are when one is ticked.
         v.row("msg_foot", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0), gap: 6.0, align: .Center }) { mut v =>
             if ticked.is_empty() {
-                v.text("msg_count", "${s.shown_label(filtered.len())}$scheduled", note_st)
+                v.text("msg_count", "${s.shown_label(filtered.len())}$scheduled$aside", note_st)
             } else {
                 // A narrow list has no room for the number next to four buttons, and Compare implies it.
                 if ticked.len() != 2 || width >= 360.0 { v.text("tick_count", "${ticked.len()} selected", text_style(mut v, col_text(), font_medium(12.0))) }
@@ -135,6 +136,7 @@ priv fn draw_message_row(s: AppState, m: sb_core.ServiceBusMessage, cols: TableW
     })
     let seq = m.sequence_number
     let is_scheduled = !m.scheduled_for_utc.is_empty()
+    let tries = if is_scheduled { "Scheduled" } else if m.deferred { "Set aside" } else { "${m.delivery_count}" }
     let id_font = font_medium(12.5)
     let text_font = font_regular(12.0)
     let time_font = font_tabular(11.5)
@@ -162,7 +164,7 @@ priv fn draw_message_row(s: AppState, m: sb_core.ServiceBusMessage, cols: TableW
         if cols.subject > 0.0 {
             v.text_box("mr_about", fit_text(mut v, about, text_font, cols.subject), ui.Sizing.fixed(cols.subject), .Hug, text_style(mut v, if is_scheduled { col_alert() } else { col_text_secondary() }, text_font))
         }
-        let tries_color = if is_scheduled || m.delivery_count >= 5 { col_alert() } else { col_text_muted() }
-        v.text_box("mr_tries", if is_scheduled { "Scheduled" } else { "${m.delivery_count}" }, ui.Sizing.fixed(TRIES_W), .Hug, right_style(mut v, tries_color, font_tabular(11.5)))
+        let tries_color = if is_scheduled || (m.delivery_count >= 5 && !m.deferred) { col_alert() } else { col_text_muted() }
+        v.text_box("mr_tries", tries, ui.Sizing.fixed(TRIES_W), .Hug, right_style(mut v, tries_color, font_tabular(11.5)))
     }
 }

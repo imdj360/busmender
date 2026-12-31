@@ -31,6 +31,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 READ, DEAD, DEDUP, SEED = "clicks-read", "clicks-dead", "clicks-dedup", "clicks-seed"
 PICK = "clicks-pick"
 TRIAL, FROM, TO, TODUP, CHAIN = "clicks-trial", "clicks-from", "clicks-to", "clicks-todup", "clicks-chain"
+TOOL, TOOL_LIKE, TOOL_FAILED, TOOL_FILE, TOOL_TOPIC = "clicks-tool", "clicks-tool-like", "clicks-tool-failed", "clicks-tool-file", "clicks-tool-topic"
+TOOL_SESSIONS = "clicks-tool-sessions"
 NEW, FULL, TOPIC, TOPIC2 = "clicks-new", "clicks-full", "clicks-topic", "clicks-topic2"
 BINARY = bytes(range(256))
 FAILED = ServiceBusSubQueue.DEAD_LETTER
@@ -102,6 +104,20 @@ class Azure:
         with self.client.get_queue_sender(FROM) as sender:
             sender.schedule_messages(chain("later"), datetime.now(timezone.utc) + timedelta(hours=3))
         self.fail(self.client.get_subscription_receiver(CHAIN, "s1"), 1)
+
+    def prepare_tools(self):
+        self.admin.create_queue(TOOL, max_delivery_count=7, user_metadata="a<b & c")
+        self.admin.create_queue(TOOL_FAILED)
+        self.admin.create_queue(TOOL_FILE)
+        self.admin.create_topic(TOOL_TOPIC)
+        self.admin.create_subscription(TOOL_TOPIC, "s1")
+        self.send(self.client.get_queue_sender(TOOL), [message(f"t{n}", n) for n in range(1, 4)])
+        self.admin.create_queue(TOOL_SESSIONS, requires_session=True)
+        self.send(self.client.get_queue_sender(TOOL_SESSIONS), [ServiceBusMessage("{}", message_id=f"e{n}", session_id=f"cust {n % 3}") for n in range(12)])
+        with self.client.get_queue_receiver(TOOL_SESSIONS, session_id="cust 1") as receiver:
+            receiver.session.set_state('{"step":2}')
+            receiver.defer_message(receiver.receive_messages(1, max_wait_time=20)[0])
+        self.send(self.client.get_topic_sender(TOOL_TOPIC), [message(f"f{n}", n) for n in range(1, 11)])
 
     @staticmethod
     def send(sender, messages):
@@ -363,6 +379,89 @@ class Checks:
         got = len(self.a.peek(self.a.client.get_subscription_receiver(CHAIN, "s1", sub_queue=FAILED))), ids(self.a.waiting(TO)).count("event")
         self.a.check(got == (0, 1), "the failed message of a subscription is in the other queue", got)
 
+    def tool_queue(self, name, want, what):
+        def now():
+            q = self.a.admin.get_queue(name)
+            return q.status, (q.forward_dead_lettered_messages_to or "").split("/")[-1], q.max_delivery_count, q.user_metadata
+        got = once(now, lambda x: x == want)
+        self.a.check(got == want, what, got)
+
+    def tool_paused(self):
+        self.tool_queue(TOOL, ("Disabled", TOOL_FAILED, 7, "a<b & c"), "the queue is paused, forwards its failed messages, and kept the rest")
+
+    def tool_copied(self):
+        self.tool_queue(TOOL_LIKE, ("Active", TOOL_FAILED, 7, "a<b & c"), "the new queue has the same settings, and works")
+
+    def tool_working(self):
+        self.tool_queue(TOOL, ("Active", "", 7, "a<b & c"), "it works again and forwards nothing")
+
+    def tool_one_more(self):
+        self.a.send(self.a.client.get_queue_sender(TOOL), [message("t-new", 9)])
+
+    def tool_schedule(self):
+        with self.a.client.get_queue_sender(TOOL) as sender:
+            sender.schedule_messages([message(f"s{n}", n) for n in range(60)], datetime.now(timezone.utc) + timedelta(hours=3))
+
+    def tool_cancelled(self):
+        got = ids(self.a.waiting(TOOL))
+        self.a.check(got == ["t-new", "t1", "t2", "t3"], "the scheduled messages are gone, and no other", got)
+
+    def tool_file(self):
+        out = [{"messageId": f"i{n}", "subject": "Imported", "contentType": "application/json", "body": json.dumps({"n": n}), "bodyFormat": "text",
+                "properties": {"amount": str(n), "tenant": "acme"}, "propertyTypes": {"amount": "number"}} for n in range(1, 121)]
+        with open(f"{self.folder}/tool.json", "w") as f:
+            json.dump(out, f)
+
+    def tool_imported(self):
+        got = [(m.message_id, m.subject, body(m), typed(m)) for m in self.a.waiting(TOOL_FILE)]
+        want = [(f"i{n}", "Imported", json.dumps({"n": n}).encode(), {"amount": (int, n), "tenant": (str, "acme")}) for n in range(1, 121)]
+        self.a.check(got == want, "all 120 arrived as they are in the file, in order", got[:2])
+
+    def tool_policy(self):
+        rules = once(lambda: self.a.admin.get_queue(TOOL).authorization_rules or [], lambda x: x)
+        got = [(r.key_name, sorted(r.rights)) for r in rules]
+        self.key = rules[0].primary_key if rules else ""
+        self.a.check(got == [("worker", ["Listen", "Manage", "Send"])], "the policy has all three rights", got)
+
+    def tool_renewed(self):
+        rules = once(lambda: self.a.admin.get_queue(TOOL).authorization_rules or [], lambda x: x and x[0].primary_key != self.key)
+        self.a.check(len(rules) == 1 and rules[0].primary_key != self.key, "it has another key")
+
+    def tool_state_cleared(self):
+        with self.a.client.get_queue_receiver(TOOL_SESSIONS, session_id="cust 1") as receiver:
+            got = receiver.session.get_state()
+        self.a.check(got is None, "the session has no state any more", got)
+
+    def session_queue(self):
+        out = []
+        for n in range(3):
+            out += self.a.peek(self.a.client.get_queue_receiver(TOOL_SESSIONS, session_id=f"cust {n}"))
+        return ids(out)
+
+    def tool_aside_deleted(self):
+        got = self.session_queue()
+        self.a.check(got == sorted(f"e{n}" for n in range(12) if n != 1), "only the message that was set aside is gone", got)
+
+    def tool_sessions_emptied(self):
+        got = self.session_queue()
+        self.a.check(got == [], "the other eleven are gone, from all three sessions", got)
+
+    def tool_copied_across(self):
+        with ServiceBusClient.from_connection_string(os.environ["BUSMENDER_SECOND_NAMESPACE"]) as other:
+            got = [(m.message_id, body(m)) for m in self.a.peek(other.get_queue_receiver(TOOL))]
+        self.a.check(got == [(f"i{n}", json.dumps({"n": n}).encode()) for n in (1, 2, 3)], "the three are in the other namespace", got)
+        self.a.check(len(self.a.waiting(TOOL_FILE)) == 120, "the originals are still there")
+
+
+def once(read, good):
+    """Azure answers from several servers, and some know of a change a moment later."""
+    for _ in range(10):
+        got = read()
+        if good(got):
+            break
+        time.sleep(0.5)
+    return got
+
 
 def seconds(d):
     return int(d.total_seconds()) if isinstance(d, timedelta) else d
@@ -420,13 +519,27 @@ def flows(host, program):
     return azure, click(azure, "flows", host, program)
 
 
+def tools(host, program):
+    azure = Azure(host)
+    azure.prepare_tools()
+    second = os.environ.get("BUSMENDER_SECOND_NAMESPACE")
+    if not second:
+        return azure, click(azure, "tools", host, program)
+    other = ServiceBusAdministrationClient.from_connection_string(second)
+    other.create_queue(TOOL)
+    try:
+        return azure, click(azure, "tools", host, program)
+    finally:
+        other.delete_queue(TOOL)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("namespace", help="such as my-test-namespace.servicebus.windows.net")
     p.add_argument("--clean", action="store_true", help="first delete the clicks-* entities of an earlier run")
-    p.add_argument("--only", choices=["messages", "entities", "flows"], help="run one of the three parts")
+    p.add_argument("--only", choices=["messages", "entities", "flows", "tools"], help="run one of the four parts")
     args = p.parse_args()
-    parts = [f for f in (messages, entities, flows) if args.only in (None, f.__name__)]
+    parts = [f for f in (messages, entities, flows, tools) if args.only in (None, f.__name__)]
 
     program = os.path.join(ROOT, "target", "clicks")
     subprocess.run(["blood", "build", "sb_app.clicks.main", "-o", program], cwd=ROOT, check=True)

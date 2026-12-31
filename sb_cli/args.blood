@@ -86,6 +86,11 @@ pub enum Command {
     RenewPolicy { entity: str, name: str, confirmed: bool }
     /// Prints the connection string of a policy, which holds its key.
     PolicyConnection { entity: str, name: str }
+    /// The sessions of the first `max` waiting and failed messages.
+    Sessions { entity: str, max: u32 }
+    /// Prints the state of a session, or with `clear` removes it. Without `confirmed`, only tells
+    /// what clearing would do.
+    SessionState { entity: str, session_id: str, clear: bool, confirmed: bool }
     /// Names of the templates that the app saved.
     Templates
     /// The newest `max` lines of the log of changes.
@@ -116,12 +121,12 @@ pub struct UsageError {
 }
 
 const MAX_MESSAGES: u64 = 5000
-const FLAGS: [str; 11] = ["--new-ids", "--help", "--json", "--demo", "--emulator", "--dlq", "--active", "--all", "--yes", "--allow-changes", "--allow-deletes"]
+const FLAGS: [str; 12] = ["--clear", "--new-ids", "--help", "--json", "--demo", "--emulator", "--dlq", "--active", "--all", "--yes", "--allow-changes", "--allow-deletes"]
 
 /// Whether running `c` changes entities or filters.
 pub fn Command.manages(c: Command) -> bool {
     match c {
-        .AddFilter { .. } | .ChangeFilter { .. } | .DeleteFilter { confirmed: true, .. } | .Delete { confirmed: true, .. } | .ChangeSettings { confirmed: true, .. } | .Create { .. } | .AddPolicy { .. } | .DeletePolicy { confirmed: true, .. } | .RenewPolicy { confirmed: true, .. } => true
+        .AddFilter { .. } | .ChangeFilter { .. } | .DeleteFilter { confirmed: true, .. } | .Delete { confirmed: true, .. } | .ChangeSettings { confirmed: true, .. } | .Create { .. } | .AddPolicy { .. } | .DeletePolicy { confirmed: true, .. } | .RenewPolicy { confirmed: true, .. } | .SessionState { clear: true, confirmed: true, .. } => true
         _ => false
     }
 }
@@ -165,6 +170,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let changes: Vec<sb_core.EntitySetting> = []
     let like = ""
     let rights = ""
+    let clear = false
 
     if args.is_empty() { return Invocation { command: .Help } }
     refuse_connection_strings(args)?
@@ -234,6 +240,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
                 if first == 0 { fail UsageError { detail: "--first needs a number from 1" } }
             }
             "--yes" => { confirmed = true }
+            "--clear" => { clear = true }
             "--file" => { file = value_of(args, a, inline, mut i)? }
             "--new-ids" => { new_ids = true }
             "--allow-changes" => { allow_changes = true }
@@ -430,6 +437,18 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             need_policy_name(filter_name)?
             Command.PolicyConnection { entity, name: filter_name }
         }
+        "sessions" => {
+            max_words = 2
+            options.push("--max")
+            Command.Sessions { entity, max: (max ?? sb_core.SESSION_REACH.to_u64()).to_u32() }
+        }
+        "session-state" => {
+            max_words = 2
+            options = ["--demo", "--emulator", "--saved", "--session", "--clear", "--yes"]
+            if draft.session_id.is_empty() { fail UsageError { detail: "--session is missing; 'busmender sessions' lists the IDs" } }
+            if confirmed && !clear { fail UsageError { detail: "--yes goes with --clear" } }
+            Command.SessionState { entity, session_id: draft.session_id.clone(), clear, confirmed }
+        }
         "delete" => {
             max_words = 2
             options.push("--yes")
@@ -574,6 +593,8 @@ pub fn with_entity(command: Command, fallback: str) -> Command fails { UsageErro
         .DeleteFilter { entity, name, confirmed } => .DeleteFilter { entity: entity_or(entity, fallback)?, name: name.clone(), confirmed }
         .Reasons { entity, max } => .Reasons { entity: entity_or(entity, fallback)?, max }
         .Policies { entity } => .Policies { entity: entity_or(entity, fallback)? }
+        .Sessions { entity, max } => .Sessions { entity: entity_or(entity, fallback)?, max }
+        .SessionState { entity, session_id, clear, confirmed } => .SessionState { entity: entity_or(entity, fallback)?, session_id: session_id.clone(), clear, confirmed }
         .AddPolicy { entity, name, rights } => .AddPolicy { entity: entity_or(entity, fallback)?, name: name.clone(), rights }
         .DeletePolicy { entity, name, confirmed } => .DeletePolicy { entity: entity_or(entity, fallback)?, name: name.clone(), confirmed }
         .RenewPolicy { entity, name, confirmed } => .RenewPolicy { entity: entity_or(entity, fallback)?, name: name.clone(), confirmed }

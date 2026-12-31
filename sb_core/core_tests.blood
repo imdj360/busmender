@@ -187,8 +187,8 @@ test "resend copies an active message, keeps unedited fields and leaves the orig
     let store = MemStore.seeded()
     let new_seq = store.resend("payments", "payments", 410, MessageDraft { message_id: "new", content_type: "", body: "fixed" })?
     let active = store.peek("payments", .Active, 0, 50)?
-    assert active.len() == 2
-    let copy = active[1]
+    assert active.len() == 3
+    let copy = active[2]
     assert copy.sequence_number == new_seq
     assert copy.message_id == "new"
     assert copy.body == "fixed"
