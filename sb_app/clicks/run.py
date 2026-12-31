@@ -29,6 +29,8 @@ from azure.servicebus import ServiceBusClient, ServiceBusMessage, ServiceBusSubQ
 from azure.servicebus.management import ServiceBusAdministrationClient, SqlRuleFilter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Two with the reason BadJson, and more of the other than a group replay takes in one batch.
+FAILED_COUNT = 122
 READ, DEAD, DEDUP, SEED = "clicks-read", "clicks-dead", "clicks-dedup", "clicks-seed"
 PICK = "clicks-pick"
 TRIAL, FROM, TO, TODUP, CHAIN = "clicks-trial", "clicks-from", "clicks-to", "clicks-todup", "clicks-chain"
@@ -76,10 +78,10 @@ class Azure:
         text[1] = ServiceBusMessage(BINARY, message_id="m2", content_type="application/octet-stream")
         text[3] = ServiceBusMessage(PACKED, message_id="m4", content_type="application/json")
         self.send(self.client.get_queue_sender(READ), text)
-        self.send(self.client.get_queue_sender(DEAD), [message(f"d{n}", n=n) for n in range(1, 48)])
+        self.send(self.client.get_queue_sender(DEAD), [message(f"d{n}", n=n) for n in range(1, FAILED_COUNT + 1)])
         self.send(self.client.get_queue_sender(DEDUP), [message(f"u{n}", n=n) for n in range(1, 4)])
         self.send(self.client.get_topic_sender(SEED), [message(f"t{n}", n=n) for n in range(1, 3)])
-        self.fail(self.client.get_queue_receiver(DEAD), 47, lambda id: "BadJson" if id in ("d1", "d2") else "Timeout")
+        self.fail(self.client.get_queue_receiver(DEAD), FAILED_COUNT, lambda id: "BadJson" if id in ("d1", "d2") else "Timeout")
         self.fail(self.client.get_queue_receiver(DEDUP), 3)
         self.fail(self.client.get_subscription_receiver(SEED, "s1"), 2)
 
@@ -220,11 +222,11 @@ class Checks:
 
     def export_reason(self):
         e = exported(self.folder)
-        self.a.check(len(e) == 45 and {m["deadLetterReason"] for m in e} == {"Timeout"}, "the 45 messages with that reason are in the file", len(e))
+        self.a.check(len(e) == FAILED_COUNT - 2 and {m["deadLetterReason"] for m in e} == {"Timeout"}, "all messages with that reason are in the file", len(e))
 
     def still_the_same(self):
         got = len(self.a.waiting(DEAD)), len(self.a.dead(DEAD)), self.a.admin.get_queue(DEAD).max_delivery_count
-        self.a.check(got == (0, 47, 10), "nothing changed while Read-Only was on", got)
+        self.a.check(got == (0, FAILED_COUNT, 10), "nothing changed while Read-Only was on", got)
 
     def resent(self):
         m = {x.message_id: x for x in self.a.waiting(READ)}
@@ -241,17 +243,17 @@ class Checks:
         waiting, dead = self.a.waiting(DEAD), self.a.dead(DEAD)
         n = int(waiting[0].message_id[1:]) if waiting else 0
         good = len(waiting) == 1 and n in (1, 2) and body(waiting[0]) == b'{"repaired":true}' and kept(waiting[0], n)
-        self.a.check(good and len(dead) == 46 and f"d{n}" not in ids(dead), "the edited copy arrived and its original is gone", (ids(waiting), len(dead)))
+        self.a.check(good and len(dead) == FAILED_COUNT - 1 and f"d{n}" not in ids(dead), "the edited copy arrived and its original is gone", (ids(waiting), len(dead)))
 
     def group_stopped(self):
         waiting, dead = self.a.waiting(DEAD), self.a.dead(DEAD)
-        everything = sorted(f"d{n}" for n in range(1, 48))
-        self.a.check(ids(waiting + dead) == everything and 1 < len(waiting) < 46, f"after Stop, {len(waiting) - 1} were replayed and none is lost or doubled", (len(waiting), len(dead)))
+        everything = sorted(f"d{n}" for n in range(1, FAILED_COUNT + 1))
+        self.a.check(ids(waiting + dead) == everything and 1 < len(waiting) < FAILED_COUNT - 1, f"after Stop, {len(waiting) - 1} were replayed and none is lost or doubled", (len(waiting), len(dead)))
 
     def group_done(self):
         waiting, dead = self.a.waiting(DEAD), self.a.dead(DEAD)
-        good = len(waiting) == 46 and len(dead) == 1 and dead[0].dead_letter_reason == "BadJson"
-        self.a.check(good and ids(waiting + dead) == sorted(f"d{n}" for n in range(1, 48)), "all 45 arrived once, and the other reason stayed", (len(waiting), len(dead)))
+        good = len(waiting) == FAILED_COUNT - 1 and len(dead) == 1 and dead[0].dead_letter_reason == "BadJson"
+        self.a.check(good and ids(waiting + dead) == sorted(f"d{n}" for n in range(1, FAILED_COUNT + 1)), "all of them arrived once, and the other reason stayed", (len(waiting), len(dead)))
         same = [m.message_id for m in waiting if int(m.message_id[1:]) > 2 and not (kept(m, int(m.message_id[1:])) and json.loads(body(m)) == {"n": int(m.message_id[1:])})]
         self.a.check(not same, "the copies have the same body and properties", same)
 

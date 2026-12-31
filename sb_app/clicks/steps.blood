@@ -294,7 +294,7 @@ fn open_second(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState)
     d.press(mut s, "$SIDE/entity_scroll/ns_$whole/ns_head/ns_toggle")
     d.type_in(mut s, "$SIDE/entity_top/entity_search", "clicks-de")
     d.click(mut s, turn, row_in(s, whole, DEAD))
-    d.check(s.namespace_id == whole && s.selected_entity == DEAD && s.messages.len() == 47 && !s.read_only, "a click on a queue of the first one goes back to it", s)
+    d.check(s.namespace_id == whole && s.selected_entity == DEAD && s.messages.len() == 50 && !s.read_only, "a click on a queue of the first one goes back to it", s)
 }
 
 fn Drive.add_prop(mut d: Drive, mut s: sb_app.AppState, ix: u64, kind: sb_core.PropKind, name: str, value: str) needs { std.sys.Stdio } {
@@ -305,10 +305,18 @@ fn Drive.add_prop(mut d: Drive, mut s: sb_app.AppState, ix: u64, kind: sb_core.P
     d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_props/#$ix/p_value", value)
 }
 
+fn load_all(mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Clock } {
+    while s.has_more {
+        send(mut s, .LoadMore)
+        settle(mut s, turn)
+    }
+}
+
 fn replay(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), dir: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     say("REPLAY")
     d.open(mut s, turn, DEAD)
-    d.check(s.sub_queue == .DeadLetter && s.messages.len() == 47, "a queue with only dead letters opens on them", s)
+    load_all(mut s, turn)
+    d.check(s.sub_queue == .DeadLetter && s.messages.len() == 122, "a queue with only dead letters opens on them", s)
     d.save(mut s, dir, "$PANE/msg_scroll/#0/rh_export", "one reason")
     ask("export-reason")
     d.press(mut s, "$PANE/msg_scroll/#0/rh_toggle")
@@ -321,7 +329,7 @@ fn replay(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     ask("replayed-edited")
 
     d.click(mut s, turn, "$PANE/msg_scroll/#0/rh_replay")
-    d.check(s.modal == .ReplayGroup && s.group.items.len() == 45, "Replay all asks before it replays 45", s)
+    d.check(s.modal == .ReplayGroup && s.group.items.len() == 120, "Replay all asks before it replays 120", s)
     d.press(mut s, "rgr_backdrop/rgr_card/rgr_btns/rgr_cancel")
     d.check(s.modal == .None && !s.group.running, "Cancel replays nothing", s)
     d.click(mut s, turn, "$PANE/msg_scroll/#0/rh_replay")
@@ -333,6 +341,7 @@ fn replay(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     d.check(s.status_text.contains("not tried"), "Stop stops between batches: ${s.status_text}", s)
     ask("group-stopped")
     d.click(mut s, turn, "$QUEUE/btn_refresh")
+    load_all(mut s, turn)
     d.click(mut s, turn, "$PANE/msg_scroll/#0/rh_replay")
     d.press(mut s, "rgr_backdrop/rgr_card/rgr_btns/rgr_go")
     let whole = s.namespace_id
@@ -343,7 +352,7 @@ fn replay(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     d.check(!s.status_is_error && !s.group.running && s.namespace_id == second && s.messages.len() == 3, "the replay finishes where it began: ${s.status_text}", s)
     ask("group-done")
     let after = s.parked[0].entities.clone()
-    for e in after { if e.path == DEAD { d.check(e.active_count == 46 && e.dlq_count == 1, "the counts of the other namespace are up to date", s) } }
+    for e in after { if e.path == DEAD { d.check(e.active_count == 121 && e.dlq_count == 1, "the counts of the other namespace are up to date", s) } }
     d.click(mut s, turn, "$SIDE/entity_scroll/ns_$second/ns_head/ns_close")
     d.check(s.namespace_id == whole && s.parked.is_empty(), "closing a namespace goes back to the other", s)
     d.type_in(mut s, "$SIDE/entity_top/entity_search", "clicks")
