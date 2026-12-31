@@ -117,7 +117,7 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
         bg: .Some(col_pane())
         pad: ui.Insets.all(12.0)
     })
-    let search_st = input_style(mut v)
+    let search_st = input_style(mut v, s.entity_filter)
 
     v.col("sidebar", ui.Box { w: ui.Sizing.fixed(250.0), h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
         v.row("entity_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -292,7 +292,7 @@ priv fn draw_message_list(s: AppState, mut v: ui.View<Msg>) {
     }
 
     let filtered = sb_core.filter_messages(s.messages, s.message_filter)
-    let search_st = input_style(mut v)
+    let search_st = input_style(mut v, s.message_filter)
 
     v.col("msg_pane", ui.Box { w: ui.Sizing.fixed(400.0), h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
         v.col("msg_hdr_grp", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
@@ -711,14 +711,14 @@ priv fn draw_connect_modal(s: AppState, mut v: ui.View<Msg>) {
                 "cm_input",
                 "Endpoint=sb://…;SharedAccessKey=…  or  myns.servicebus.windows.net",
                 s.conn_input,
-                ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(36.0), style: input_style(mut v) },
+                ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(36.0), style: input_style(mut v, s.conn_input) },
                 { move text => Msg.SetConnInput { text } },
             )
             v.field(
                 "cm_name",
                 "Name, to save it in the macOS Keychain (optional)",
                 s.conn_name,
-                ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) },
+                ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.conn_name) },
                 { move text => Msg.SetConnName { text } },
             )
             if !s.conn_error.is_empty() {
@@ -804,7 +804,7 @@ priv fn draw_replay_id_modal(s: AppState, mut v: ui.View<Msg>) {
     v.col("rid_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
         close_on_escape(mut v)
         v.col("rid_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
-            v.text("rid_title", "Replay DLQ #${s.replay_source_seq} with a new message ID?", title_st)
+            v.text("rid_title", "Replay message #${s.replay_source_seq} with a new message ID?", title_st)
             v.col("rid_warn", ui.Box { w: .Fill, h: .Hug, style: warning_box_style(mut v) }) { mut v =>
                 v.text("rid_warn_txt", s.repeated_id_warning(), text_style(mut v, col_amber(), font_regular(12.0)))
             }
@@ -892,7 +892,7 @@ priv fn draw_purge_modal(s: AppState, mut v: ui.View<Msg>) {
                 v.text("prg_warn_undo", "It cannot be undone. Export the messages first if you may need them.", warn_st)
             }
             v.text("prg_ask", "Type ${s.purge.entity} to confirm:", sub_st)
-            v.field("prg_name", s.purge.entity, s.purge.typed, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetPurgeName { text } })
+            v.field("prg_name", s.purge.entity, s.purge.typed, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.purge.typed) }, { move text => Msg.SetPurgeName { text } })
             v.row("prg_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.spacer("prg_sp", .Fill, .Hug)
                 v.button_styled("prg_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
@@ -981,7 +981,7 @@ struct FieldLabel {
 priv fn draw_entity_field(mut v: ui.View<Msg>, text: FieldLabel, value: str, field: EntityField) {
     v.col("ef_$field", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         v.text("l", text.label, text_style(mut v, col_text_secondary(), font_medium(11.5)))
-        v.field("f", text.hint, value, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetEntityField { field, text } })
+        v.field("f", text.hint, value, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, value) }, { move text => Msg.SetEntityField { field, text } })
     }
 }
 
@@ -1014,7 +1014,7 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
     let title = match s.send_mode {
         .New => "Send Message"
         .ResendCopy => "Edit & Resend #${s.replay_source_seq}"
-        .ReplayEdit => "Edit & Replay DLQ #${s.replay_source_seq}"
+        .ReplayEdit => "Edit & Replay Message #${s.replay_source_seq}"
     }
     let submit_label = match s.send_mode {
         .New => if s.send_at.trim().is_empty() { "Send Message" } else { "Schedule Message" }
@@ -1029,16 +1029,16 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
             v.text("sm_title", title, title_st)
 
             v.text("sm_el", "Target Entity Path", lbl_st)
-            v.field("sm_ent", "orders", s.send_entity, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendEntity { text } })
+            v.field("sm_ent", "orders", s.send_entity, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_entity) }, { move text => Msg.SetSendEntity { text } })
 
             v.row("sm_ids", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                 v.col("sm_mid_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                     v.text("sm_mid_l", "Message ID", lbl_st)
-                    v.field("sm_mid", empty_hint, s.send_msg_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendMsgId { text } })
+                    v.field("sm_mid", empty_hint, s.send_msg_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_msg_id) }, { move text => Msg.SetSendMsgId { text } })
                 }
                 v.col("sm_cid_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                     v.text("sm_cid_l", "Correlation ID", lbl_st)
-                    v.field("sm_cid", empty_hint, s.send_corr_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendCorrId { text } })
+                    v.field("sm_cid", empty_hint, s.send_corr_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_corr_id) }, { move text => Msg.SetSendCorrId { text } })
                 }
             }
 
@@ -1052,24 +1052,24 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
             v.row("sm_meta", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                 v.col("sm_sid_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                     v.text("sm_sid_l", "Session ID", lbl_st)
-                    v.field("sm_sid", if s.lacks_session_id() { "required by this entity" } else { empty_hint }, s.send_session_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendSessionId { text } })
+                    v.field("sm_sid", if s.lacks_session_id() { "required by this entity" } else { empty_hint }, s.send_session_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_session_id) }, { move text => Msg.SetSendSessionId { text } })
                 }
                 v.col("sm_ct_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                     v.text("sm_ctl", "Content-Type", lbl_st)
-                    v.field("sm_ct", "application/json", s.send_content_type, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendContentType { text } })
+                    v.field("sm_ct", "application/json", s.send_content_type, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_content_type) }, { move text => Msg.SetSendContentType { text } })
                 }
             }
 
             if s.send_mode == .New {
                 v.text("sm_atl", "Deliver At", lbl_st)
-                v.field("sm_at", "now, or 30m, 2h, 1d, 2026-12-31T08:00:00Z", s.send_at, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetSendAt { text } })
+                v.field("sm_at", "now, or 30m, 2h, 1d, 2026-12-31T08:00:00Z", s.send_at, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_at) }, { move text => Msg.SetSendAt { text } })
             }
 
             v.text("sm_bl", "Payload Body", lbl_st)
             if s.send_keep_body {
                 v.text("sm_body_kept", "This body is not text, so the copy keeps it unchanged.", text_style(mut v, col_text_muted(), font_regular(12.0)))
             } else {
-                v.field("sm_body", "JSON payload", s.send_body, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(38.0), style: input_style(mut v) }, { move text => Msg.SetSendBody { text } })
+                v.field("sm_body", "JSON payload", s.send_body, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(38.0), style: input_style(mut v, s.send_body) }, { move text => Msg.SetSendBody { text } })
             }
 
             v.row("sm_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>

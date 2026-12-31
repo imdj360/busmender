@@ -139,14 +139,15 @@ pub fn btn_danger_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId {
     }
 }
 
-pub fn input_style(mut v: ui.View<Msg>) -> ui.StyleId {
+/// Dims the text of an empty field, which is its hint.
+pub fn input_style(mut v: ui.View<Msg>, value: str) -> ui.StyleId {
     v.style(ui.Style {
         bg: .Some(col_code_bg())
         border: .Some(col_border_strong())
         border_w: 1.0
         radius: 6.0
         pad: ui.Insets.xy(10.0, 6.0)
-        color: .Some(col_text())
+        color: .Some(if value.is_empty() { col_text_muted() } else { col_text() })
         font: font_regular(12.5)
     })
 }

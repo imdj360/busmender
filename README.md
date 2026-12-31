@@ -8,6 +8,8 @@ It lists queues, topics and subscriptions, shows the messages in them, and can p
 
 This is a showcase: a real tool, built to find out what a desktop app in a pre-alpha language is like. If you need a more complete tool, look at [Service Bus Explorer](https://github.com/paolosalvatori/ServiceBusExplorer), the established choice on Windows, or [Dispatched](https://github.com/Horizon-Tech-doo/dispatched), which runs on macOS, Windows and Linux. Dispatched is a public preview, and its authors say it is not ready for production use yet.
 
+**New here?** [Using BusMender](docs/guide.md) starts with a five-minute tour on sample data.
+
 ## Download
 
 There is no published release yet. The scripts in [packaging](packaging) build these files:
@@ -125,11 +127,29 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 
 ## What isn't built yet
 
+- Showing more than one namespace at a time. You can save several connections and switch between them
 - Editing forwarding or access rules
+- Adding custom properties to a message you send from the window or the command line
 - Creating or editing entities from the command line
 - Replaying a message that is not among the first 500 dead letters
 - Microsoft Entra sign-in without the Azure CLI, and for Azure Government or Azure China
 - A window for Linux, saved connections on Linux, and anything for Windows
+
+## How fast it is
+
+The command line against Dispatched 0.1.0, on the same queue in a real Azure namespace (Standard tier), from a Mac at home on 31 December 2026. Each number is the median of 6 to 24 runs:
+
+| | BusMender | Dispatched |
+|---|---|---|
+| Read 50 dead letters | **0.36 s** | 1.19 s |
+| Read 500 dead letters | **0.61 s** | 1.43 s |
+| Count 500 dead letters by reason | **0.62 s** | 1.48 s |
+| Delete 100 dead letters | **0.83 s** | 1.73 s |
+| Replay 100 dead letters | **14.4 s** | 19.5 s |
+| List queues and topics | 1.14 s | 1.08 s |
+| Start | 0.006 s | 0.006 s |
+
+Listing and starting take about the same time. Your numbers depend on your network and the distance to Azure. [bench/compare.py](bench/compare.py) repeats all of these except starting, and counts the messages after every deletion and replay.
 
 ## What Blood made easier
 
@@ -186,14 +206,29 @@ sb_app/          The app
   live           Hands work to the worker threads and applies the results
   views, theme   Drawing
   main           Command line, window and threads
+  clicks/        Clicks through the window on a real namespace
 sb_cli/          The busmender command line
 sb_testbroker/   A small AMQP broker in C, used only by tests
 sb_e2e/          Tests that run the app's logic against that broker
 packaging/       Builds the downloads for Mac and Linux
 emulator/        Docker setup for Microsoft's emulator
+bench/           Compares the speed with Dispatched
+docs/            The guide and its pictures
 ```
 
 Run `blood check`, `blood lint` and `blood test` before you send a change.
+
+### Test the window on Azure
+
+One more test needs a real namespace. It clicks through the window, without showing it, and Microsoft's own library checks every result in Azure: that a replay stopped halfway loses nothing, that a filter lets the right messages through, and that nothing changes while Read-Only is on. It takes about a minute:
+
+```sh
+pip install azure-servicebus azure-identity
+az login
+python3 sb_app/clicks/run.py <namespace>.servicebus.windows.net
+```
+
+Use a namespace for tests, on the Standard tier or higher. The test creates queues and topics named `clicks-*` and deletes them at the end.
 
 ## License
 

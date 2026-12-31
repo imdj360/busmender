@@ -100,7 +100,7 @@ priv fn draw_rule_form(s: AppState, f: RuleForm, mut v: ui.View<Msg>) {
 priv fn draw_rule_field(mut v: ui.View<Msg>, text: FieldLabel, value: str, field: RuleField) {
     v.col("rf_$field", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         v.text("l", text.label, text_style(mut v, col_text_secondary(), font_medium(11.5)))
-        v.field("f", text.hint, value, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetRuleField { field, text } })
+        v.field("f", text.hint, value, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, value) }, { move text => Msg.SetRuleField { field, text } })
     }
 }
 
@@ -117,7 +117,7 @@ fn draw_delete_modal(s: AppState, mut v: ui.View<Msg>) {
                 v.text("del_undo", "It cannot be undone. Programs that use it will start to fail.", warn_st)
             }
             v.text("del_ask", "Type ${d.path} to confirm:", text_style(mut v, col_text_secondary(), font_regular(12.0)))
-            v.field("del_name", d.path, d.typed, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v) }, { move text => Msg.SetDeleteName { text } })
+            v.field("del_name", d.path, d.typed, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, d.typed) }, { move text => Msg.SetDeleteName { text } })
             if !d.error.is_empty() { v.text("del_error", d.error, text_style(mut v, col_red(), font_regular(12.0))) }
             v.row("del_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.spacer("del_sp", .Fill, .Hug)

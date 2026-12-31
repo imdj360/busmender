@@ -168,7 +168,7 @@ priv fn AppState.apply_write(mut s: AppState, w: sb_client.LiveWrite, error: str
             .Send => "AMQP send failed: $error"
             .Cancel => "Could not cancel #${w.seq}: $error"
             .Resend => "Resend failed: $error"
-            .Replay => "DLQ replay failed: $error"
+            .Replay => "The replay failed: $error"
         }
         return
     }
@@ -176,7 +176,7 @@ priv fn AppState.apply_write(mut s: AppState, w: sb_client.LiveWrite, error: str
         .Send => "Sent message to ${w.target} via AMQP 1.0"
         .Cancel => "Cancelled #${w.seq} on ${w.target}"
         .Resend => "Sent a copy of #${w.seq} to ${w.target}"
-        .Replay => "Replayed DLQ #${w.seq} to ${w.target}"
+        .Replay => "Replayed message #${w.seq} to ${w.target}"
     }
     if w.kind == .Replay { s.forget_replayed(w, [w.seq]) }
     if w.due_ms > 0 { s.show_scheduled(w.target, w.seq, w.due_ms) }

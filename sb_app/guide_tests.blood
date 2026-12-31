@@ -1,0 +1,33 @@
+namespace sb_app
+
+fn count_of(s: AppState, path: str) -> (u64, u64) {
+    for e in s.entities { if e.path == path { return (e.active_count, e.dlq_count) } }
+    (0, 0)
+}
+
+test "the tour in docs/guide.md works as written" {
+    let s = demo_window()
+    s.modal = .Welcome
+    let scene = demo_scene(s)
+    let root = ui.Id.root().child("root")
+    click_corner(mut scene, mut s, root.child("wel_backdrop").child("wel_card").child("wel_demo"))
+    assert s.config.mode == .Demo && s.selected_entity == "orders" && s.sub_queue == .DeadLetter
+    assert s.read_only
+    let (waiting, failed) = count_of(s, "orders")
+    assert failed > 0
+
+    let app = root.child("app_root")
+    let replay = app.child("main_body").child("inspector").child("insp_actions").child("btn_replay")
+    let again = demo_scene(s)
+    click_corner(mut again, mut s, replay)
+    assert count_of(s, "orders") == (waiting, failed)
+    click_corner(mut again, mut s, app.child("toolbar").child("ro_toggle"))
+    assert !s.read_only
+    let unlocked = demo_scene(s)
+    click_corner(mut unlocked, mut s, replay)
+    assert count_of(s, "orders") == (waiting + 1, failed - 1)
+}
+
+test "the times in docs/guide.md can be typed" {
+    for text in ["5m", "14d", "never"] { assert sb_core.duration_iso(text) is .Some(_) }
+}

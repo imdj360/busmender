@@ -231,3 +231,11 @@ test "a button on the title bar does not count as a click on the bar" {
     click_corner(mut scene, mut s, toolbar_id().child("ro_toggle"))
     assert !s.wants_zoom(1_000_000_000)
 }
+
+test "an empty queue opens on its waiting messages" {
+    let s = demo_window()
+    s.sub_queue = .DeadLetter
+    s.entities.push(sb_core.EntityInfo { kind: .Queue, name: "new", path: "new" })
+    send_msg(mut s, .SelectEntity { path: "new" })
+    assert s.sub_queue == .Active
+}

@@ -1,0 +1,165 @@
+# Using BusMender
+
+This guide starts with a five-minute tour on sample data, so you need no Azure account for the first part. After that, look up what you need:
+
+- [Take the tour](#take-the-tour)
+- [Connect to Azure](#connect-to-azure)
+- [Find out why messages failed](#find-out-why-messages-failed)
+- [Send failed messages again](#send-failed-messages-again)
+- [Delete failed messages](#delete-failed-messages)
+- [Send and schedule messages](#send-and-schedule-messages)
+- [Save messages to a file](#save-messages-to-a-file)
+- [Create and change queues, topics and subscriptions](#create-and-change-queues-topics-and-subscriptions)
+- [Choose what a subscription receives](#choose-what-a-subscription-receives)
+- [Keyboard shortcuts](#keyboard-shortcuts)
+- [When something does not work](#when-something-does-not-work)
+
+To install BusMender, see [Download](../README.md#download) and [Build it](../README.md#build-it) in the README.
+
+## The words Azure uses
+
+| Word | What it means |
+|---|---|
+| **Queue** | A waiting line. Each message goes to one receiver. |
+| **Topic** | A place to send messages that several programs want. It keeps no messages itself. |
+| **Subscription** | One program's own copy of what arrives at a topic. |
+| **Dead letter** | A message that failed and was put aside. BusMender lists these under **Failed**. |
+
+## Take the tour
+
+1. Open BusMender and click **Try It with Sample Data**. Nothing you do now touches Azure.
+2. The list on the left shows queues first, then topics with their subscriptions. The grey number counts waiting messages, the red one failed messages. Click **orders**.
+3. The middle shows the failed messages of that queue, grouped by reason. Click a message, or move with the arrow keys.
+4. The right side says **why it failed**, and shows the body. **Properties** shows everything else.
+5. The buttons at the bottom are grey, because BusMender starts read-only. Click **Read-Only ON** at the top right. It now says **Write Unlocked**.
+6. Click **Replay to Queue**. The message leaves **Failed**, and **Waiting** goes up by one. That is the whole idea: find out what went wrong, fix it, and send the message again.
+
+![BusMender with a failed order, the reason, and its body](screenshot.png)
+
+## Connect to Azure
+
+Click **Connect** at the top right. There are two ways:
+
+- **With your Azure account.** Install the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) and run `az login`. Then type the address of your namespace, such as `myns.servicebus.windows.net`. Your account needs the role **Azure Service Bus Data Owner**. Being Owner of the subscription is not enough.
+- **With a connection string.** In the Azure portal, open your namespace, then **Shared access policies**, choose a policy and copy its primary connection string. Paste it into BusMender. It contains a key, so treat it like a password.
+
+![The Connect dialog with three saved connections](guide-connect.png)
+
+Fill in a name to keep the connection in the macOS Keychain. You can save as many as you like, and switch between them with **Open**. The window shows one namespace at a time.
+
+Every connection to Azure starts read-only. You can look around, and nothing can be sent, changed or deleted until you click **Read-Only ON**.
+
+## Find out why messages failed
+
+Click a queue or subscription, then **Failed**. Messages are grouped by reason, with the most common one first. Click a reason to fold its messages away.
+
+Common reasons:
+
+| Reason | What usually happened |
+|---|---|
+| `MaxDeliveryCountExceeded` | The receiver tried several times and failed each time. Look for an error in the receiver around the time the message arrived. |
+| `TTLExpiredException` | Nobody received the message before it expired. |
+| Anything else | The receiver put the message aside itself. The text below the reason is from that program. |
+
+BusMender loads 50 messages at a time. Click **Load more** at the end of the list for the next ones. The numbers next to the reasons only count what is loaded.
+
+Looking at messages does not lock or remove them, so you can do this while other programs are working.
+
+## Send failed messages again
+
+First make sure that the cause is fixed. Otherwise the messages will fail again.
+
+- **One message:** click it, then **Replay to Queue**.
+- **One message, repaired:** click it, then **Edit & Resend**. Change the body and click **Replay Message**. Properties you do not see in the dialog are kept.
+- **Every message with the same reason:** click **Replay all** next to the reason. BusMender says how many there are before it starts. You can click **Stop** at the bottom while it runs. It then finishes its current batch of up to 20 messages, and the rest stay where they are.
+
+![BusMender asks before it replays three messages](guide-replay.png)
+
+BusMender removes a failed message only after Azure has accepted the new copy.
+
+**Replaying from a subscription** sends the message to the topic, so *every* subscription of that topic receives it. The button says so.
+
+**When BusMender asks for a new message ID:** some queues drop a message when they have already seen its ID. A replayed message would then disappear. Choose **Replay with New ID**.
+
+## Delete failed messages
+
+Click **Delete All Failed…**, type the name of the queue, and click **Delete All**. This removes *all* failed messages of that queue, also those that are not loaded or are hidden by a search. It cannot be undone, so [save them to a file](#save-messages-to-a-file) first if you may need them.
+
+## Send and schedule messages
+
+Click **+ Send** and fill in the queue or topic and the body. To send it later, fill in **Deliver At** with a delay such as `30m`, `2h` or `1d`, or with a time such as `2027-01-15T08:00:00Z`. That time is in UTC.
+
+A scheduled message is listed under **Waiting**. To cancel it, click it and then **Cancel Message…**.
+
+Topics are different: Azure does not list what is scheduled on them. BusMender shows you a number when you schedule one. Keep it, as it is the only way to cancel that message.
+
+To send a copy of a waiting message, click it and then **Edit & Resend**. The original stays.
+
+## Save messages to a file
+
+Everything is saved as JSON in your Downloads folder.
+
+- **Export** above the body saves the message you see.
+- **Export** next to a reason saves the messages with that reason.
+- **Export** with a number, above the list, saves everything that is loaded and matches your search.
+
+## Create and change queues, topics and subscriptions
+
+Click **+ New** and choose **Queue**, **Topic** or **Subscription**. To change one, open it and click **Settings**. Only what you changed is sent to Azure.
+
+| Setting | What it does |
+|---|---|
+| **Lock duration** | How long a receiver may work on a message before someone else gets it. At most `5m`. |
+| **Messages expire after** | How long a message may wait, such as `14d`, or `never`. |
+| **Max deliveries** | How often a message may fail before it is moved to Failed. |
+| **Dead-letter expired messages** | Moves expired messages to Failed. When this is off, they are deleted. |
+| **Require sessions** | Messages with the same session ID are handled in order. |
+| **Detect duplicates** | Drops a message when its ID was seen before. |
+
+The last two can only be chosen when you create something. Azure does not let you change them later.
+
+To delete one, click **Delete…** in its settings and type its name. Everything in it is deleted too.
+
+## Choose what a subscription receives
+
+Open a subscription and click **Filters**. A message arrives when *at least one* filter matches.
+
+A new subscription has a filter named `$Default` that lets everything through. **As long as it is there, your own filters have no effect.** Add yours first, then delete `$Default`.
+
+![A new SQL filter that also changes the messages it matches](guide-filter.png)
+
+There are two kinds:
+
+- **SQL**, such as `amount > 100 AND region = 'eu'`
+- **Match**, for exact values, such as `sys.Label=OrderCreated, tenant=acme`
+
+Names such as `amount` are properties of the message, not fields in its body. `sys.Label` is the subject.
+
+**Change matching messages** is optional. `SET priority = 'high'` adds that property to every message that this filter lets through.
+
+## Keyboard shortcuts
+
+| Key | What it does |
+|---|---|
+| ↑ and ↓ | Previous or next message |
+| ⌘F | Search the messages in the list |
+| ⌘R | Refresh |
+| Escape | Close the dialog, without saving |
+
+## When something does not work
+
+**The buttons are grey.** Read-Only is on. Click **Read-Only ON** at the top right.
+
+**The list is empty, but the queue has messages.** Look at the other tab, **Waiting** or **Failed**. Also clear the search box: it stays filled in when you open another queue.
+
+**Signing in fails.** Run `az login` again. Check the role with your administrator: it has to be **Azure Service Bus Data Owner**, and it can take a few minutes before a new role works.
+
+**You may only read one queue.** Type its full address, such as `myns.servicebus.windows.net/orders`. That works with the smaller role **Azure Service Bus Data Receiver**.
+
+**macOS says it cannot check BusMender.** See [Download](../README.md#download).
+
+**Azure refuses a change.** The reason from Azure is in the dialog or at the bottom of the window.
+
+## From the command line
+
+`busmender` does most of this without a window, for example in scripts. See [the README](../README.md#from-the-command-line), or run `busmender help`.

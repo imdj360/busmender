@@ -1,0 +1,50 @@
+namespace sb_app.clicks
+
+/// Saved connections of the click-through stay apart from the user's own.
+const KEYCHAIN_SERVICE: str = "BusMender click-through"
+const WORKERS: u64 = 3
+
+/// Clicks through the window without showing it, against a real namespace. `azure.py` starts it,
+/// as it prepares the namespace and checks the results.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(sb_client.http_policy()), tls.Unaudited, sb_client.AmqpNative, sb_client.AzureCli, sb_vault.KeychainNative } {
+        let args = std.os.args()
+        if args.len() != 3 {
+            say("Start this with sb_app/clicks/azure.py")
+            return 2u8
+        }
+        let state = sb_app.AppState.initial(sb_core.ConnectionConfig.demo(), true, sb_client.probe_proton())
+        state.modal = .Welcome
+        let jobs = std.sync.Channel.new<sb_client.LiveJob>(0)
+        let results = std.sync.Channel.new<sb_client.LiveResult>(0)
+        let vault_jobs = std.sync.Channel.new<sb_vault.VaultJob>(0)
+        let vault_results = std.sync.Channel.new<sb_vault.VaultResult>(0)
+        let failed: u64 = 0
+        scope {
+            let vault_worker = fork {
+                provide { sb_vault.Keychain(KEYCHAIN_SERVICE) } { sb_vault.serve_vault_jobs(vault_jobs, vault_results) }
+            }
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..WORKERS { workers.push_linear(fork { sb_client.serve_live_jobs(jobs, results) }) }
+            failed = click_through(
+                mut state,
+                { mut s =>
+                    let _ = s.pump_vault(vault_jobs, vault_results)
+                    let _ = s.pump_live(jobs, results)
+                },
+                if args[0] == "messages" { .Messages } else { .Entities },
+                args[1],
+                args[2],
+            )
+            jobs.close()
+            vault_jobs.close()
+            vault_worker.cancel()
+            Vec.drain_with(move workers) { move worker => worker.cancel() }
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move results)
+        std.sync.Channel.release(move vault_jobs)
+        std.sync.Channel.release(move vault_results)
+        if failed == 0 { 0u8 } else { 1u8 }
+    }
+}

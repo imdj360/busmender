@@ -131,7 +131,7 @@ test "the result of a write stays visible while the list refreshes" {
     let refresh = s.take_read()
     s.finish_read(refresh, "x")
     assert s.messages.len() == 1
-    assert s.status_text.contains("Replayed DLQ #1")
+    assert s.status_text.contains("Replayed message #1")
 }
 
 test "a write that finishes after switching to demo mode starts no live read" {

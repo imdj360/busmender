@@ -1,0 +1,112 @@
+namespace sb_app.clicks
+
+const WIDTH: f32 = 1280.0
+const HEIGHT: f32 = 800.0
+const TIMEOUT_NS: i64 = 60_000_000_000
+
+/// Draws the window in memory and sends it real mouse and key input.
+struct Drive {
+    scene: ui.Scene<sb_app.Msg>
+    shell: ui.FakeShell = ui.FakeShell {}
+    passed: u64 = 0
+    failed: u64 = 0
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// Lets `azure.py` do its part, and waits until it is done.
+fn ask(what: str) needs { std.sys.Stdio } {
+    say("ASK $what")
+    let answer = std.bytes.Bytes.with_capacity(16)
+    try {
+        let _ = std.sys.Stdio.read_in(mut answer)?
+    } catch {
+        std.sys.IoError { kind, .. } => say("  no answer from azure.py: $kind")
+    }
+}
+
+fn on_msg(mut s: sb_app.AppState, move msg: sb_app.Msg, move cmds: ui.Cmds<sb_app.Msg>) -> ui.Cmds<sb_app.Msg> {
+    sb_app.apply_msg(mut s, move msg, mut cmds)
+    cmds
+}
+
+/// `a/b/#3` is the fourth row of `b` in `a`.
+fn id_at(path: str) -> ui.Id {
+    let id = ui.Id.root().child("root")
+    for part in path.split("/") {
+        id = if part.starts_with("#") { id.index(std.num.parse_u64(part.replace("#", "")) ?? 0) } else { id.child(part) }
+    }
+    id
+}
+
+fn Drive.render(mut d: Drive, s: sb_app.AppState) {
+    d.scene.invalidate()
+    let _ = d.scene.step_with(s, mut d.shell, ui.OutlineText {}, sb_app.draw_app)
+}
+
+fn Drive.check(mut d: Drive, ok: bool, what: str, s: sb_app.AppState) needs { std.sys.Stdio } {
+    if ok {
+        d.passed += 1
+        say("  ok    $what")
+        return
+    }
+    d.failed += 1
+    say("  FAIL  $what   [status: ${s.status_text}; ${s.conn_error}${s.entity_form.error}${s.rules.error}]")
+}
+
+fn Drive.press(mut d: Drive, mut s: sb_app.AppState, path: str) needs { std.sys.Stdio } {
+    d.render(s)
+    let .Some(r) = d.scene.rect_of(id_at(path)) else {
+        d.check(false, "$path is on screen", s)
+        return
+    }
+    // Wide rows by their corner, as only part of them could be clickable.
+    let x = if r.w > 200.0 { r.x + 5.0 } else { r.x + r.w / 2.0 }
+    let y = if r.w > 200.0 { r.y + 5.0 } else { r.y + r.h / 2.0 }
+    if x < 0.0 || y < 0.0 || x > WIDTH || y > HEIGHT { d.check(false, "$path is inside the window", s) }
+    d.scene.input_with(mut s, .Move { x, y }, sb_app.draw_app, on_msg)
+    d.scene.input_with(mut s, .Down { x, y }, sb_app.draw_app, on_msg)
+    d.scene.input_with(mut s, .Up { x, y }, sb_app.draw_app, on_msg)
+    d.render(s)
+}
+
+/// Clicks, and waits until the app is done with it.
+fn Drive.click(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), path: str) needs { std.sys.Stdio, std.sys.Clock } {
+    d.press(mut s, path)
+    settle(mut s, turn)
+}
+
+fn Drive.type_in(mut d: Drive, mut s: sb_app.AppState, path: str, text: str) needs { std.sys.Stdio } {
+    d.press(mut s, path)
+    d.key(mut s, .Char { ch: 97 }, ui.Mods { cmd: true })
+    d.key(mut s, .Backspace, ui.Mods {})
+    if !text.is_empty() { d.scene.input_with(mut s, .Commit { text: text.clone() }, sb_app.draw_app, on_msg) }
+    d.render(s)
+}
+
+fn Drive.key(mut d: Drive, mut s: sb_app.AppState, key: ui.KeyIn, mods: ui.Mods) {
+    d.scene.input_with(mut s, .Key { key, mods }, sb_app.draw_app, on_msg)
+    d.render(s)
+}
+
+fn Drive.escape(mut d: Drive, mut s: sb_app.AppState) { d.key(mut s, .Escape, ui.Mods {}) }
+
+/// `turn` exchanges work and results with the workers, as every turn of the window's loop does.
+fn pump(mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Clock } {
+    s.clock_secs = std.time.wall_ns() / 1_000_000_000
+    turn(mut s)
+    std.time.sleep(std.time.millis(15))
+}
+
+fn settle(mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Clock } {
+    let end = std.time.wall_ns() + TIMEOUT_NS
+    pump(mut s, turn)
+    while is_busy(s) && std.time.wall_ns() < end { pump(mut s, turn) }
+}
+
+fn is_busy(s: sb_app.AppState) -> bool {
+    s.is_loading() || s.write_running || s.group.running || s.purge.running || s.deletion.running
+        || s.entity_form.saving || s.rules.loading || s.rules.saving || s.pending_settings is .Some(_)
+        || s.pending_write is .Some(_) || s.pending_change is .Some(_) || s.pending_purge is .Some(_)
+        || s.vault_running || !s.vault_queue.is_empty()
+}

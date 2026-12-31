@@ -315,16 +315,17 @@ pub fn AppState.empty_note(s: AppState) -> str {
     "No messages are waiting here."
 }
 
-/// Shows the other messages of the selected entity when the open tab has none.
+/// Leaves a tab of the selected entity that has no messages. An empty entity shows its waiting
+/// messages, as that is where a message sent to it appears. Returns whether the tab changed.
 pub fn AppState.open_filled_tab(mut s: AppState) -> bool {
     let .Some(e) = s.selected_entity_info() else { return false }
-    let (here, there, other) = if s.sub_queue.is_dlq() {
-        (e.dlq_count, e.active_count, sb_core.SubQueue.Active)
+    let best: sb_core.SubQueue = if s.sub_queue.is_dlq() {
+        if e.dlq_count > 0 { .DeadLetter } else { .Active }
     } else {
-        (e.active_count, e.dlq_count, sb_core.SubQueue.DeadLetter)
+        if e.active_count > 0 || e.dlq_count == 0 { .Active } else { .DeadLetter }
     }
-    if here > 0 || there == 0 { return false }
-    s.sub_queue = other
+    if s.sub_queue == best { return false }
+    s.sub_queue = best
     true
 }
 
@@ -513,7 +514,7 @@ fn AppState.start_replay(mut s: AppState) {
     }
     s.reload_demo_entities()
     s.reload_demo_messages()
-    s.status_text = "Replayed DLQ #${s.replay_source_seq} -> ${s.send_entity} (#$new_seq)"
+    s.status_text = "Replayed message #${s.replay_source_seq} to ${s.send_entity} (#$new_seq)"
     s.status_is_error = false
 }
 
