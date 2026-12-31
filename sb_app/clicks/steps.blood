@@ -14,9 +14,10 @@ const SUB: str = "clicks-topic/Subscriptions/s1"
 
 const BAR: str = "app_root/toolbar"
 const SIDE: str = "app_root/main_body/sidebar"
-const PANE: str = "app_root/main_body/msg_pane"
-const TITLE: str = "app_root/main_body/msg_pane/msg_hdr_grp/ent_title_row"
-const INSPECTOR: str = "app_root/main_body/inspector"
+const QUEUE: str = "app_root/main_body/queue_area/queue_bar"
+const MENU: str = "menu_backdrop/menu_card"
+const PANE: str = "app_root/main_body/queue_area/panes/msg_pane"
+const INSPECTOR: str = "app_root/main_body/queue_area/panes/inspector"
 const CONNECT: str = "conn_backdrop/conn_card"
 const SEND: str = "send_backdrop/send_card"
 const FORM: str = "ent_backdrop/ent_card"
@@ -118,16 +119,16 @@ fn read(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ())
     }
     d.key(mut s, .Up, ui.Mods {})
     d.check(s.selected_seq == s.messages[2].sequence_number, "arrow up opens the message above", s)
-    d.press(mut s, "$INSPECTOR/insp_tabs/tab_props")
+    d.press(mut s, "$INSPECTOR/insp_tabs/tabs/tab_props")
     d.check(s.inspector_tab == .Properties, "Properties tab", s)
-    d.press(mut s, "$INSPECTOR/insp_tabs/tab_body")
+    d.press(mut s, "$INSPECTOR/insp_tabs/tabs/tab_body")
     d.check(s.inspector_tab == .Body, "Body tab", s)
     let pretty = s.pretty_json
     d.press(mut s, "$INSPECTOR/insp_tabs/btn_pretty")
     d.check(s.pretty_json != pretty, "Pretty JSON switch", s)
-    d.click(mut s, turn, "$PANE/subq_tabs/tab_dlq")
+    d.click(mut s, turn, "$QUEUE/subq_tabs/tab_dlq")
     d.check(s.sub_queue == .DeadLetter && s.messages.is_empty() && !s.status_is_error, "Failed tab", s)
-    d.click(mut s, turn, "$PANE/subq_tabs/tab_active")
+    d.click(mut s, turn, "$QUEUE/subq_tabs/tab_active")
     d.check(s.sub_queue == .Active && s.messages.len() == 50, "Waiting tab", s)
     for want in [100u64, 120] {
         send(mut s, .LoadMore)
@@ -148,19 +149,19 @@ fn export(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     d.open(mut s, turn, READ)
     for i in 0..2 {
         d.press(mut s, "$PANE/msg_scroll/#$i")
-        d.save(mut s, dir, "$INSPECTOR/insp_tabs/btn_export", if i == 0 { "one message" } else { "a binary message" })
+        d.save(mut s, dir, "$INSPECTOR/insp_actions/btn_export", if i == 0 { "one message" } else { "a binary message" })
         ask(if i == 0 { "export-text" } else { "export-binary" })
     }
     for _ in 0..2 {
         send(mut s, .LoadMore)
         settle(mut s, turn)
     }
-    d.save(mut s, dir, "$PANE/subq_tabs/export_shown", "everything shown")
+    d.save(mut s, dir, "$PANE/msg_top/export_shown", "everything shown")
     ask("export-shown")
-    d.type_in(mut s, "$PANE/msg_search", "m77")
-    d.save(mut s, dir, "$PANE/subq_tabs/export_shown", "only what the search found")
+    d.type_in(mut s, "$PANE/msg_top/msg_search", "m77")
+    d.save(mut s, dir, "$PANE/msg_top/export_shown", "only what the search found")
     ask("export-found")
-    d.type_in(mut s, "$PANE/msg_search", "")
+    d.type_in(mut s, "$PANE/msg_top/msg_search", "")
     d.check(s.message_filter.is_empty(), "clears the search", s)
 }
 
@@ -171,7 +172,7 @@ fn Drive.save(mut d: Drive, mut s: sb_app.AppState, dir: str, button: str, what:
 
 fn stay_read_only(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
     say("READ-ONLY")
-    for button in ["$BAR/btn_send", "$SIDE/entity_top/entity_new", "$INSPECTOR/insp_actions/btn_clone_send"] {
+    for button in ["$QUEUE/btn_send", "$SIDE/entity_top/entity_new", "$INSPECTOR/insp_actions/btn_clone_send"] {
         d.click(mut s, turn, button)
         d.check(s.modal == .None && s.status_text == sb_app.READ_ONLY_NOTE, "$button does nothing", s)
     }
@@ -179,9 +180,11 @@ fn stay_read_only(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppSta
     d.click(mut s, turn, "$PANE/msg_scroll/#0/rh_replay")
     d.check(s.modal == .None && !s.group.running, "Replay all does nothing", s)
     d.click(mut s, turn, "$INSPECTOR/insp_actions/btn_replay")
-    d.click(mut s, turn, "$INSPECTOR/insp_actions/btn_purge")
+    d.press(mut s, "$QUEUE/btn_more")
+    d.click(mut s, turn, "$MENU/btn_purge")
     d.check(s.modal == .None && s.status_text == sb_app.READ_ONLY_NOTE, "Replay and Delete All do nothing", s)
-    d.click(mut s, turn, "$TITLE/ent_settings")
+    d.press(mut s, "$QUEUE/btn_more")
+    d.click(mut s, turn, "$MENU/ent_settings")
     d.type_in(mut s, "$FORM/ef_values/ef_${sb_app.EntityField.MaxDelivery}/f", "9")
     d.click(mut s, turn, "$FORM/ef_btns/ef_go")
     d.escape(mut s)
@@ -270,7 +273,7 @@ fn replay(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     settle(mut s, turn)
     d.check(s.status_text.contains("not tried"), "Stop stops between batches: ${s.status_text}", s)
     ask("group-stopped")
-    d.click(mut s, turn, "$BAR/btn_refresh")
+    d.click(mut s, turn, "$QUEUE/btn_refresh")
     d.click(mut s, turn, "$PANE/msg_scroll/#0/rh_replay")
     d.press(mut s, "rgr_backdrop/rgr_card/rgr_btns/rgr_go")
     let whole = s.namespace_id
@@ -291,7 +294,7 @@ fn replay(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     d.click(mut s, turn, "$INSPECTOR/insp_actions/btn_replay")
     d.check(s.modal == .ReplayNewId, "asks for a new ID where Azure drops repeated ones", s)
     d.click(mut s, turn, "rid_backdrop/rid_card/rid_btns/rid_go")
-    d.click(mut s, turn, "$BAR/btn_refresh")
+    d.click(mut s, turn, "$QUEUE/btn_refresh")
     d.click(mut s, turn, "$PANE/msg_scroll/#0/rh_replay")
     d.check(s.group.new_ids, "a group gets new IDs there too", s)
     d.click(mut s, turn, "rgr_backdrop/rgr_card/rgr_btns/rgr_go")
@@ -341,7 +344,8 @@ fn create(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
 fn change_settings(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
     say("SETTINGS")
     d.open(mut s, turn, FULL)
-    d.click(mut s, turn, "$TITLE/ent_settings")
+    d.press(mut s, "$QUEUE/btn_more")
+    d.click(mut s, turn, "$MENU/ent_settings")
     let f = s.entity_form.clone()
     d.check(f.lock == "45s" && f.ttl == "2h" && f.max_delivery == "5" && f.dead_letter_expired && f.sessions && f.duplicate_detection, "reads every setting back", s)
     d.press(mut s, "$FORM/ef_ses/b")
@@ -369,7 +373,8 @@ fn change_settings(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppSt
     d.check(s.modal == .None && !s.status_is_error, "changes the expiry of a topic", s)
 
     d.open(mut s, turn, SUB)
-    d.click(mut s, turn, "$TITLE/ent_settings")
+    d.press(mut s, "$QUEUE/btn_more")
+    d.click(mut s, turn, "$MENU/ent_settings")
     d.fill(mut s, .Lock, "20s")
     d.fill(mut s, .Ttl, "4h")
     d.fill(mut s, .MaxDelivery, "3")
@@ -382,7 +387,8 @@ fn change_settings(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppSt
 fn match_filters(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
     say("MATCH FILTERS AND ACTIONS")
     d.open(mut s, turn, SUB)
-    d.click(mut s, turn, "$TITLE/ent_rules")
+    d.press(mut s, "$QUEUE/btn_more")
+    d.click(mut s, turn, "$MENU/ent_rules")
     d.check(s.modal == .Rules && s.rules.rules.len() == 1, "lists the default filter", s)
     d.press(mut s, "$RULES/rul_btns/rul_new")
     d.rule(mut s, .Name, "orders")
@@ -414,7 +420,7 @@ fn match_filters(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppStat
     d.check(s.rules.rules.len() == 2 && filter_text(s, "$$Default").is_empty(), "deletes the default filter", s)
     d.press(mut s, "$RULES/rul_btns/rul_close")
     ask("filters-set")
-    d.click(mut s, turn, "$BAR/btn_refresh")
+    d.click(mut s, turn, "$QUEUE/btn_refresh")
     d.check(s.messages.len() == 2, "of 5 messages sent, only the 2 that match arrive", s)
     let priority = ""
     for m in s.messages { if m.message_id == "match" { for p in m.props { if p.key == "priority" { priority = p.value.clone() } } } }
@@ -423,7 +429,8 @@ fn match_filters(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppStat
 
 fn sql_filters(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
     say("SQL FILTERS")
-    d.click(mut s, turn, "$TITLE/ent_rules")
+    d.press(mut s, "$QUEUE/btn_more")
+    d.click(mut s, turn, "$MENU/ent_rules")
     d.press(mut s, "$RULES/rul_btns/rul_new")
     d.rule(mut s, .Name, "sql")
     d.rule(mut s, .Filter, "amount > 100")
@@ -442,7 +449,7 @@ fn send_and_purge(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppSta
     say("SEND, SCHEDULE AND PURGE")
     d.open(mut s, turn, NEW)
     for n in 1..4 {
-        d.press(mut s, "$BAR/btn_send")
+        d.press(mut s, "$QUEUE/btn_send")
         d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_ids/sm_mid_col/sm_mid", "sent-$n")
         if n == 1 {
             d.add_prop(mut s, 0, .Number, "amount", "many")
@@ -463,14 +470,14 @@ fn send_and_purge(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppSta
         }
         d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
     }
-    d.click(mut s, turn, "$BAR/btn_refresh")
+    d.click(mut s, turn, "$QUEUE/btn_refresh")
     d.check(s.messages.len() == 3, "sends three messages and shows them", s)
     d.check(s.messages[0].props.len() == 4, "shows the custom properties that were sent", s)
     ask("sent-props")
-    d.press(mut s, "$BAR/btn_send")
+    d.press(mut s, "$QUEUE/btn_send")
     d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_at", "2h")
     d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
-    d.click(mut s, turn, "$BAR/btn_refresh")
+    d.click(mut s, turn, "$QUEUE/btn_refresh")
     let due: Option<u64> = .None
     for i in 0..s.messages.len() { if !s.messages[i].scheduled_for_utc.is_empty() { due = .Some(i) } }
     d.check(due is .Some(_), "schedules a message", s)
@@ -478,13 +485,14 @@ fn send_and_purge(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppSta
     d.press(mut s, "$INSPECTOR/sched_banner/btn_cancel_sched")
     d.check(s.modal == .CancelScheduled, "asks before it cancels", s)
     d.click(mut s, turn, "csm_backdrop/csm_card/csm_btns/csm_go")
-    d.click(mut s, turn, "$BAR/btn_refresh")
+    d.click(mut s, turn, "$QUEUE/btn_refresh")
     d.check(s.messages.len() == 3, "cancels the scheduled message", s)
 
     ask("dead-letter-two")
-    d.click(mut s, turn, "$BAR/btn_refresh")
-    d.click(mut s, turn, "$PANE/subq_tabs/tab_dlq")
-    d.press(mut s, "$INSPECTOR/insp_actions/btn_purge")
+    d.click(mut s, turn, "$QUEUE/btn_refresh")
+    d.click(mut s, turn, "$QUEUE/subq_tabs/tab_dlq")
+    d.press(mut s, "$QUEUE/btn_more")
+    d.press(mut s, "$MENU/btn_purge")
     let dialog = "prg_backdrop/prg_card"
     d.click(mut s, turn, "$dialog/prg_btns/prg_go")
     d.check(s.modal == .Purge && !s.purge.running, "Delete All needs the typed name", s)
@@ -494,9 +502,10 @@ fn send_and_purge(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppSta
     ask("purged")
 
     ask("fill-new")
-    d.click(mut s, turn, "$BAR/btn_refresh")
-    d.click(mut s, turn, "$PANE/subq_tabs/tab_active")
-    d.press(mut s, "$INSPECTOR/insp_actions/btn_purge")
+    d.click(mut s, turn, "$QUEUE/btn_refresh")
+    d.click(mut s, turn, "$QUEUE/subq_tabs/tab_active")
+    d.press(mut s, "$QUEUE/btn_more")
+    d.press(mut s, "$MENU/btn_purge")
     d.check(s.modal == .Purge && s.purge.limit == .Some(601), "says how many waiting messages it would delete: ${s.purge.question()}", s)
     ask("one-more")
     d.type_in(mut s, "$dialog/prg_name", NEW)
@@ -513,7 +522,8 @@ fn delete(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
             d.click(mut s, turn, "${row(s, path)}/t_settings")
         } else {
             d.open(mut s, turn, path)
-            d.click(mut s, turn, "$TITLE/ent_settings")
+            d.press(mut s, "$QUEUE/btn_more")
+            d.click(mut s, turn, "$MENU/ent_settings")
         }
         d.click(mut s, turn, "$FORM/ef_btns/ef_delete")
         d.click(mut s, turn, "$dialog/del_btns/del_go")

@@ -1,0 +1,129 @@
+namespace sb_app
+
+/// The height of the unified title bar of macOS, so its buttons sit in the middle of the toolbar.
+const TITLE_BAR_H: f32 = 52.0
+/// Room for the close, minimise and zoom buttons, which macOS draws over the toolbar.
+const WINDOW_BUTTONS_W: f32 = 92.0
+const QUEUE_BAR_H: f32 = 48.0
+const QUEUE_BAR_PAD: f32 = 12.0
+
+fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(col_bar())
+        pad: ui.Insets { left: WINDOW_BUTTONS_W, right: 12.0, top: 8.0, bottom: 8.0 }
+    })
+    let logo_st = v.style(ui.Style { bg: .Some(col_accent_fill()), radius: 7.0, pad: ui.Insets.xy(7.0, 5.0) })
+    let (mode_bg, mode_border, mode_fg) = match s.config.mode {
+        .Demo => (col_card(), col_border_strong(), col_text_secondary())
+        .Emulator => (col_alert_soft(), col_alert_border(), col_alert())
+        .AzureCloud => (col_accent_soft(), col_accent_border(), col_accent())
+    }
+    let mode_st = pill_style(mut v, mode_bg, mode_border, mode_fg, 11.0)
+    let (lock_bg, lock_border, lock_fg) = if s.read_only {
+        (col_card(), col_border_strong(), col_text_secondary())
+    } else {
+        (col_alert_soft(), col_alert_border(), col_alert())
+    }
+    let lock_st = v.style(ui.Style { bg: .Some(lock_bg), border: .Some(lock_border), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(9.0, 5.0) })
+    let look_st = v.style(ui.Style { bg: .Some(col_clear()), hover_bg: .Some(col_card_hover()), radius: 6.0, pad: ui.Insets.all(6.0) })
+
+    v.row("toolbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(TITLE_BAR_H), gap: 10.0, align: .Center, style: bar_st }) { mut v =>
+        v.on_click(.ClickTitleBar)
+        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+            v.row("logo_pill", ui.Box { w: .Hug, h: .Hug, style: logo_st }) { mut v =>
+                v.text("logo", "BM", text_style(mut v, col_on_accent(), font_bold(12.0)))
+            }
+            v.col("brand_titles", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("app_title", fit_text(mut v, namespace_name(s.namespace_label, s.config), font_semibold(13.5), 260.0), text_style(mut v, col_text(), font_semibold(13.5)))
+                v.text("app_sub", fit_text(mut v, s.config.display_target(), font_regular(11.0), 260.0), text_style(mut v, col_text_muted(), font_regular(11.0)))
+            }
+        }
+        v.row("mode_box", ui.Box { w: .Hug, h: .Hug, style: mode_st }) { mut v =>
+            v.text("mode", s.config.mode.label(), text_style(mut v, mode_fg, font_medium(11.0)))
+        }
+        v.spacer("tb_spacer", .Fill, .Hug)
+        v.button_styled("btn_connect", "Connect", btn_secondary_style(mut v), .OpenConnectModal)
+        v.row("ro_toggle", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: lock_st }) { mut v =>
+            v.on_click(.ToggleReadOnly)
+            v.system_symbol("ro_icon", if s.read_only { "lock.fill" } else { "lock.open.fill" }, 13.0, 11.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: lock_fg })
+            v.text("ro_label", if s.read_only { "Read-Only ON" } else { "Write Unlocked" }, text_style(mut v, lock_fg, font_medium(12.0)))
+        }
+        v.row("tb_look", ui.Box { w: .Hug, h: .Hug, style: look_st }) { mut v =>
+            v.on_click(.ToggleLook)
+            v.describe_label(if s.light { "Use dark colours" } else { "Use light colours" })
+            v.system_symbol("look_icon", "circle.lefthalf.filled", 16.0, 14.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: col_text_secondary() })
+        }
+    }
+}
+
+/// The name of the open queue, and everything that is about the queue instead of one message.
+fn draw_queue_bar(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
+    let bar_st = v.style(ui.Style { bg: .Some(col_bg()), pad: ui.Insets.xy(QUEUE_BAR_PAD, 0.0) })
+    let note_st = text_style(mut v, col_text_muted(), font_regular(11.0))
+    let info = s.selected_entity_info()
+    let (waiting, failed) = if info is .Some(e) { (e.active_count, e.dlq_count) } else { (0u64, 0u64) }
+    let (name, topic) = if info is .Some(e) { (e.name.clone(), e.parent_topic.clone()) } else { (s.selected_entity.clone(), "") }
+    let note = ""
+    if s.has_several_namespaces() { note = "In ${namespace_name(s.namespace_label, s.config)}" }
+    if !topic.is_empty() { note = if note.is_empty() { "Subscription of $topic" } else { "$note, subscription of $topic" } }
+    // What the buttons to the right leave over.
+    let name_w = std.num.max(width - 460.0, 120.0)
+
+    v.row("queue_bar", ui.Box { w: .Fill, h: ui.Sizing.fixed(QUEUE_BAR_H), gap: 8.0, align: .Center, style: bar_st }) { mut v =>
+        v.col("ent_names", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("ent_title", if name.is_empty() { "No queue open" } else { fit_text(mut v, name, font_semibold(15.0), name_w) }, text_style(mut v, col_text(), font_semibold(15.0)))
+            if !note.is_empty() { v.text("ent_note", fit_text(mut v, note, font_regular(11.0), name_w), note_st) }
+        }
+        v.spacer("qb_gap", ui.Sizing.fixed(6.0), .Hug)
+        v.row("subq_tabs", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: segments_style(mut v) }) { mut v =>
+            v.button_styled("tab_active", "Waiting $waiting", segment_style(mut v, !s.sub_queue.is_dlq()), .SelectSubQueue { sq: .Active })
+            v.button_styled("tab_dlq", "Failed $failed", segment_style(mut v, s.sub_queue.is_dlq()), .SelectSubQueue { sq: .DeadLetter })
+        }
+        v.spacer("qb_sp", .Fill, .Hug)
+        v.button_styled("btn_refresh", "Refresh", btn_secondary_style(mut v), .Refresh)
+        v.button_styled("btn_send", "+ Send", if s.can_write() { btn_secondary_style(mut v) } else { btn_primary_style(mut v, false) }, .OpenSendModal)
+        v.button_styled("btn_more", "···", btn_secondary_style(mut v), .OpenMenu)
+        v.describe_label("More actions")
+    }
+}
+
+/// Opens below the “···” button.
+fn draw_menu(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(col_clear())
+        overlay: true
+        blocks_input: true
+        pad: ui.Insets { left: 0.0, right: QUEUE_BAR_PAD, top: TITLE_BAR_H + QUEUE_BAR_H - 4.0, bottom: 0.0 }
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_pane())
+        border: .Some(col_border_strong())
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(5.0)
+        shadow_blur: 18.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.35
+    })
+    v.col("menu_backdrop", ui.Box { w: .Fill, h: .Fill, align: .End, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
+        v.on_click(.CloseModal)
+        v.col("menu_card", ui.Box { w: ui.Sizing.fixed(230.0), h: .Hug, gap: 1.0, style: card_st }) { mut v =>
+            if s.selected_entity_info() is .Some(e) {
+                if e.kind == .Subscription { draw_menu_item(mut v, "ent_rules", "Filters…", col_text(), .OpenRules { path: e.path.clone() }) }
+                draw_menu_item(mut v, "ent_settings", "Settings…", col_text(), .EditEntity { path: e.path.clone() })
+                draw_divider_h(mut v, "menu_div")
+            }
+            let what = if s.sub_queue.is_dlq() { "Delete All Failed…" } else { "Delete All Waiting…" }
+            draw_menu_item(mut v, "btn_purge", what, if s.can_write() { col_red() } else { col_text_muted() }, .AskPurge)
+        }
+    }
+}
+
+priv fn draw_menu_item(mut v: ui.View<Msg>, key: str, label: str, color: ui.Color, move msg: Msg) needs { Look } {
+    let st = v.style(ui.Style { bg: .Some(col_clear()), hover_bg: .Some(col_card_hover()), radius: 5.0, pad: ui.Insets.xy(10.0, 7.0) })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("label", label, text_style(mut v, color, font_regular(12.5)))
+    }
+}

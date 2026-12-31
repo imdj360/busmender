@@ -1,0 +1,232 @@
+namespace sb_app
+
+fn area_id() -> ui.Id { ui.Id.root().child("root").child("app_root").child("main_body").child("queue_area") }
+fn queue_bar_id() -> ui.Id { area_id().child("queue_bar") }
+fn inspector_id() -> ui.Id { area_id().child("panes").child("inspector") }
+fn menu_id() -> ui.Id { ui.Id.root().child("root").child("menu_backdrop").child("menu_card") }
+
+// 31 December 2026, 12:00 UTC
+const NOON: i64 = 1_798_718_400
+
+test "times close to now are short" {
+    assert friendly_time("2026-12-31T09:05:07Z", NOON) == "Today 09:05:07"
+    assert friendly_time("2026-12-30T23:59:59Z", NOON) == "Yesterday 23:59"
+    assert friendly_time("2026-12-02T08:00:00Z", NOON) == "2 Dec 08:00"
+    assert friendly_time("2025-12-31T09:05:07Z", NOON) == "31 Dec 2025"
+    assert friendly_time("2027-01-02T09:00:00Z", NOON) == "2 Jan 2027 09:00"
+}
+
+test "yesterday can be in another month or year" {
+    assert friendly_time("2026-02-28T10:00:00Z", 1_772_366_400) == "Yesterday 10:00"
+    assert friendly_time("2025-12-31T10:00:00Z", 1_767_268_800) == "Yesterday 10:00"
+}
+
+test "a time that cannot be read stays as it is" {
+    assert friendly_time("", NOON) == ""
+    assert friendly_time("soon", NOON) == "soon"
+}
+
+test "a failed message opens on why it failed, a waiting one on its body" {
+    let s = demo_window()
+    assert s.sub_queue.is_dlq() && s.shown_tab() == .Failure
+    send_msg(mut s, .SelectSubQueue { sq: .Active })
+    assert s.shown_tab() == .Body
+}
+
+test "why a message failed is shown above its body" {
+    let scene = demo_scene(demo_window())
+    let content = inspector_id().child("insp_scroll")
+    let .Some(why) = scene.rect_of(content.child("failure")) else { assert false; return }
+    let .Some(body) = scene.rect_of(content.child("body")) else { assert false; return }
+    assert body.y >= why.bottom()
+}
+
+test "the tab that the user chose stays for the next message" {
+    let s = demo_window()
+    send_msg(mut s, .SetInspectorTab { tab: .Body })
+    send_msg(mut s, .MoveSelection { down: true })
+    assert s.shown_tab() == .Body
+}
+
+test "a click on the Failure tab goes back to it" {
+    let s = demo_window()
+    send_msg(mut s, .SetInspectorTab { tab: .Properties })
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, inspector_id().child("insp_tabs").child("tabs").child("tab_failure"))
+    assert s.shown_tab() == .Failure
+}
+
+test "the switch at the top changes between dark and light" {
+    let s = demo_window()
+    let scene = demo_scene(s)
+    assert !s.light
+    click_corner(mut scene, mut s, toolbar_id().child("tb_look"))
+    assert s.light
+    click_corner(mut scene, mut s, toolbar_id().child("tb_look"))
+    assert !s.light
+}
+
+test "light and dark differ in every colour of a surface and its text" {
+    let dark: Vec<ui.Color> = provide { Dark } { [col_bg(), col_bar(), col_pane(), col_card(), col_code_bg(), col_border(), col_text(), col_text_secondary(), col_text_muted(), col_accent(), col_alert(), col_red()] }
+    let light: Vec<ui.Color> = provide { Light } { [col_bg(), col_bar(), col_pane(), col_card(), col_code_bg(), col_border(), col_text(), col_text_secondary(), col_text_muted(), col_accent(), col_alert(), col_red()] }
+    for i in 0..dark.len() { assert dark[i] != light[i] }
+}
+
+/// The contrast of WCAG 2, from 1 to 21.
+fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let x = a.r * 0.2126 + a.g * 0.7152 + a.b * 0.0722 + 0.05
+    let y = b.r * 0.2126 + b.g * 0.7152 + b.b * 0.0722 + 0.05
+    if x > y { x / y } else { y / x }
+}
+
+fn assert_readable() needs { Look } {
+    for back in [col_bg(), col_pane(), col_bar(), col_card_selected()] {
+        assert contrast(col_text(), back) >= 7.0
+        assert contrast(col_text_secondary(), back) >= 4.5
+        assert contrast(col_text_muted(), back) >= 4.0
+        assert contrast(col_alert(), back) >= 4.0
+    }
+    assert contrast(col_alert(), col_alert_soft()) >= 4.5
+    assert contrast(col_red(), col_red_soft()) >= 4.5
+    assert contrast(col_accent(), col_accent_soft()) >= 4.0
+    assert contrast(col_on_accent(), col_accent_fill()) >= 4.5
+}
+
+test "text can be read in dark" { provide { Dark } { assert_readable() } }
+test "text can be read in light" { provide { Light } { assert_readable() } }
+
+test "the menu of a queue leads to its settings and to deleting its messages" {
+    let s = demo_window()
+    s.read_only = false
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, queue_bar_id().child("btn_more"))
+    assert s.modal == .Menu
+    let open = demo_scene(s)
+    assert open.rect_of(menu_id().child("ent_rules")) is .None
+    click_corner(mut open, mut s, menu_id().child("btn_purge"))
+    assert s.modal == .Purge && s.purge.sub_queue.is_dlq()
+    s.modal = .Menu
+    let again = demo_scene(s)
+    click_corner(mut again, mut s, menu_id().child("ent_settings"))
+    assert s.modal == .Entity
+}
+
+test "only a subscription has filters in its menu" {
+    let s = demo_window()
+    send_msg(mut s, .SelectEntity { path: "order-events/Subscriptions/billing-sub" })
+    s.modal = .Menu
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, menu_id().child("ent_rules"))
+    assert s.modal == .Rules
+}
+
+test "the menu closes when nothing comes of the choice" {
+    let s = demo_window()
+    s.modal = .Menu
+    send_msg(mut s, .AskPurge)
+    assert s.modal == .None && s.status_text == READ_ONLY_NOTE
+}
+
+test "a click beside the menu or Escape closes it" {
+    let s = demo_window()
+    s.modal = .Menu
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, ui.Id.root().child("root").child("menu_backdrop"))
+    assert s.modal == .None
+    s.modal = .Menu
+    let again = demo_scene(s)
+    press(mut again, mut s, .Escape, ui.Mods {})
+    assert s.modal == .None
+}
+
+test "the menu stays inside the window below its button" {
+    let s = demo_window()
+    let closed = demo_scene(s)
+    let .Some(button) = closed.rect_of(queue_bar_id().child("btn_more")) else { assert false; return }
+    s.modal = .Menu
+    let scene = demo_scene(s)
+    let .Some(card) = scene.rect_of(menu_id()) else { assert false; return }
+    assert card.y >= button.bottom() && card.y - button.bottom() < 20.0
+    assert card.right() <= 1280.0 && card.right() >= button.right() - 1.0
+}
+
+fn drag(mut scene: ui.Scene<Msg>, mut s: AppState, id: ui.Id, by: f32) {
+    let .Some(r) = scene.rect_of(id) else { assert false; return }
+    let x = r.x + 2.0
+    let y = r.y + 100.0
+    scene.input_with(mut s, .Move { x, y }, draw_app, handle_click)
+    scene.input_with(mut s, .Down { x, y }, draw_app, handle_click)
+    scene.input_with(mut s, .Move { x: x + by, y }, draw_app, handle_click)
+    scene.input_with(mut s, .Up { x: x + by, y }, draw_app, handle_click)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+}
+
+fn width_of(scene: ui.Scene<Msg>, id: ui.Id) -> f32 {
+    let .Some(r) = scene.rect_of(id) else { return 0.0 }
+    r.w
+}
+
+fn is_near(a: f32, b: f32) -> bool { a - b < 1.0 && b - a < 1.0 }
+
+test "dragging the lines between the columns changes their width" {
+    let s = demo_window()
+    let scene = demo_scene(s)
+    let body = ui.Id.root().child("root").child("app_root").child("main_body")
+    let side = width_of(scene, body.child("sidebar"))
+    let list = width_of(scene, message_pane_id())
+    drag(mut scene, mut s, body.child("div_1"), 40.0)
+    assert is_near(width_of(scene, body.child("sidebar")), side + 40.0)
+    assert is_near(width_of(scene, message_pane_id()), list)
+    drag(mut scene, mut s, area_id().child("panes").child("div_2"), -50.0)
+    assert is_near(width_of(scene, message_pane_id()), list - 50.0)
+}
+
+test "no column can be dragged away" {
+    let s = demo_window()
+    let scene = demo_scene(s)
+    let body = ui.Id.root().child("root").child("app_root").child("main_body")
+    drag(mut scene, mut s, area_id().child("panes").child("div_2"), 900.0)
+    assert width_of(scene, inspector_id()) >= 340.0
+    drag(mut scene, mut s, area_id().child("panes").child("div_2"), -900.0)
+    assert width_of(scene, message_pane_id()) >= 300.0
+    drag(mut scene, mut s, body.child("div_1"), -900.0)
+    assert width_of(scene, body.child("sidebar")) >= 200.0
+    drag(mut scene, mut s, body.child("div_1"), 900.0)
+    assert width_of(scene, inspector_id()) >= 340.0
+}
+
+test "everything fits in the smallest window" {
+    let s = demo_window()
+    s.side_w = 380.0
+    s.list_w = 900.0
+    let scene = ui.Scene.open<Msg>(1024, 960.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let .Some(insp) = scene.rect_of(inspector_id()) else { assert false; return }
+    assert insp.w >= 340.0 && insp.right() <= 961.0
+    let .Some(more) = scene.rect_of(queue_bar_id().child("btn_more")) else { assert false; return }
+    assert more.right() <= 960.0
+    let .Some(look) = scene.rect_of(toolbar_id().child("tb_look")) else { assert false; return }
+    assert look.right() <= 960.0
+}
+
+test "many messages are visible at once, each on one line" {
+    let s = long_list()
+    let long = "a very long identifier that could never fit in its column at any width of the window"
+    s.messages[0].message_id = long.clone()
+    s.messages[0].subject = long
+    let scene = demo_scene(s)
+    let .Some(list) = scene.rect_of(message_list()) else { assert false; return }
+    let .Some(first) = scene.rect_of(message_list().index(0)) else { assert false; return }
+    let .Some(second) = scene.rect_of(message_list().index(1)) else { assert false; return }
+    assert is_near(first.h, second.h)
+    assert list.h / (second.y - first.y) >= 15.0
+}
+
+test "text is shortened to the width it has" {
+    assert cut_to("order-9710", 20) == "order-9710"
+    assert cut_to("order-9710", 7) == "order-…"
+    assert cut_to("ééééé", 3) == "éé…"
+    assert cut_to("abc", 0) == "…"
+}

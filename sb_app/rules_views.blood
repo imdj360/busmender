@@ -4,7 +4,7 @@ namespace sb_app
 const RULES_MAX_H: f32 = 330.0
 const RULE_ROW_H: f32 = 62.0
 
-fn draw_rules_modal(s: AppState, mut v: ui.View<Msg>) {
+fn draw_rules_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     let (backdrop_st, card_st) = dialog_styles(mut v)
     let title_st = text_style(mut v, col_text(), font_bold(15.0))
     let note_st = text_style(mut v, col_text_muted(), font_regular(12.0))
@@ -25,7 +25,7 @@ fn draw_rules_modal(s: AppState, mut v: ui.View<Msg>) {
                     let note = sb_core.rules_note(d.rules)
                     if !note.is_empty() && d.error.is_empty() {
                         v.col("rul_note", ui.Box { w: .Fill, h: .Hug, style: warning_box_style(mut v) }) { mut v =>
-                            v.text("rul_note_txt", note, text_style(mut v, col_amber(), font_regular(12.0)))
+                            v.text("rul_note_txt", note, text_style(mut v, col_alert(), font_regular(12.0)))
                         }
                     }
                 }
@@ -41,7 +41,7 @@ fn draw_rules_modal(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_rule_list(s: AppState, mut v: ui.View<Msg>) {
+priv fn draw_rule_list(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     let row_st = v.style(ui.Style {
         bg: .Some(col_card())
         border: .Some(col_border())
@@ -58,7 +58,7 @@ priv fn draw_rule_list(s: AppState, mut v: ui.View<Msg>) {
             v.row_ix(i, ui.Box { w: .Fill, h: ui.Sizing.fixed(RULE_ROW_H - 6.0), gap: 8.0, align: .Center, style: row_st }) { mut v =>
                 v.col("r_texts", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                     v.text("r_name", "${sb_core.message_preview(r.name, 40)}  •  ${r.filter.kind_name()}${if r.action.is_empty() { "" } else { "  •  changes the message" }}", text_style(mut v, col_text(), font_semibold(12.0)))
-                    v.text("r_text", if asked { "Delete this filter? It cannot be undone." } else { sb_core.message_preview(r.filter.text(), 56) }, text_style(mut v, if asked { col_amber() } else { col_text_secondary() }, font_mono(11.0)))
+                    v.text("r_text", if asked { "Delete this filter? It cannot be undone." } else { sb_core.message_preview(r.filter.text(), 56) }, text_style(mut v, if asked { col_alert() } else { col_text_secondary() }, font_mono(11.0)))
                 }
                 if asked {
                     v.button_styled("r_keep", "Keep", small_button_style(mut v, true), .AskDeleteRule { name: "" })
@@ -72,7 +72,7 @@ priv fn draw_rule_list(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_rule_form(s: AppState, f: RuleForm, mut v: ui.View<Msg>) {
+priv fn draw_rule_form(s: AppState, f: RuleForm, mut v: ui.View<Msg>) needs { Look } {
     let note_st = text_style(mut v, col_text_muted(), font_regular(12.0))
     v.text("rf_title", if f.before.is_some() { "Filter ${f.name}" } else { "New Filter" }, text_style(mut v, col_text(), font_bold(15.0)))
     if f.before is .None { draw_rule_field(mut v, FieldLabel { label: "Name", hint: "letters, digits, . _ - $$" }, f.name, .Name) }
@@ -87,7 +87,7 @@ priv fn draw_rule_form(s: AppState, f: RuleForm, mut v: ui.View<Msg>) {
         draw_rule_field(mut v, FieldLabel { label: "SQL expression", hint: "amount > 100 AND region = 'eu'" }, f.filter, .Filter)
     }
     draw_rule_field(mut v, FieldLabel { label: "Change matching messages", hint: "optional, such as SET priority = 'high'" }, f.action, .Action)
-    if !f.fixed.is_empty() { v.text("rf_fixed", f.fixed, text_style(mut v, col_amber(), font_regular(12.0))) }
+    if !f.fixed.is_empty() { v.text("rf_fixed", f.fixed, text_style(mut v, col_alert(), font_regular(12.0))) }
     if !s.rules.error.is_empty() { v.text("rf_error", s.rules.error, text_style(mut v, col_red(), font_regular(12.0))) }
     if s.read_only { v.text("rf_ro", "Read-Only is on, so nothing can be saved.", note_st) }
     v.row("rf_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -98,16 +98,16 @@ priv fn draw_rule_form(s: AppState, f: RuleForm, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_rule_field(mut v: ui.View<Msg>, text: FieldLabel, value: str, field: RuleField) {
+priv fn draw_rule_field(mut v: ui.View<Msg>, text: FieldLabel, value: str, field: RuleField) needs { Look } {
     v.col("rf_$field", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         v.text("l", text.label, text_style(mut v, col_text_secondary(), font_medium(11.5)))
         v.field("f", text.hint, value, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, value) }, { move text => Msg.SetRuleField { field, text } })
     }
 }
 
-fn draw_delete_modal(s: AppState, mut v: ui.View<Msg>) {
+fn draw_delete_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     let (backdrop_st, card_st) = dialog_styles(mut v)
-    let warn_st = text_style(mut v, col_amber(), font_regular(12.0))
+    let warn_st = text_style(mut v, col_alert(), font_regular(12.0))
     let d = s.deletion
     v.col("del_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
         close_on_escape(mut v)

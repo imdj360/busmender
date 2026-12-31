@@ -16,6 +16,7 @@ pub fn main() -> u8 {
         let read_only = true
         let force_read_only = false
         let headless = false
+        let light = false
 
         // Arguments are visible to every user of the computer; environment variables are not.
         let conn = std.sys.Env.var("BUSMENDER_CONNECTION_STRING") ?? ""
@@ -29,6 +30,9 @@ pub fn main() -> u8 {
                 }
                 "--read-only" => {
                     force_read_only = true
+                }
+                "--light" => {
+                    light = true
                 }
                 "--headless-render" => {
                     headless = true
@@ -56,6 +60,8 @@ pub fn main() -> u8 {
 
         let proton_ver = sb_client.probe_proton()
         let state = AppState.initial(cfg, read_only, proton_ver)
+        state.light = light
+        state.clock_secs = std.time.wall_ns() / 1_000_000_000
 
         if headless {
             return ui.app.run("BusMender — Azure Service Bus Explorer", 1280.0, 800.0, move state, draw_app, apply_msg)
@@ -123,6 +129,7 @@ priv fn run_window(
                 let _ = st.read_only
                 // Without the unified toolbar, only the top of our toolbar would move or zoom the window.
                 shell.window_with(.Main, "BusMender — Azure Service Bus Explorer", ui.app.WindowSpec {
+                    theme: if st.light { .Light } else { .Dark }
                     kind: .Standard {
                         initial_size: ui.Size { w: 1280.0, h: 800.0 }
                         min: .Some(ui.Size { w: 960.0, h: 600.0 })

@@ -1,0 +1,133 @@
+namespace sb_app
+
+const TABLE_PAD: f32 = 12.0
+const ROW_PAD: f32 = 8.0
+const ROW_H: f32 = 28.0
+const COLUMN_GAP: f32 = 10.0
+const TIME_W: f32 = 104.0
+const TRIES_W: f32 = 62.0
+/// Below this, the message ID gets the room of the subject as well.
+const SUBJECT_FROM: f32 = 260.0
+
+/// The width of the columns that share what the time and the tries leave over.
+@derive(Copy)
+struct TableWidths {
+    id: f32
+    /// 0 when there is no room for it.
+    subject: f32
+}
+
+priv fn table_widths(pane_w: f32) -> TableWidths {
+    let rest = pane_w - 2.0 * (TABLE_PAD + ROW_PAD) - TIME_W - TRIES_W - 2.0 * COLUMN_GAP
+    if rest < SUBJECT_FROM { return TableWidths { id: rest, subject: 0.0 } }
+    let id = (rest - COLUMN_GAP) * 0.46
+    TableWidths { id, subject: rest - COLUMN_GAP - id }
+}
+
+fn draw_message_list(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
+    let pane_st = v.style(ui.Style { bg: .Some(col_bg()), pad: ui.Insets { left: TABLE_PAD, right: TABLE_PAD, top: 10.0, bottom: 8.0 } })
+    let note_st = text_style(mut v, col_text_muted(), font_regular(11.0))
+    let filtered = sb_core.filter_messages(s.messages, s.message_filter)
+    let cols = table_widths(width)
+
+    v.col("msg_pane", ui.Box { w: ui.Sizing.fixed(width), h: .Fill, gap: 8.0, style: pane_st }) { mut v =>
+        v.row("msg_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.field(
+                "msg_search",
+                "Search by ID, text or reason  (⌘F)",
+                s.message_filter,
+                ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(28.0), style: input_style(mut v, s.message_filter) },
+                { move text => Msg.SetMessageFilter { text } },
+            )
+            if !filtered.is_empty() { v.button_styled("export_shown", "Export ${filtered.len()}", quiet_button_style(mut v, true), .ExportShown) }
+        }
+        if !filtered.is_empty() {
+            v.row("msg_cols", ui.Box { w: .Fill, h: .Hug, gap: COLUMN_GAP, pad: ui.Insets.xy(ROW_PAD, 0.0) }) { mut v =>
+                v.text_box("h_time", "Arrived (UTC)", ui.Sizing.fixed(TIME_W), .Hug, note_st)
+                v.text_box("h_id", "Message ID", ui.Sizing.fixed(cols.id), .Hug, note_st)
+                if cols.subject > 0.0 { v.text_box("h_subject", "Subject, or start of the body", ui.Sizing.fixed(cols.subject), .Hug, note_st) }
+                v.text_box("h_tries", "Tries", ui.Sizing.fixed(TRIES_W), .Hug, right_style(mut v, col_text_muted(), font_regular(11.0)))
+            }
+        }
+        v.scroll("msg_scroll", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
+            if filtered.is_empty() {
+                v.col("empty_msgs", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(24.0), align: .Center }) { mut v =>
+                    v.text("empty_txt", s.empty_note(), text_style(mut v, col_text_muted(), font_regular(12.5)))
+                }
+            } else if s.sub_queue.is_dlq() {
+                let ix: u64 = 0
+                for g in sb_core.group_by_reason(filtered) {
+                    draw_reason_header(s, g, width, mut v, ix)
+                    ix += 1
+                    if s.is_collapsed(g.reason) { continue }
+                    for m in g.messages {
+                        draw_message_row(s, m, cols, mut v, ix)
+                        ix += 1
+                    }
+                }
+            } else {
+                for i in 0..filtered.len() { draw_message_row(s, filtered[i], cols, mut v, i) }
+            }
+            if s.has_more {
+                v.button_styled("load_more", if s.is_loading() { "Loading…" } else { "Load more" }, btn_secondary_style(mut v), .LoadMore)
+            }
+        }
+        let scheduled = if !s.sub_queue.is_dlq() && s.selected_entity_info() is .Some(e) && e.scheduled_count > 0 { ", ${e.scheduled_count} scheduled" } else { "" }
+        v.text("msg_count", "${s.shown_label(filtered.len())}$scheduled", note_st)
+    }
+}
+
+priv fn right_style(mut v: ui.View<Msg>, color: ui.Color, font: ui.Font) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font, text_align: .Some(.Right) })
+}
+
+priv fn draw_reason_header(s: AppState, g: sb_core.ReasonGroup, width: f32, mut v: ui.View<Msg>, ix: u64) needs { Look } {
+    let font = font_semibold(12.0)
+    let label_st = text_style(mut v, col_alert(), font)
+    // What the arrow, the number and the two buttons leave over.
+    let label_w = std.num.max(width - 230.0, 60.0)
+    let reason = g.reason.clone()
+    let replayed = g.reason.clone()
+    let exported = g.reason.clone()
+    v.row_ix(ix, ui.Box { w: .Fill, h: ui.Sizing.fixed(34.0), gap: 2.0, align: .Center, pad: ui.Insets { left: ROW_PAD, right: 0.0, top: 6.0, bottom: 0.0 } }) { mut v =>
+        v.row("rh_toggle", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+            v.on_click(.ToggleReason { reason })
+            v.text("rh_arrow", if s.is_collapsed(g.reason) { "▸" } else { "▾" }, label_st)
+            v.text("rh_label", fit_text(mut v, g.label(), font, label_w), label_st)
+            v.text("rh_count", "${g.messages.len()}", text_style(mut v, col_text_muted(), font_tabular(12.0)))
+        }
+        v.button_styled("rh_export", "Export", quiet_button_style(mut v, true), .ExportReason { reason: exported })
+        v.button_styled("rh_replay", "Replay all", quiet_button_style(mut v, s.can_write()), .ReplayGroup { reason: replayed })
+    }
+}
+
+priv fn draw_message_row(s: AppState, m: sb_core.ServiceBusMessage, cols: TableWidths, mut v: ui.View<Msg>, ix: u64) needs { Look } {
+    let selected = s.selected_seq == m.sequence_number
+    let row_st = v.style(ui.Style {
+        bg: .Some(if selected { col_card_selected() } else { col_clear() })
+        hover_bg: .Some(if selected { col_card_selected() } else { col_card_hover() })
+        radius: 5.0
+        pad: ui.Insets.xy(ROW_PAD, 0.0)
+    })
+    let seq = m.sequence_number
+    let is_scheduled = !m.scheduled_for_utc.is_empty()
+    let id_font = font_medium(12.5)
+    let text_font = font_regular(12.0)
+    let time_font = font_tabular(11.5)
+    let about = if is_scheduled {
+        "Delivers ${friendly_time(m.scheduled_for_utc, s.clock_secs)}"
+    } else if !m.subject.is_empty() {
+        m.subject.clone()
+    } else if m.body_note().is_empty() { m.body.clone() } else { m.body_note() }
+
+    v.row_ix(ix, ui.Box { w: .Fill, h: ui.Sizing.fixed(ROW_H), gap: COLUMN_GAP, align: .Center, style: row_st }) { mut v =>
+        v.on_click(.SelectMessage { seq })
+        v.text_box("mr_time", fit_text(mut v, friendly_time(m.enqueued_time_utc, s.clock_secs), time_font, TIME_W), ui.Sizing.fixed(TIME_W), .Hug, text_style(mut v, col_text_secondary(), time_font))
+        v.text_box("mr_id", fit_text(mut v, if m.message_id.is_empty() { "(no message id)" } else { m.message_id }, id_font, cols.id), ui.Sizing.fixed(cols.id), .Hug, text_style(mut v, col_text(), id_font))
+        if cols.subject > 0.0 {
+            v.text_box("mr_about", fit_text(mut v, about, text_font, cols.subject), ui.Sizing.fixed(cols.subject), .Hug, text_style(mut v, if is_scheduled { col_alert() } else { col_text_secondary() }, text_font))
+        }
+        let tries_color = if is_scheduled || m.delivery_count >= 5 { col_alert() } else { col_text_muted() }
+        v.text_box("mr_tries", if is_scheduled { "Scheduled" } else { "${m.delivery_count}" }, ui.Sizing.fixed(TRIES_W), .Hug, right_style(mut v, tries_color, font_tabular(11.5)))
+    }
+}

@@ -43,12 +43,12 @@ fn TextBox.drawn(b: TextBox, from: u64, to: u64) -> str {
     part.replace("\t", "  ").replace("\r", "")
 }
 
-fn draw_body_box(mut v: ui.View<Msg>, key: str, b: TextBox, hint: str) {
+fn draw_body_box(mut v: ui.View<Msg>, key: str, b: TextBox, hint: str) needs { Look } {
     let font = font_mono(12.0)
     let cell = v.measure_text("0", font)
     let box_st = v.style(ui.Style {
         bg: .Some(col_code_bg())
-        border: .Some(if b.focused { col_blue() } else { col_border_strong() })
+        border: .Some(if b.focused { col_accent() } else { col_border_strong() })
         border_w: 1.0
         radius: 6.0
         pad: ui.Insets.all(BOX_PAD)
@@ -73,7 +73,7 @@ fn draw_body_box(mut v: ui.View<Msg>, key: str, b: TextBox, hint: str) {
                     if b.text.is_empty() && b.composing.is_empty() { v.text("t", hint, hint_st) } else { v.text("t", line, text_st) }
                     if i == caret_row && b.focused {
                         let x = v.measure_text("${b.drawn(row.start, b.caret)}${b.composing}", font)
-                        draw_mark(mut v, "caret", x, 1.5, col_blue())
+                        draw_mark(mut v, "caret", x, 1.5, col_accent())
                     }
                 }
             }
@@ -103,7 +103,7 @@ priv fn draw_selected(mut v: ui.View<Msg>, b: TextBox, i: u64, font: ui.Font) {
     if b.start() == b.end() || from > to || (from == to && row.start != row.end) { return }
     let x = v.measure_text(b.drawn(row.start, from), font)
     let right = v.measure_text(b.drawn(row.start, to), font)
-    draw_mark(mut v, "selected", x, std.num.max(right - x, 4.0), ui.Color.from_rgb(0x3B82F6, 0.35))
+    draw_mark(mut v, "selected", x, std.num.max(right - x, 4.0), col_selection())
 }
 
 priv fn draw_mark(mut v: ui.View<Msg>, key: str, x: f32, w: f32, color: ui.Color) {

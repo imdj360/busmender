@@ -1,0 +1,70 @@
+namespace sb_app
+
+/// The line that can be dragged, and enough room around it to hit it.
+const HANDLE_W: f32 = 6.0
+const SIDEBAR_MIN: f32 = 200.0
+const SIDEBAR_MAX: f32 = 420.0
+const LIST_MIN: f32 = 300.0
+const INSPECTOR_MIN: f32 = 340.0
+
+@derive(Copy)
+struct ColumnWidths {
+    side: f32
+    list: f32
+}
+
+/// The widths that the user chose, as far as every column stays usable.
+fn AppState.column_widths(s: AppState, window_w: f32) -> ColumnWidths {
+    let room = window_w - 2.0 * HANDLE_W - INSPECTOR_MIN
+    let side = std.num.max(SIDEBAR_MIN, std.num.min(s.side_w, std.num.min(SIDEBAR_MAX, room - LIST_MIN)))
+    ColumnWidths { side, list: std.num.max(LIST_MIN, std.num.min(s.list_w, room - side)) }
+}
+
+/// `text` on one line of at most `width` points.
+fn fit_text(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> str {
+    let line = sb_core.message_preview(text, 400)
+    let w = v.measure_text(line, font)
+    if w <= width { return line }
+    let count: u64 = 0
+    for _ in line.chars() { count += 1 }
+    let keep = std.num.max((count.to_f32() * width / w).to_i64(), 1).to_u64()
+    let cut = cut_to(line, keep)
+    while keep > 1 && v.measure_text(cut, font) > width {
+        keep -= 1
+        cut = cut_to(line, keep)
+    }
+    cut
+}
+
+/// `text`, or as much of it as fits in `count` characters with an ellipsis at the end.
+fn cut_to(text: str, count: u64) -> str {
+    let total: u64 = 0
+    for _ in text.chars() { total += 1 }
+    if total <= count { return text.clone() }
+    let out = ""
+    let taken: u64 = 1
+    for c in text.chars() {
+        if taken >= count { break }
+        out.push_char(c)
+        taken += 1
+    }
+    out.push("…")
+    out
+}
+
+/// A time as Service Bus writes it, such as 2026-12-30T14:12:33Z, shorter the closer it is to now.
+fn friendly_time(utc: str, now_secs: i64) -> str {
+    if utc.len() < 19 || utc.byte(10) != 'T' { return utc.clone() }
+    let day: view str = utc[0..10]
+    if day == day_of(now_secs) { return "Today ${utc[11..19]}" }
+    if day == day_of(now_secs - 86_400) { return "Yesterday ${utc[11..16]}" }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let month = std.num.parse_u64(utc[5..7]) ?? 0
+    let date = std.num.parse_u64(utc[8..10]) ?? 0
+    if month == 0 || month > 12 { return utc.clone() }
+    let year: view str = utc[0..4]
+    if year == day_of(now_secs)[0..4] { return "$date ${months[month - 1]} ${utc[11..16]}" }
+    if day > day_of(now_secs) { "$date ${months[month - 1]} $year ${utc[11..16]}" } else { "$date ${months[month - 1]} $year" }
+}
+
+priv fn day_of(secs: i64) -> str { sb_core.utc_text(std.num.max(secs, 0).to_u64() * 1000)[0..10].clone() }

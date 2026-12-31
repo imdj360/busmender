@@ -69,7 +69,7 @@ test "a dialog keeps the arrow keys from the list" {
 test "Escape closes every dialog" {
     let dialogs: Vec<ModalKind> = [
         .Welcome, .Connect, .Send, .ReplayNewId, .ReplayGroup, .Purge
-        .Entity, .CancelScheduled, .ScheduledOnTopic, .Rules, .DeleteEntity
+        .Entity, .CancelScheduled, .ScheduledOnTopic, .Rules, .DeleteEntity, .Menu
     ]
     for dialog in dialogs {
         let s = long_list()
@@ -116,8 +116,8 @@ test "a click on a greyed button says how to turn Read-Only off" {
 
 test "the number of tries is written out" {
     assert tries_label(0) == ""
-    assert tries_label(1) == "tried once"
-    assert tries_label(10) == "tried 10 times"
+    assert tries_label(1) == "Tried once"
+    assert tries_label(10) == "Tried 10 times"
 }
 
 test "the welcome dialog opens centered over the page" {

@@ -2,6 +2,8 @@ namespace sb_app
 
 @derive(Copy, Eq, Hash)
 pub enum InspectorTab {
+    /// Why the message failed. Messages that did not fail show their body instead.
+    Failure
     Body
     Properties
 }
@@ -9,6 +11,8 @@ pub enum InspectorTab {
 @derive(Copy, Eq, Hash)
 pub enum ModalKind {
     None
+    /// What can be done with the open queue, below its “···” button.
+    Menu
     /// Greets a user who started without a connection.
     Welcome
     Connect
@@ -57,6 +61,11 @@ pub enum Msg {
     SetInspectorTab { tab: InspectorTab }
     TogglePrettyJson
     ToggleReadOnly
+    ToggleLook
+    /// The user dragged the line to the right of a column.
+    ResizeSidebar { width: f32 }
+    ResizeList { width: f32 }
+    OpenMenu
     ClickTitleBar
     Refresh
     OpenConnectModal
@@ -150,7 +159,11 @@ pub struct AppState {
     rules: RulesDialog = RulesDialog {}
     /// The entity being deleted, or shown in the dialog that asks whether to.
     deletion: Deletion = Deletion {}
-    inspector_tab: InspectorTab = .Body
+    inspector_tab: InspectorTab = .Failure
+    light: bool = false
+    /// What the user dragged the columns to; `column_widths` says what fits in the window.
+    side_w: f32 = 250.0
+    list_w: f32 = 560.0
     pretty_json: bool = true
     read_only: bool = true
     modal: ModalKind = .None
@@ -303,7 +316,7 @@ fn AppState.loaded_note(s: AppState) -> str {
     "Loaded $count of ${s.selected_entity}"
 }
 
-/// Where a message card sits in the list, which also holds the headings of the reasons.
+/// Where the row of a message sits in the list, which also holds the headings of the reasons.
 @derive(Copy)
 struct ListedMessage {
     index: u64
@@ -415,6 +428,11 @@ pub fn AppState.selected_message(s: AppState) -> Option<sb_core.ServiceBusMessag
         }
     }
     .None
+}
+
+/// The tab to show for the selected message, as only a failed one has a Failure tab.
+pub fn AppState.shown_tab(s: AppState) -> InspectorTab {
+    if s.inspector_tab == .Failure && !s.sub_queue.is_dlq() { .Body } else { s.inspector_tab }
 }
 
 pub fn AppState.duplicate_detection(s: AppState, path: str) -> sb_core.DuplicateDetection {
@@ -640,6 +658,7 @@ fn AppState.select_entity(mut s: AppState, path: str) {
 }
 
 pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if s.modal == .Menu { s.modal = .None }
     match move msg {
         .SelectEntity { path } => { s.select_entity(path) }
         .InNamespace { id, act } => { s.act_in(id, move act) }
@@ -660,7 +679,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.selected_seq = seq
         }
         .MoveSelection { down } => { s.move_selection(down) }
-        .FocusSearch => { cmds.focus(message_pane_id().child("msg_search")) }
+        .FocusSearch => { cmds.focus(message_pane_id().child("msg_top").child("msg_search")) }
         .ToggleReason { reason } => {
             if s.is_collapsed(reason) {
                 let kept: Vec<str> = []
@@ -686,6 +705,10 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ClickTitleBar => {
             s.title_clicks += 1
         }
+        .ToggleLook => { s.light = !s.light }
+        .ResizeSidebar { width } => { s.side_w = width }
+        .ResizeList { width } => { s.list_w = width }
+        .OpenMenu => { s.modal = .Menu }
         .ToggleReadOnly => {
             s.read_only = !s.read_only
             if s.read_only {

@@ -179,7 +179,7 @@ test "the whole row of a topic is clickable" {
 }
 
 fn message_list() -> ui.Id {
-    ui.Id.root().child("root").child("app_root").child("main_body").child("msg_pane").child("msg_scroll")
+    message_pane_id().child("msg_scroll")
 }
 
 test "the whole card of a message is clickable" {

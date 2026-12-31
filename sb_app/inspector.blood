@@ -1,0 +1,124 @@
+namespace sb_app
+
+const INSPECTOR_PAD: f32 = 16.0
+
+fn draw_inspector(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
+    let pane_st = v.style(ui.Style { bg: .Some(col_pane()), pad: ui.Insets.all(INSPECTOR_PAD) })
+    let muted_st = text_style(mut v, col_text_muted(), font_regular(12.0))
+    let .Some(m) = s.selected_message() else {
+        v.col("insp_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: pane_st }) { mut v =>
+            v.text("insp_empty_lbl", "Select a message to see what is in it.", muted_st)
+        }
+        return
+    }
+    let inner = width - 2.0 * INSPECTOR_PAD
+    let title_font = font_bold(16.0)
+    let tab = s.shown_tab()
+
+    v.col("inspector", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: pane_st }) { mut v =>
+        v.col("insp_hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("insp_id", fit_text(mut v, if m.message_id.is_empty() { "(no message id)" } else { m.message_id }, title_font, inner), text_style(mut v, col_text(), title_font))
+            let arrived = if m.enqueued_time_utc.is_empty() { "" } else { "Arrived ${friendly_time(m.enqueued_time_utc, s.clock_secs)}" }
+            v.row("insp_meta", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                if !arrived.is_empty() { v.text("im_enq", arrived, muted_st) }
+                if m.delivery_count > 0 { v.text("im_tries", tries_label(m.delivery_count), muted_st) }
+                v.text("im_seq", "#${m.sequence_number}", muted_st)
+            }
+        }
+        draw_message_actions(s, mut v)
+        if !m.scheduled_for_utc.is_empty() {
+            v.col("sched_banner", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: warning_box_style(mut v) }) { mut v =>
+                v.text("sched_txt", "Scheduled for ${m.scheduled_for_utc}. Receivers do not see it before then.", text_style(mut v, col_alert(), font_regular(12.0)))
+                v.button_styled("btn_cancel_sched", "Cancel Message…", btn_danger_style(mut v, s.can_write()), .AskCancelScheduled)
+            }
+        }
+        v.row("insp_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.row("tabs", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: segments_style(mut v) }) { mut v =>
+                if s.sub_queue.is_dlq() { v.button_styled("tab_failure", "Failure", segment_style(mut v, tab == .Failure), .SetInspectorTab { tab: .Failure }) }
+                v.button_styled("tab_body", "Body", segment_style(mut v, tab == .Body), .SetInspectorTab { tab: .Body })
+                v.button_styled("tab_props", "Properties", segment_style(mut v, tab == .Properties), .SetInspectorTab { tab: .Properties })
+            }
+            v.spacer("it_sp", .Fill, .Hug)
+            if tab != .Properties { v.button_styled("btn_pretty", if s.pretty_json { "Show raw" } else { "Format JSON" }, quiet_button_style(mut v, true), .TogglePrettyJson) }
+        }
+        v.scroll("insp_scroll", ui.Box { w: .Fill, h: .Fill, gap: if tab == .Properties { 0.0 } else { 10.0 } }) { mut v =>
+            match tab {
+                .Failure => {
+                    draw_failure(m, mut v)
+                    draw_message_body(s, m, mut v)
+                }
+                .Body => draw_message_body(s, m, mut v)
+                .Properties => draw_properties(m, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_message_actions(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let unlocked = s.can_write()
+    let is_subscription = sb_core.send_target(s.selected_entity) != s.selected_entity
+    v.row("insp_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        if s.sub_queue.is_dlq() {
+            v.button_styled("btn_replay", if is_subscription { "Replay to Topic" } else { "Replay to Queue" }, btn_primary_style(mut v, unlocked), .ReplaySelected)
+            v.button_styled("btn_edit_resend", "Edit & Resend", if unlocked { btn_secondary_style(mut v) } else { btn_primary_style(mut v, false) }, .OpenEditResend)
+        } else {
+            v.button_styled("btn_clone_send", "Edit & Resend", btn_primary_style(mut v, unlocked), .OpenEditResend)
+        }
+        v.spacer("ia_sp", .Fill, .Hug)
+        v.button_styled("btn_export", "Export", quiet_button_style(mut v, true), .ExportSelected)
+    }
+    let note_st = text_style(mut v, col_text_muted(), font_regular(11.5))
+    if s.read_only {
+        v.text("ro_hint", READ_ONLY_NOTE, note_st)
+    } else if s.sub_queue.is_dlq() && is_subscription {
+        v.text("topic_hint", "Every subscription of ${sb_core.send_target(s.selected_entity)} gets the copy.", note_st)
+    }
+}
+
+/// How often Service Bus handed out a message.
+fn tries_label(count: u32) -> str {
+    if count == 0 { return "" }
+    if count == 1 { "Tried once" } else { "Tried $count times" }
+}
+
+priv fn draw_failure(m: sb_core.ServiceBusMessage, mut v: ui.View<Msg>) needs { Look } {
+    v.col("failure", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>
+        v.text("fail_reason", if m.dead_letter_reason.is_empty() { "No reason was given" } else { m.dead_letter_reason }, text_style(mut v, col_alert(), font_semibold(13.0)))
+        v.text("fail_text", if m.dead_letter_error_description.is_empty() { "There is no description either." } else { m.dead_letter_error_description }, text_style(mut v, col_text(), font_regular(12.5)))
+    }
+}
+
+priv fn draw_message_body(s: AppState, m: sb_core.ServiceBusMessage, mut v: ui.View<Msg>) needs { Look } {
+    let code_st = v.style(ui.Style { bg: .Some(col_code_bg()), border: .Some(col_border()), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(12.0) })
+    let note = m.body_note()
+    let shown = if s.pretty_json && m.body_format == .Text { sb_core.pretty_json_or_raw(m.body) } else { m.body.clone() }
+    v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        if !note.is_empty() { v.text("body_note", note, text_style(mut v, col_text_muted(), font_regular(12.0))) }
+        v.col("body_box", ui.Box { w: .Fill, h: .Hug, style: code_st }) { mut v =>
+            v.text("body_txt", shown, text_style(mut v, col_text(), font_mono(12.0)))
+        }
+    }
+}
+
+priv fn draw_properties(m: sb_core.ServiceBusMessage, mut v: ui.View<Msg>) needs { Look } {
+    draw_prop_row(mut v, 0, "SequenceNumber", "${m.sequence_number}")
+    draw_prop_row(mut v, 1, "MessageId", m.message_id)
+    draw_prop_row(mut v, 2, "CorrelationId", m.correlation_id)
+    draw_prop_row(mut v, 3, "SessionId", m.session_id)
+    draw_prop_row(mut v, 4, "ContentType", m.content_type)
+    draw_prop_row(mut v, 5, "Subject", m.subject)
+    draw_prop_row(mut v, 6, "DeliveryCount", "${m.delivery_count}")
+    draw_prop_row(mut v, 7, "EnqueuedTimeUtc", m.enqueued_time_utc)
+    if !m.props.is_empty() { v.row("own_props", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 2.0, right: 0.0, top: 16.0, bottom: 4.0 } }) { mut v => v.text("own_lbl", "Set by the sender", text_style(mut v, col_text_secondary(), font_semibold(12.0))) } }
+    for i in 0..m.props.len() { draw_prop_row(mut v, 100 + i, m.props[i].key, m.props[i].value) }
+}
+
+priv fn draw_prop_row(mut v: ui.View<Msg>, ix: u64, key: str, value: str) needs { Look } {
+    v.col_ix(ix, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("pair", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(2.0, 7.0) }) { mut v =>
+            v.text_box("pk", key, ui.Sizing.fixed(126.0), .Hug, text_style(mut v, col_text_muted(), font_regular(12.0)))
+            v.text_box("pv", if value.is_empty() { "—" } else { value }, .Fill, .Hug, text_style(mut v, col_text(), font_mono(11.5)))
+        }
+        draw_divider_h(mut v, "line")
+    }
+}

@@ -1,37 +1,58 @@
 namespace sb_app
 
-// Cohesive dark Azure / developer-tool palette (Linear / Fumiq inspired).
-pub fn col_bg() -> ui.Color { ui.Color.from_rgb(0x0D1117, 1.0) }
-pub fn col_bar() -> ui.Color { ui.Color.from_rgb(0x0F141B, 1.0) }
-pub fn col_pane() -> ui.Color { ui.Color.from_rgb(0x131820, 1.0) }
-pub fn col_card() -> ui.Color { ui.Color.from_rgb(0x181E29, 1.0) }
-pub fn col_card_hover() -> ui.Color { ui.Color.from_rgb(0x1F2735, 1.0) }
-pub fn col_card_selected() -> ui.Color { ui.Color.from_rgb(0x182A44, 1.0) }
-pub fn col_code_bg() -> ui.Color { ui.Color.from_rgb(0x0A0E14, 1.0) }
-pub fn col_border() -> ui.Color { ui.Color.from_rgb(0x242C38, 1.0) }
-pub fn col_border_strong() -> ui.Color { ui.Color.from_rgb(0x344052, 1.0) }
+/// Whether the window is drawn in light or in dark colours.
+pub service Look {
+    fn is_light() -> bool
+}
 
-pub fn col_text() -> ui.Color { ui.Color.from_rgb(0xE6EDF3, 1.0) }
-pub fn col_text_secondary() -> ui.Color { ui.Color.from_rgb(0x9BA6B6, 1.0) }
-pub fn col_text_muted() -> ui.Color { ui.Color.from_rgb(0x6D7787, 1.0) }
+pub layer Light: Look {
+    fn is_light() -> bool { true }
+}
 
-pub fn col_blue() -> ui.Color { ui.Color.from_rgb(0x3B82F6, 1.0) }
-pub fn col_blue_hover() -> ui.Color { ui.Color.from_rgb(0x5294FF, 1.0) }
-pub fn col_blue_soft() -> ui.Color { ui.Color.from_rgb(0x162844, 1.0) }
-pub fn col_blue_border() -> ui.Color { ui.Color.from_rgb(0x2F5FA8, 1.0) }
+pub layer Dark: Look {
+    fn is_light() -> bool { false }
+}
 
-pub fn col_emerald() -> ui.Color { ui.Color.from_rgb(0x10B981, 1.0) }
-pub fn col_emerald_soft() -> ui.Color { ui.Color.from_rgb(0x0D2B22, 1.0) }
-pub fn col_emerald_border() -> ui.Color { ui.Color.from_rgb(0x1B5E48, 1.0) }
+priv fn shade(dark: u32, light: u32) -> ui.Color needs { Look } { ui.Color.from_rgb(if Look.is_light() { light } else { dark }, 1.0) }
 
-pub fn col_red() -> ui.Color { ui.Color.from_rgb(0xF87171, 1.0) }
-pub fn col_red_solid() -> ui.Color { ui.Color.from_rgb(0xDC2626, 1.0) }
-pub fn col_red_soft() -> ui.Color { ui.Color.from_rgb(0x2D1518, 1.0) }
-pub fn col_red_border() -> ui.Color { ui.Color.from_rgb(0x6E272D, 1.0) }
+pub fn col_bg() -> ui.Color needs { Look } { shade(0x0B1A1C, 0xFFFFFF) }
+pub fn col_bar() -> ui.Color needs { Look } { shade(0x0F2326, 0xE6EFEC) }
+pub fn col_pane() -> ui.Color needs { Look } { shade(0x102529, 0xF3F8F6) }
+pub fn col_card() -> ui.Color needs { Look } { shade(0x173035, 0xFFFFFF) }
+pub fn col_card_hover() -> ui.Color needs { Look } { shade(0x1C393E, 0xE4EFEB) }
+pub fn col_card_selected() -> ui.Color needs { Look } { shade(0x1A413F, 0xCFE8DF) }
+pub fn col_code_bg() -> ui.Color needs { Look } { shade(0x081416, 0xEAF2EF) }
+pub fn col_border() -> ui.Color needs { Look } { shade(0x21403F, 0xD3E1DC) }
+pub fn col_border_strong() -> ui.Color needs { Look } { shade(0x35595A, 0xA9C2BA) }
+pub fn col_track() -> ui.Color needs { Look } { shade(0x15302F, 0xDCE8E4) }
+pub fn col_thumb() -> ui.Color needs { Look } { shade(0x2C5553, 0xFFFFFF) }
 
-pub fn col_amber() -> ui.Color { ui.Color.from_rgb(0xF59E0B, 1.0) }
-pub fn col_amber_soft() -> ui.Color { ui.Color.from_rgb(0x2D200C, 1.0) }
-pub fn col_amber_border() -> ui.Color { ui.Color.from_rgb(0x705116, 1.0) }
+pub fn col_text() -> ui.Color needs { Look } { shade(0xEDF5F1, 0x12302B) }
+pub fn col_text_secondary() -> ui.Color needs { Look } { shade(0xB7CBC5, 0x3B5751) }
+pub fn col_text_muted() -> ui.Color needs { Look } { shade(0x95ADA7, 0x546C66) }
+
+pub fn col_accent() -> ui.Color needs { Look } { shade(0x5FD9B0, 0x0B6A55) }
+pub fn col_accent_fill() -> ui.Color needs { Look } { shade(0x3FC79B, 0x0D7560) }
+pub fn col_accent_fill_hover() -> ui.Color needs { Look } { shade(0x5AD6AE, 0x0A604F) }
+pub fn col_on_accent() -> ui.Color needs { Look } { shade(0x05251E, 0xFFFFFF) }
+pub fn col_accent_soft() -> ui.Color needs { Look } { shade(0x143C36, 0xDDF1EA) }
+pub fn col_accent_border() -> ui.Color needs { Look } { shade(0x2D7A69, 0x8CC9B8) }
+
+pub fn col_red() -> ui.Color needs { Look } { shade(0xFF7D92, 0xB01041) }
+pub fn col_red_soft() -> ui.Color needs { Look } { shade(0x3A1822, 0xFCE8EC) }
+pub fn col_red_hover() -> ui.Color needs { Look } { shade(0x4B1F2C, 0xF8D5DC) }
+pub fn col_red_border() -> ui.Color needs { Look } { shade(0x8A3448, 0xEBA9B8) }
+
+pub fn col_alert() -> ui.Color needs { Look } { shade(0xFF9F7A, 0xA23E12) }
+pub fn col_alert_soft() -> ui.Color needs { Look } { shade(0x38211A, 0xFDEEE6) }
+pub fn col_alert_border() -> ui.Color needs { Look } { shade(0x85492F, 0xEBB79C) }
+
+/// What a dialog lays over the window.
+pub fn col_scrim() -> ui.Color needs { Look } { ui.Color.from_rgb(0x000000, if Look.is_light() { 0.35 } else { 0.65 }) }
+/// Behind the selected part of a text.
+pub fn col_selection() -> ui.Color { ui.Color.from_rgb(0x3FC79B, 0.35) }
+/// For a button without a colour, which would otherwise be drawn on black.
+pub fn col_clear() -> ui.Color { ui.Color.from_rgb(0x000000, 0.0) }
 
 pub fn font_regular(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
 pub fn font_medium(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
@@ -65,15 +86,14 @@ pub fn text_style(mut v: ui.View<Msg>, fg: ui.Color, font: ui.Font) -> ui.StyleI
     })
 }
 
-pub fn btn_primary_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId {
+pub fn btn_primary_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId needs { Look } {
     if enabled {
         v.style(ui.Style {
-            bg: .Some(col_blue())
-            hover_bg: .Some(col_blue_hover())
-            pressed_bg: .Some(ui.Color.from_rgb(0x2563EB, 1.0))
+            bg: .Some(col_accent_fill())
+            hover_bg: .Some(col_accent_fill_hover())
             radius: 6.0
             pad: ui.Insets.xy(12.0, 6.0)
-            color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0))
+            color: .Some(col_on_accent())
             font: font_semibold(12.0)
         })
     } else {
@@ -89,7 +109,7 @@ pub fn btn_primary_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId {
     }
 }
 
-pub fn btn_secondary_style(mut v: ui.View<Msg>) -> ui.StyleId {
+pub fn btn_secondary_style(mut v: ui.View<Msg>) -> ui.StyleId needs { Look } {
     v.style(ui.Style {
         bg: .Some(col_card())
         hover_bg: .Some(col_card_hover())
@@ -102,7 +122,7 @@ pub fn btn_secondary_style(mut v: ui.View<Msg>) -> ui.StyleId {
     })
 }
 
-pub fn small_button_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId {
+pub fn small_button_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId needs { Look } {
     v.style(ui.Style {
         bg: .Some(col_card())
         border: .Some(col_border_strong())
@@ -114,11 +134,11 @@ pub fn small_button_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId {
     })
 }
 
-pub fn btn_danger_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId {
+pub fn btn_danger_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId needs { Look } {
     if enabled {
         v.style(ui.Style {
             bg: .Some(col_red_soft())
-            hover_bg: .Some(ui.Color.from_rgb(0x3E1C20, 1.0))
+            hover_bg: .Some(col_red_hover())
             border: .Some(col_red_border())
             border_w: 1.0
             radius: 6.0
@@ -140,7 +160,7 @@ pub fn btn_danger_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId {
 }
 
 /// Dims the text of an empty field, which is its hint.
-pub fn input_style(mut v: ui.View<Msg>, value: str) -> ui.StyleId {
+pub fn input_style(mut v: ui.View<Msg>, value: str) -> ui.StyleId needs { Look } {
     v.style(ui.Style {
         bg: .Some(col_code_bg())
         border: .Some(col_border_strong())
@@ -149,5 +169,33 @@ pub fn input_style(mut v: ui.View<Msg>, value: str) -> ui.StyleId {
         pad: ui.Insets.xy(10.0, 6.0)
         color: .Some(if value.is_empty() { col_text_muted() } else { col_text() })
         font: font_regular(12.5)
+    })
+}
+
+/// A button without a frame, for actions beside a text.
+pub fn quiet_button_style(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId needs { Look } {
+    v.style(ui.Style {
+        bg: .Some(col_clear())
+        hover_bg: .Some(col_card_hover())
+        radius: 5.0
+        pad: ui.Insets.xy(7.0, 3.0)
+        color: .Some(if enabled { col_accent() } else { col_text_muted() })
+        font: font_medium(11.5)
+    })
+}
+
+/// The frame around buttons of which one is chosen.
+pub fn segments_style(mut v: ui.View<Msg>) -> ui.StyleId needs { Look } {
+    v.style(ui.Style { bg: .Some(col_track()), radius: 7.0, pad: ui.Insets.all(2.0) })
+}
+
+pub fn segment_style(mut v: ui.View<Msg>, chosen: bool) -> ui.StyleId needs { Look } {
+    v.style(ui.Style {
+        bg: .Some(if chosen { col_thumb() } else { col_clear() })
+        radius: 5.0
+        pad: ui.Insets.xy(10.0, 4.0)
+        color: .Some(if chosen { col_text() } else { col_text_secondary() })
+        hover_color: .Some(col_text())
+        font: if chosen { font_semibold(12.0) } else { font_medium(12.0) }
     })
 }

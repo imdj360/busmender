@@ -17,7 +17,7 @@ test "the tour in docs/guide.md works as written" {
     assert failed > 0
 
     let app = root.child("app_root")
-    let replay = app.child("main_body").child("inspector").child("insp_actions").child("btn_replay")
+    let replay = inspector_id().child("insp_actions").child("btn_replay")
     let again = demo_scene(s)
     click_corner(mut again, mut s, replay)
     assert count_of(s, "orders") == (waiting, failed)

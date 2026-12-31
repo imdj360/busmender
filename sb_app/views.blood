@@ -1,6 +1,12 @@
 namespace sb_app
 
 pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    if s.light { provide { Light } { draw_window(s, mut v) } } else { provide { Dark } { draw_window(s, mut v) } }
+}
+
+priv fn draw_window(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let window_w = v.width()
+    let columns = s.column_widths(window_w)
     let root_st = v.style(ui.Style { bg: .Some(col_bg()) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         if s.modal == .None {
@@ -13,17 +19,25 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             draw_toolbar(s, mut v)
             draw_divider_h(mut v, "top_div")
             v.row("main_body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                draw_sidebar(s, mut v)
-                draw_divider_v(mut v, "div_1")
-                draw_message_list(s, mut v)
-                draw_divider_v(mut v, "div_2")
-                draw_inspector(s, mut v)
+                draw_sidebar(s, columns.side, mut v)
+                draw_handle(mut v, "div_1", true, { x => Msg.ResizeSidebar { width: x } })
+                let area_w = window_w - columns.side - HANDLE_W
+                v.col("queue_area", ui.Box { w: ui.Sizing.fixed(area_w), h: .Fill }) { mut v =>
+                    draw_queue_bar(s, area_w, mut v)
+                    draw_divider_h(mut v, "bar_div")
+                    v.row("panes", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        draw_message_list(s, columns.list, mut v)
+                        draw_handle(mut v, "div_2", false, { x => Msg.ResizeList { width: x - columns.side - HANDLE_W } })
+                        draw_inspector(s, area_w - columns.list - HANDLE_W, mut v)
+                    }
+                }
             }
             draw_divider_h(mut v, "bot_div")
             draw_status_bar(s, mut v)
         }
 
         match s.modal {
+            .Menu => draw_menu(s, mut v)
             .Welcome => draw_welcome_modal(mut v)
             .Connect => draw_connect_modal(s, mut v)
             .Send => draw_send_modal(s, mut v)
@@ -41,447 +55,30 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
 }
 
 /// Tells namespaces with equal queue names apart.
-fn draw_where(s: AppState, mut v: ui.View<Msg>) {
+fn draw_where(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     let note = s.where_note()
-    if !note.is_empty() { v.text("where", note, text_style(mut v, col_blue(), font_medium(12.0))) }
+    if !note.is_empty() { v.text("where", note, text_style(mut v, col_accent(), font_medium(12.0))) }
 }
 
 /// Call inside the backdrop of a dialog, as the backdrop keeps keys from everything behind it.
 fn close_on_escape(mut v: ui.View<Msg>) { v.key(.Escape, ui.Mods {}, .CloseModal) }
 
-priv fn draw_divider_h(mut v: ui.View<Msg>, key: str) {
+fn draw_divider_h(mut v: ui.View<Msg>, key: str) needs { Look } {
     let st = v.style(ui.Style { bg: .Some(col_border()) })
-    v.spacer_styled(key, .Fill, ui.Sizing.fixed(1.0), st)
+    v.rect(key, ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0), style: st })
 }
 
-priv fn draw_divider_v(mut v: ui.View<Msg>, key: str) {
-    let st = v.style(ui.Style { bg: .Some(col_border()) })
-    v.spacer_styled(key, ui.Sizing.fixed(1.0), .Fill, st)
-}
-
-/// The height of the unified title bar of macOS, so its buttons sit in the middle of the toolbar.
-const TITLE_BAR_H: f32 = 52.0
-/// Room for the close, minimise and zoom buttons, which macOS draws over the toolbar.
-const WINDOW_BUTTONS_W: f32 = 92.0
-
-priv fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) {
-    let bar_st = v.style(ui.Style {
-        bg: .Some(col_bar())
-        pad: ui.Insets { left: WINDOW_BUTTONS_W, right: 16.0, top: 8.0, bottom: 8.0 }
-    })
-    let logo_st = v.style(ui.Style {
-        bg: .Some(col_blue())
-        radius: 7.0
-        pad: ui.Insets.xy(8.0, 5.0)
-        color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0))
-        font: font_bold(12.0)
-    })
-    let title_st = text_style(mut v, col_text(), font_semibold(14.0))
-    let sub_st = text_style(mut v, col_text_muted(), font_regular(11.0))
-
-    let (conn_bg, conn_bdr, conn_fg) = match s.config.mode {
-        .Demo => (col_emerald_soft(), col_emerald_border(), col_emerald())
-        .Emulator => (col_amber_soft(), col_amber_border(), col_amber())
-        .AzureCloud => (col_blue_soft(), col_blue_border(), col_blue())
-    }
-    let conn_pill = pill_style(mut v, conn_bg, conn_bdr, conn_fg, 11.5)
-    let ro_pill = if s.read_only {
-        pill_style(mut v, col_emerald_soft(), col_emerald_border(), col_emerald(), 11.5)
-    } else {
-        pill_style(mut v, col_amber_soft(), col_amber_border(), col_amber(), 11.5)
-    }
-
-    v.row("toolbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(TITLE_BAR_H), gap: 12.0, align: .Center, style: bar_st }) { mut v =>
-        v.on_click(.ClickTitleBar)
-        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            v.row("logo_pill", ui.Box { w: .Hug, h: .Hug, style: logo_st }) { mut v =>
-                v.text("logo", "BM", text_style(mut v, ui.Color.from_rgb(0xFFFFFF, 1.0), font_bold(12.0)))
-            }
-            v.col("brand_titles", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
-                v.text("app_title", "BusMender", title_st)
-                v.text("app_sub", "Azure Service Bus Explorer", sub_st)
-            }
-        }
-
-        let target_label = "${s.config.mode.label()}  •  ${s.config.display_target()}"
-        v.row("conn_pill_box", ui.Box { w: .Hug, h: .Hug, style: conn_pill }) { mut v =>
-            v.text("conn_pill", target_label, text_style(mut v, conn_fg, font_medium(11.5)))
-        }
-
-        v.spacer("tb_spacer", .Fill, .Hug)
-
-        let ro_label = if s.read_only { "🔒 Read-Only ON" } else { "⚠ Write Unlocked" }
-        v.button_styled("ro_toggle", ro_label, ro_pill, .ToggleReadOnly)
-        v.button_styled("btn_connect", "Connect", btn_secondary_style(mut v), .OpenConnectModal)
-        v.button_styled("btn_refresh", "Refresh", btn_secondary_style(mut v), .Refresh)
-        v.button_styled("btn_send", "+ Send", btn_primary_style(mut v, s.can_write()), .OpenSendModal)
+/// The line between two columns, which can be dragged. `to` gets the new place of its left edge.
+priv fn draw_handle(mut v: ui.View<Msg>, key: str, line_first: bool, to: |f32| -> Msg) needs { Look } {
+    let st = v.style(ui.Style { bg: .Some(col_clear()), hover_bg: .Some(col_accent_border()) })
+    let line_st = v.style(ui.Style { bg: .Some(col_border()) })
+    v.row(key, ui.Box { w: ui.Sizing.fixed(HANDLE_W), h: .Fill, justify: if line_first { .Start } else { .End }, style: st }) { mut v =>
+        v.on_drag({ e => if e.kind == .Move || e.kind == .End { .Some(to(e.rect.x + e.dx)) } else { .None } })
+        v.rect("line", ui.Box { w: ui.Sizing.fixed(1.0), h: .Fill, style: line_st })
     }
 }
 
-priv fn draw_message_list(s: AppState, mut v: ui.View<Msg>) {
-    let pane_st = v.style(ui.Style {
-        bg: .Some(col_bg())
-        pad: ui.Insets.all(12.0)
-    })
-    let hdr_st = text_style(mut v, col_text(), font_semibold(14.0))
-    let meta_st = text_style(mut v, col_text_muted(), font_regular(11.0))
-
-    let (active_cnt, dlq_cnt, scheduled) = match s.selected_entity_info() {
-        .Some(info) => (info.active_count, info.dlq_count, if info.scheduled_count == 0 { "" } else { "  •  ${info.scheduled_count} scheduled" })
-        .None => (0u64, 0u64, "")
-    }
-
-    let tab_active_st = if s.sub_queue == .Active {
-        v.style(ui.Style {
-            bg: .Some(col_blue_soft())
-            border: .Some(col_blue_border())
-            border_w: 1.0
-            radius: 6.0
-            pad: ui.Insets.xy(10.0, 5.0)
-            color: .Some(col_blue())
-            font: font_semibold(12.0)
-        })
-    } else {
-        btn_secondary_style(mut v)
-    }
-    let tab_dlq_st = if s.sub_queue == .DeadLetter {
-        v.style(ui.Style {
-            bg: .Some(col_red_soft())
-            border: .Some(col_red_border())
-            border_w: 1.0
-            radius: 6.0
-            pad: ui.Insets.xy(10.0, 5.0)
-            color: .Some(col_red())
-            font: font_semibold(12.0)
-        })
-    } else {
-        btn_secondary_style(mut v)
-    }
-
-    let filtered = sb_core.filter_messages(s.messages, s.message_filter)
-    let search_st = input_style(mut v, s.message_filter)
-
-    v.col("msg_pane", ui.Box { w: ui.Sizing.fixed(400.0), h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
-        v.col("msg_hdr_grp", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            if s.has_several_namespaces() { v.text("ent_ns", namespace_name(s.namespace_label, s.config), text_style(mut v, col_blue(), font_medium(11.0))) }
-            v.row("ent_title_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.text("ent_title", s.selected_entity, hdr_st)
-                v.spacer("ent_title_sp", .Fill, .Hug)
-                if s.selected_entity_info() is .Some(e) {
-                    if e.kind == .Subscription {
-                        v.button_styled("ent_rules", "Filters", small_button_style(mut v, true), .OpenRules { path: e.path.clone() })
-                    }
-                    v.button_styled("ent_settings", "Settings", small_button_style(mut v, true), .EditEntity { path: s.selected_entity.clone() })
-                }
-            }
-            v.text("ent_meta", "${if s.sub_queue.is_dlq() { "Dead-letter queue" } else { "Active messages" }}  •  ${s.shown_label(filtered.len())}$scheduled", meta_st)
-        }
-
-        v.row("subq_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.button_styled("tab_active", "Waiting ($active_cnt)", tab_active_st, .SelectSubQueue { sq: .Active })
-            v.button_styled("tab_dlq", "Failed ($dlq_cnt)", tab_dlq_st, .SelectSubQueue { sq: .DeadLetter })
-            v.spacer("subq_sp", .Fill, .Hug)
-            if !filtered.is_empty() {
-                v.button_styled("export_shown", "Export ${filtered.len()}", btn_secondary_style(mut v), .ExportShown)
-            }
-        }
-
-        v.field(
-            "msg_search",
-            "Search by ID, text or reason  (⌘F)",
-            s.message_filter,
-            ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(30.0), style: search_st },
-            { move text => Msg.SetMessageFilter { text } },
-        )
-
-        v.scroll("msg_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-            if filtered.len() == 0 {
-                let empty_st = text_style(mut v, col_text_muted(), font_regular(12.5))
-                v.col("empty_msgs", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0), align: .Center }) { mut v =>
-                    v.text("empty_txt", s.empty_note(), empty_st)
-                }
-            } else if s.sub_queue.is_dlq() {
-                let groups = sb_core.group_by_reason(filtered)
-                let ix: u64 = 0
-                for g in groups {
-                    draw_reason_header(s, g, mut v, ix)
-                    ix += 1
-                    if s.is_collapsed(g.reason) { continue }
-                    for m in g.messages {
-                        draw_message_card(s, m, mut v, ix)
-                        ix += 1
-                    }
-                }
-            } else {
-                for i in 0..filtered.len() { draw_message_card(s, filtered[i], mut v, i) }
-            }
-            if s.has_more {
-                v.button_styled("load_more", if s.is_loading() { "Loading…" } else { "Load more" }, btn_secondary_style(mut v), .LoadMore)
-            }
-        }
-    }
-}
-
-priv fn draw_reason_header(s: AppState, g: sb_core.ReasonGroup, mut v: ui.View<Msg>, ix: u64) {
-    let row_st = v.style(ui.Style {
-        bg: .Some(col_red_soft())
-        border: .Some(col_red_border())
-        border_w: 1.0
-        radius: 6.0
-        pad: ui.Insets.xy(10.0, 6.0)
-    })
-    let label_st = text_style(mut v, col_red(), font_semibold(12.0))
-    let count_st = text_style(mut v, col_red(), font_tabular(12.0))
-    let reason = g.reason.clone()
-    let replayed = g.reason.clone()
-    let exported = g.reason.clone()
-    let export_st = small_button_style(mut v, true)
-    let replay_st = small_button_style(mut v, s.can_write())
-    v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
-        v.row("rh_toggle", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.on_click(.ToggleReason { reason })
-            v.text("rh_arrow", if s.is_collapsed(g.reason) { "▸" } else { "▾" }, label_st)
-            v.text("rh_label", sb_core.message_preview(g.label(), 26), label_st)
-            v.spacer("rh_sp", .Fill, .Hug)
-            v.text("rh_count", "${g.messages.len()}", count_st)
-        }
-        v.button_styled("rh_export", "Export", export_st, .ExportReason { reason: exported })
-        v.button_styled("rh_replay", "Replay all", replay_st, .ReplayGroup { reason: replayed })
-    }
-}
-
-priv fn draw_message_card(s: AppState, m: sb_core.ServiceBusMessage, mut v: ui.View<Msg>, ix: u64) {
-    let selected = s.selected_seq == m.sequence_number
-    let card_st = if selected {
-        v.style(ui.Style {
-            bg: .Some(col_card_selected())
-            border: .Some(col_blue())
-            border_w: 1.0
-            radius: 8.0
-            pad: ui.Insets.all(10.0)
-        })
-    } else {
-        v.style(ui.Style {
-            bg: .Some(col_card())
-            hover_bg: .Some(col_card_hover())
-            border: .Some(col_border())
-            border_w: 1.0
-            radius: 8.0
-            pad: ui.Insets.all(10.0)
-        })
-    }
-    let id_st = text_style(mut v, col_text(), font_semibold(12.5))
-    let seq_st = text_style(mut v, col_text_muted(), font_tabular(11.0))
-    let preview_st = text_style(mut v, col_text_secondary(), font_mono(11.0))
-    let dc_st = if m.delivery_count >= 5 {
-        text_style(mut v, col_amber(), font_tabular(10.5))
-    } else {
-        text_style(mut v, col_text_muted(), font_tabular(10.5))
-    }
-    let seq = m.sequence_number
-    let note = m.body_note()
-    let preview = if note.is_empty() { sb_core.message_preview(m.body, 46) } else { note }
-
-    v.col_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: card_st }) { mut v =>
-        v.on_click(.SelectMessage { seq })
-        v.row("mc_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.text("mc_seq", "#$seq", seq_st)
-            v.text("mc_id", if m.message_id.is_empty() { "(no message id)" } else { m.message_id }, id_st)
-            v.spacer("mc_sp", .Fill, .Hug)
-            if m.scheduled_for_utc.is_empty() {
-                v.text("mc_dc", tries_label(m.delivery_count), dc_st)
-            } else {
-                v.text("mc_dc", "Scheduled", text_style(mut v, col_amber(), font_semibold(10.5)))
-            }
-        }
-        v.text("mc_prev", preview, preview_st)
-        if !m.subject.is_empty() {
-            v.text("mc_subj", "${m.subject}  •  ${m.enqueued_time_utc}", seq_st)
-        }
-        if !m.scheduled_for_utc.is_empty() {
-            v.text("mc_due", "Delivers ${m.scheduled_for_utc}", text_style(mut v, col_amber(), font_tabular(11.0)))
-        }
-    }
-}
-
-priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>) {
-    let pane_st = v.style(ui.Style {
-        bg: .Some(col_pane())
-        pad: ui.Insets.all(16.0)
-    })
-
-    let .Some(m) = s.selected_message() else {
-        let empty_st = text_style(mut v, col_text_muted(), font_regular(13.0))
-        v.col("insp_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: pane_st }) { mut v =>
-            v.text("insp_empty_lbl", "Select a message to inspect its payload and properties.", empty_st)
-        }
-        return
-    }
-
-    let title_st = text_style(mut v, col_text(), font_bold(16.0))
-    let meta_key_st = text_style(mut v, col_text_muted(), font_regular(11.5))
-    let meta_val_st = text_style(mut v, col_text_secondary(), font_tabular(11.5))
-    let seq_pill = pill_style(mut v, col_card(), col_border_strong(), col_text(), 11.5)
-    let code_st = v.style(ui.Style {
-        bg: .Some(col_code_bg())
-        border: .Some(col_border())
-        border_w: 1.0
-        radius: 8.0
-        pad: ui.Insets.all(14.0)
-        color: .Some(col_text())
-        font: font_mono(12.0)
-    })
-    let dlq_banner_st = v.style(ui.Style {
-        bg: .Some(col_red_soft())
-        border: .Some(col_red_border())
-        border_w: 1.0
-        radius: 8.0
-        pad: ui.Insets.all(12.0)
-    })
-    let dlq_title_st = text_style(mut v, col_red(), font_semibold(12.5))
-    let dlq_desc_st = text_style(mut v, ui.Color.from_rgb(0xFECACA, 1.0), font_regular(12.0))
-
-    let tab_body_st = if s.inspector_tab == .Body {
-        pill_style(mut v, col_blue_soft(), col_blue_border(), col_blue(), 12.0)
-    } else {
-        btn_secondary_style(mut v)
-    }
-    let tab_props_st = if s.inspector_tab == .Properties {
-        pill_style(mut v, col_blue_soft(), col_blue_border(), col_blue(), 12.0)
-    } else {
-        btn_secondary_style(mut v)
-    }
-
-    v.col("inspector", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: pane_st }) { mut v =>
-        // Header row
-        v.row("insp_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            v.text("insp_id", if m.message_id.is_empty() { "(no message id)" } else { m.message_id }, title_st)
-            v.row("insp_seq_box", ui.Box { w: .Hug, h: .Hug, style: seq_pill }) { mut v =>
-                v.text("insp_seq", "Seq #${m.sequence_number}", text_style(mut v, col_text_secondary(), font_tabular(11.0)))
-            }
-            v.spacer("insp_sp", .Fill, .Hug)
-            v.text("insp_ct", m.content_type, meta_val_st)
-        }
-
-        // Metadata strip
-        v.row("insp_meta", ui.Box { w: .Fill, h: .Hug, gap: 18.0, align: .Center }) { mut v =>
-            v.row("im_enq", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
-                v.text("k1", "Arrived", meta_key_st)
-                v.text("v1", if m.enqueued_time_utc.is_empty() { "—" } else { m.enqueued_time_utc }, meta_val_st)
-            }
-            v.row("im_dc", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
-                v.text("k2", "Tries", meta_key_st)
-                v.text("v2", "${m.delivery_count}", meta_val_st)
-            }
-            if !m.correlation_id.is_empty() {
-                v.row("im_cid", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
-                    v.text("k3", "Correlation", meta_key_st)
-                    v.text("v3", m.correlation_id, meta_val_st)
-                }
-            }
-        }
-
-        // Dead-Letter Callout Banner
-        if !m.dead_letter_reason.is_empty() {
-            v.col("dlq_banner", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: dlq_banner_st }) { mut v =>
-                v.text("dlq_bt", "Why it failed: ${m.dead_letter_reason}", dlq_title_st)
-                if !m.dead_letter_error_description.is_empty() {
-                    v.text("dlq_bd", m.dead_letter_error_description, dlq_desc_st)
-                }
-            }
-        }
-
-        if !m.scheduled_for_utc.is_empty() {
-            v.row("sched_banner", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: warning_box_style(mut v) }) { mut v =>
-                v.text("sched_txt", "Scheduled for ${m.scheduled_for_utc}. Receivers do not see it before then.", text_style(mut v, col_amber(), font_regular(12.0)))
-                v.spacer("sched_sp", .Fill, .Hug)
-                v.button_styled("btn_cancel_sched", "Cancel Message…", btn_danger_style(mut v, s.can_write()), .AskCancelScheduled)
-            }
-        }
-
-        // Tabs + Pretty JSON toggle
-        v.row("insp_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.button_styled("tab_body", "Body", tab_body_st, .SetInspectorTab { tab: .Body })
-            v.button_styled("tab_props", "Properties (${m.props.len()})", tab_props_st, .SetInspectorTab { tab: .Properties })
-            v.spacer("it_sp", .Fill, .Hug)
-            v.button_styled("btn_export", "Export", btn_secondary_style(mut v), .ExportSelected)
-            if s.inspector_tab == .Body {
-                let pj_lbl = if s.pretty_json { "Pretty JSON: ON" } else { "Raw Body" }
-                v.button_styled("btn_pretty", pj_lbl, btn_secondary_style(mut v), .TogglePrettyJson)
-            }
-        }
-
-        // Body or Properties content
-        v.scroll("insp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-            match s.inspector_tab {
-                .Body => {
-                    let note = m.body_note()
-                    if !note.is_empty() { v.text("body_note", note, meta_key_st) }
-                    let rendered = if s.pretty_json && m.body_format == .Text { sb_core.pretty_json_or_raw(m.body) } else { m.body.clone() }
-                    v.col("body_box", ui.Box { w: .Fill, h: .Hug, style: code_st }) { mut v =>
-                        v.text("body_txt", rendered, text_style(mut v, col_text(), font_mono(12.0)))
-                    }
-                }
-                .Properties => {
-                    draw_prop_row(mut v, 0, "SequenceNumber", "${m.sequence_number}")
-                    draw_prop_row(mut v, 1, "MessageId", m.message_id)
-                    draw_prop_row(mut v, 2, "CorrelationId", m.correlation_id)
-                    draw_prop_row(mut v, 3, "SessionId", m.session_id)
-                    draw_prop_row(mut v, 4, "ContentType", m.content_type)
-                    draw_prop_row(mut v, 5, "Subject", m.subject)
-                    draw_prop_row(mut v, 6, "DeliveryCount", "${m.delivery_count}")
-                    draw_prop_row(mut v, 7, "EnqueuedTimeUtc", m.enqueued_time_utc)
-                    for i in 0..m.props.len() {
-                        draw_prop_row(mut v, 100 + i, m.props[i].key, m.props[i].value)
-                    }
-                }
-            }
-        }
-
-        draw_divider_h(mut v, "insp_act_div")
-
-        // Action Bar
-        v.row("insp_actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            let unlocked = s.can_write()
-            let edit_st = if unlocked {
-                btn_secondary_style(mut v)
-            } else {
-                btn_primary_style(mut v, false)
-            }
-            if s.sub_queue.is_dlq() {
-                let is_subscription = sb_core.send_target(s.selected_entity) != s.selected_entity
-                let replay_label = if is_subscription { "Replay to Topic (all subscriptions)" } else { "Replay to Queue" }
-                v.button_styled("btn_replay", replay_label, btn_primary_style(mut v, unlocked), .ReplaySelected)
-                v.button_styled("btn_edit_resend", "Edit & Resend", edit_st, .OpenEditResend)
-                v.spacer("ia_sp", .Fill, .Hug)
-                v.button_styled("btn_purge", "Delete All Failed…", btn_danger_style(mut v, unlocked), .AskPurge)
-            } else {
-                v.button_styled("btn_clone_send", "Edit & Resend", btn_primary_style(mut v, unlocked), .OpenEditResend)
-                v.spacer("ia_sp2", .Fill, .Hug)
-                v.button_styled("btn_purge", "Delete All Waiting…", btn_danger_style(mut v, unlocked), .AskPurge)
-            }
-        }
-        if s.read_only { v.text("ro_hint", READ_ONLY_NOTE, text_style(mut v, col_text_muted(), font_regular(11.5))) }
-    }
-}
-
-priv fn draw_prop_row(mut v: ui.View<Msg>, ix: u64, key: str, value: str) {
-    let row_st = v.style(ui.Style {
-        bg: .Some(col_card())
-        border: .Some(col_border())
-        border_w: 1.0
-        radius: 6.0
-        pad: ui.Insets.xy(12.0, 7.0)
-    })
-    let k_st = text_style(mut v, col_text_muted(), font_mono(11.5))
-    let v_st = text_style(mut v, col_text(), font_mono(11.5))
-    v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
-        v.text_box("pk", key, ui.Sizing.fixed(180.0), .Hug, k_st)
-        v.text("pv", if value.is_empty() { "—" } else { value }, v_st)
-    }
-}
-
-priv fn draw_status_bar(s: AppState, mut v: ui.View<Msg>) {
+priv fn draw_status_bar(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     let bar_st = v.style(ui.Style {
         bg: .Some(col_bar())
         pad: ui.Insets.xy(16.0, 6.0)
@@ -504,14 +101,8 @@ priv fn draw_status_bar(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-/// How often Service Bus handed out a message.
-fn tries_label(count: u32) -> str {
-    if count == 0 { return "" }
-    if count == 1 { "tried once" } else { "tried $count times" }
-}
-
 fn message_pane_id() -> ui.Id {
-    ui.Id.root().child("root").child("app_root").child("main_body").child("msg_pane")
+    ui.Id.root().child("root").child("app_root").child("main_body").child("queue_area").child("panes").child("msg_pane")
 }
 
 /// Scrolls the list just far enough to show the selected message.
@@ -548,7 +139,7 @@ fn reveal_added_prop(mut scene: ui.Scene<Msg>, mut s: AppState) {
     if scene.eph.scroll_by(list_id, range.most, range.most, now) { scene.invalidate() }
 }
 
-priv fn draw_welcome_modal(mut v: ui.View<Msg>) {
+priv fn draw_welcome_modal(mut v: ui.View<Msg>) needs { Look } {
     let (backdrop_st, card_st) = dialog_styles(mut v)
     let title_st = text_style(mut v, col_text(), font_bold(18.0))
     let text_st = text_style(mut v, col_text_secondary(), font_regular(13.0))
@@ -566,22 +157,8 @@ priv fn draw_welcome_modal(mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_connect_modal(s: AppState, mut v: ui.View<Msg>) {
-    let backdrop_st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x000000, 0.65))
-        overlay: true
-        blocks_input: true
-    })
-    let card_st = v.style(ui.Style {
-        bg: .Some(col_pane())
-        border: .Some(col_border_strong())
-        border_w: 1.0
-        radius: 10.0
-        pad: ui.Insets.all(20.0)
-        shadow_blur: 24.0
-        shadow_dy: 8.0
-        shadow_alpha: 0.45
-    })
+priv fn draw_connect_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
     let title_st = text_style(mut v, col_text(), font_bold(15.0))
     let sub_st = text_style(mut v, col_text_muted(), font_regular(12.0))
 
@@ -625,10 +202,10 @@ priv fn draw_connect_modal(s: AppState, mut v: ui.View<Msg>) {
 /// Rows that fit in the dialog before the list scrolls.
 const SAVED_ROWS: u64 = 6
 
-priv fn draw_saved_connections(s: AppState, mut v: ui.View<Msg>) {
+priv fn draw_saved_connections(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     let label_st = text_style(mut v, col_text_muted(), font_medium(11.5))
     let name_st = text_style(mut v, col_text(), font_medium(12.5))
-    let ask_st = text_style(mut v, col_amber(), font_medium(12.0))
+    let ask_st = text_style(mut v, col_alert(), font_medium(12.0))
     let row_st = v.style(ui.Style {
         bg: .Some(col_card())
         border: .Some(col_border())
@@ -659,32 +236,18 @@ priv fn draw_saved_connections(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn warning_box_style(mut v: ui.View<Msg>) -> ui.StyleId {
+fn warning_box_style(mut v: ui.View<Msg>) -> ui.StyleId needs { Look } {
     v.style(ui.Style {
-        bg: .Some(col_amber_soft())
-        border: .Some(col_amber_border())
+        bg: .Some(col_alert_soft())
+        border: .Some(col_alert_border())
         border_w: 1.0
         radius: 8.0
         pad: ui.Insets.all(12.0)
     })
 }
 
-priv fn draw_replay_id_modal(s: AppState, mut v: ui.View<Msg>) {
-    let backdrop_st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x000000, 0.65))
-        overlay: true
-        blocks_input: true
-    })
-    let card_st = v.style(ui.Style {
-        bg: .Some(col_pane())
-        border: .Some(col_border_strong())
-        border_w: 1.0
-        radius: 10.0
-        pad: ui.Insets.all(20.0)
-        shadow_blur: 24.0
-        shadow_dy: 8.0
-        shadow_alpha: 0.45
-    })
+priv fn draw_replay_id_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
     let title_st = text_style(mut v, col_text(), font_bold(15.0))
     let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
 
@@ -694,7 +257,7 @@ priv fn draw_replay_id_modal(s: AppState, mut v: ui.View<Msg>) {
             v.text("rid_title", "Replay message #${s.replay_source_seq} with a new message ID?", title_st)
             draw_where(s, mut v)
             v.col("rid_warn", ui.Box { w: .Fill, h: .Hug, style: warning_box_style(mut v) }) { mut v =>
-                v.text("rid_warn_txt", s.repeated_id_warning(), text_style(mut v, col_amber(), font_regular(12.0)))
+                v.text("rid_warn_txt", s.repeated_id_warning(), text_style(mut v, col_alert(), font_regular(12.0)))
             }
             v.text("rid_note", "Everything else stays the same. Consumers that track message IDs will treat the copy as a new message.", sub_st)
             v.row("rid_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -706,25 +269,11 @@ priv fn draw_replay_id_modal(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_replay_group_modal(s: AppState, mut v: ui.View<Msg>) {
-    let backdrop_st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x000000, 0.65))
-        overlay: true
-        blocks_input: true
-    })
-    let card_st = v.style(ui.Style {
-        bg: .Some(col_pane())
-        border: .Some(col_border_strong())
-        border_w: 1.0
-        radius: 10.0
-        pad: ui.Insets.all(20.0)
-        shadow_blur: 24.0
-        shadow_dy: 8.0
-        shadow_alpha: 0.45
-    })
+priv fn draw_replay_group_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
     let title_st = text_style(mut v, col_text(), font_bold(15.0))
     let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
-    let warn_st = text_style(mut v, col_amber(), font_regular(12.0))
+    let warn_st = text_style(mut v, col_alert(), font_regular(12.0))
     let count = s.group.items.len()
     let what = if count == 1 { "1 dead letter" } else { "$count dead letters" }
     let notes = s.group_notes()
@@ -752,25 +301,11 @@ priv fn draw_replay_group_modal(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_purge_modal(s: AppState, mut v: ui.View<Msg>) {
-    let backdrop_st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x000000, 0.65))
-        overlay: true
-        blocks_input: true
-    })
-    let card_st = v.style(ui.Style {
-        bg: .Some(col_pane())
-        border: .Some(col_border_strong())
-        border_w: 1.0
-        radius: 10.0
-        pad: ui.Insets.all(20.0)
-        shadow_blur: 24.0
-        shadow_dy: 8.0
-        shadow_alpha: 0.45
-    })
+priv fn draw_purge_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
     let title_st = text_style(mut v, col_text(), font_bold(15.0))
     let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
-    let warn_st = text_style(mut v, col_amber(), font_regular(12.0))
+    let warn_st = text_style(mut v, col_alert(), font_regular(12.0))
 
     v.col("prg_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
         close_on_escape(mut v)
@@ -792,22 +327,8 @@ priv fn draw_purge_modal(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_entity_modal(s: AppState, mut v: ui.View<Msg>) {
-    let backdrop_st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x000000, 0.65))
-        overlay: true
-        blocks_input: true
-    })
-    let card_st = v.style(ui.Style {
-        bg: .Some(col_pane())
-        border: .Some(col_border_strong())
-        border_w: 1.0
-        radius: 10.0
-        pad: ui.Insets.all(20.0)
-        shadow_blur: 24.0
-        shadow_dy: 8.0
-        shadow_alpha: 0.45
-    })
+priv fn draw_entity_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
     let title_st = text_style(mut v, col_text(), font_bold(15.0))
     let note_st = text_style(mut v, col_text_muted(), font_regular(12.0))
     let f = s.entity_form
@@ -860,7 +381,7 @@ priv fn draw_entity_modal(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-fn kind_style(mut v: ui.View<Msg>, chosen: bool) -> ui.StyleId {
+fn kind_style(mut v: ui.View<Msg>, chosen: bool) -> ui.StyleId needs { Look } {
     if chosen { btn_primary_style(mut v, true) } else { btn_secondary_style(mut v) }
 }
 
@@ -869,14 +390,14 @@ struct FieldLabel {
     hint: str
 }
 
-priv fn draw_entity_field(mut v: ui.View<Msg>, text: FieldLabel, value: str, field: EntityField) {
+priv fn draw_entity_field(mut v: ui.View<Msg>, text: FieldLabel, value: str, field: EntityField) needs { Look } {
     v.col("ef_$field", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         v.text("l", text.label, text_style(mut v, col_text_secondary(), font_medium(11.5)))
         v.field("f", text.hint, value, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, value) }, { move text => Msg.SetEntityField { field, text } })
     }
 }
 
-priv fn draw_entity_option(mut v: ui.View<Msg>, key: str, label: str, on: bool, enabled: bool, option: EntityOption) {
+priv fn draw_entity_option(mut v: ui.View<Msg>, key: str, label: str, on: bool, enabled: bool, option: EntityOption) needs { Look } {
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
         v.text("l", label, text_style(mut v, col_text_secondary(), font_regular(12.5)))
         v.spacer("sp", .Fill, .Hug)
@@ -884,22 +405,8 @@ priv fn draw_entity_option(mut v: ui.View<Msg>, key: str, label: str, on: bool, 
     }
 }
 
-priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
-    let backdrop_st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x000000, 0.65))
-        overlay: true
-        blocks_input: true
-    })
-    let card_st = v.style(ui.Style {
-        bg: .Some(col_pane())
-        border: .Some(col_border_strong())
-        border_w: 1.0
-        radius: 10.0
-        pad: ui.Insets.all(20.0)
-        shadow_blur: 24.0
-        shadow_dy: 8.0
-        shadow_alpha: 0.45
-    })
+priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
     let title_st = text_style(mut v, col_text(), font_bold(15.0))
     let lbl_st = text_style(mut v, col_text_secondary(), font_medium(11.5))
     let title = match s.send_mode {
@@ -922,7 +429,7 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
 
             if s.edit_repeats_id() {
                 v.row("sm_dup", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: warning_box_style(mut v) }) { mut v =>
-                    v.text_box("sm_dup_txt", s.repeated_id_warning(), .Fill, .Hug, text_style(mut v, col_amber(), font_regular(12.0)))
+                    v.text_box("sm_dup_txt", s.repeated_id_warning(), .Fill, .Hug, text_style(mut v, col_alert(), font_regular(12.0)))
                     v.button_styled("sm_dup_btn", "Use a New Message ID", btn_secondary_style(mut v), .GenerateReplayId)
                 }
             }
@@ -994,7 +501,7 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
 const PROP_ROWS: u64 = 2
 const PROP_ROW_H: f32 = 30.0
 
-priv fn draw_send_props(s: AppState, mut v: ui.View<Msg>) {
+priv fn draw_send_props(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     v.row("sm_props_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
         v.text("sm_props_l", "Custom Properties", text_style(mut v, col_text_secondary(), font_medium(11.5)))
         if s.send_mode != .New { v.text("sm_props_kept", "Original ones are kept.", text_style(mut v, col_text_muted(), font_regular(11.5))) }

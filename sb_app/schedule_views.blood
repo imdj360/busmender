@@ -1,8 +1,8 @@
 namespace sb_app
 
-fn dialog_styles(mut v: ui.View<Msg>) -> (ui.StyleId, ui.StyleId) {
+fn dialog_styles(mut v: ui.View<Msg>) -> (ui.StyleId, ui.StyleId) needs { Look } {
     let backdrop = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x000000, 0.65))
+        bg: .Some(col_scrim())
         overlay: true
         blocks_input: true
     })
@@ -19,10 +19,10 @@ fn dialog_styles(mut v: ui.View<Msg>) -> (ui.StyleId, ui.StyleId) {
     (backdrop, card)
 }
 
-fn draw_cancel_scheduled_modal(s: AppState, mut v: ui.View<Msg>) {
+fn draw_cancel_scheduled_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     let (backdrop_st, card_st) = dialog_styles(mut v)
     let title_st = text_style(mut v, col_text(), font_bold(15.0))
-    let warn_st = text_style(mut v, col_amber(), font_regular(12.0))
+    let warn_st = text_style(mut v, col_alert(), font_regular(12.0))
     v.col("csm_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
         close_on_escape(mut v)
         v.col("csm_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
@@ -40,7 +40,7 @@ fn draw_cancel_scheduled_modal(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-fn draw_scheduled_on_topic_modal(s: AppState, mut v: ui.View<Msg>) {
+fn draw_scheduled_on_topic_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     let (backdrop_st, card_st) = dialog_styles(mut v)
     let title_st = text_style(mut v, col_text(), font_bold(15.0))
     let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
