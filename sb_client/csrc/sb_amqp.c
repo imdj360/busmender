@@ -1209,12 +1209,21 @@ static bool sb_props_have(const char *props, size_t len, pn_bytes_t key) {
     const char *at = props, *name, *value;
     char type;
     while (sb_next_prop(&at, props + len, &type, &name, &value)) {
-        if (sb_bytes_eq(key, name)) return true;
+        if (type != 'S' && sb_bytes_eq(key, name)) return true;
     }
     return false;
 }
 
-// Sets `props` on a message and keeps its properties with other names.
+static bool sb_props_clear_subject(const char *props, size_t len) {
+    const char *at = props, *name, *value;
+    char type;
+    while (props && sb_next_prop(&at, props + len, &type, &name, &value)) {
+        if (type == 'S') return true;
+    }
+    return false;
+}
+
+// Sets or removes `props` on a message and keeps its properties with other names.
 static int sb_put_props(pn_message_t *msg, const char *props, size_t len) {
     if (!props || len == 0) return 0;
     pn_data_t *old = pn_message_properties(msg);
@@ -1236,6 +1245,7 @@ static int sb_put_props(pn_message_t *msg, const char *props, size_t len) {
     const char *at = props, *name, *value;
     char type;
     while (rc == 0 && sb_next_prop(&at, props + len, &type, &name, &value)) {
+        if (type == 'X' || type == 'S') continue;
         rc = pn_data_put_string(all, pn_bytes(strlen(name), name));
         if (rc != 0) break;
         switch (type) {
@@ -1297,6 +1307,7 @@ static int sb_prepare_copy(pn_message_t *msg, const sb_override *ovr, bool keep_
         pn_message_set_group_id(msg, ovr->session_id);
     }
     if (ovr->content_type && ovr->content_type[0]) pn_message_set_content_type(msg, ovr->content_type);
+    if (sb_props_clear_subject(ovr->props, ovr->props_len)) pn_message_set_subject(msg, NULL);
     if (ovr->subject && ovr->subject[0]) pn_message_set_subject(msg, ovr->subject);
     if (ovr->keep_body) return 0;
     pn_message_set_inferred(msg, true);

@@ -88,6 +88,17 @@ pub fn props_to_wire(props: Vec<DraftProp>) -> str {
     out
 }
 
+/// Like `props_to_wire`, with what the change takes away from the original.
+pub fn change_to_wire(d: MessageDraft) -> str {
+    let out = if d.clear_subject { "S\0\0" } else { "" }
+    for name in d.remove_props { out.push("X$name\0\0") }
+    out.push(props_to_wire(d.props))
+    out
+}
+
+/// Whether a property can be taken out of a copy: a name with a zero byte cannot be passed on.
+pub fn can_remove_prop(name: str) -> bool { !name.contains("\0") }
+
 /// The kind that a property of `kind` has once it is received.
 fn received_kind(kind: PropKind) -> ValueKind {
     match kind {

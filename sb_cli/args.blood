@@ -75,8 +75,8 @@ pub enum Command {
     Settings { entity: str }
     /// Without `confirmed`, only tells what it would do.
     ChangeSettings { entity: str, changes: Vec<sb_core.EntitySetting>, confirmed: bool }
-    /// Creates `path` with the settings of `like`.
-    Create { path: str, like: str }
+    /// Creates `path` with `settings`, and otherwise those of `like`, or Azure's when it is empty.
+    Create { path: str, like: str, topic: bool, settings: Vec<sb_core.EntitySetting> }
     /// The names and rights of the access policies of a queue or topic.
     Policies { entity: str }
     AddPolicy { entity: str, name: str, rights: sb_core.PolicyRights }
@@ -121,7 +121,7 @@ pub struct UsageError {
 }
 
 const MAX_MESSAGES: u64 = 5000
-const FLAGS: [str; 12] = ["--clear", "--new-ids", "--help", "--json", "--demo", "--emulator", "--dlq", "--active", "--all", "--yes", "--allow-changes", "--allow-deletes"]
+const FLAGS: [str; 16] = ["--topic", "--sessions", "--duplicate-detection", "--dead-letter-expired", "--clear", "--new-ids", "--help", "--json", "--demo", "--emulator", "--dlq", "--active", "--all", "--yes", "--allow-changes", "--allow-deletes"]
 
 /// Whether running `c` changes entities or filters.
 pub fn Command.manages(c: Command) -> bool {
@@ -169,6 +169,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let action: Option<str> = .None
     let changes: Vec<sb_core.EntitySetting> = []
     let like = ""
+    let topic = false
     let rights = ""
     let clear = false
 
@@ -265,6 +266,10 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             "--status" | "--forward-to" | "--forward-dead-letters-to" | "--lock" | "--expire" | "--max-deliveries" => {
                 changes.push(setting_change(a, value_of(args, a, inline, mut i)?)?)
             }
+            "--topic" => { topic = true }
+            "--sessions" => { changes.push(sb_core.EntitySetting { name: "RequiresSession", value: "true" }) }
+            "--duplicate-detection" => { changes.push(sb_core.EntitySetting { name: "RequiresDuplicateDetection", value: "true" }) }
+            "--dead-letter-expired" => { changes.push(sb_core.EntitySetting { name: "DeadLetteringOnMessageExpiration", value: "true" }) }
             "--like" => { like = sb_core.trim_entity_path(value_of(args, a, inline, mut i)?) }
             "--id" => { draft.message_id = value_of(args, a, inline, mut i)? }
             "--correlation-id" => { draft.correlation_id = value_of(args, a, inline, mut i)? }
@@ -468,11 +473,16 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
         }
         "create" => {
             max_words = 2
-            options.push("--like")
-            if like.is_empty() { fail UsageError { detail: "--like is missing; it takes the queue, topic or subscription to copy the settings of" } }
+            for o in ["--like", "--topic", "--sessions", "--duplicate-detection", "--dead-letter-expired", "--lock", "--expire", "--max-deliveries", "--forward-to", "--forward-dead-letters-to"] { options.push(o.clone()) }
             if entity.is_empty() { fail UsageError { detail: "name the new queue, topic or subscription" } }
             if !sb_core.is_entity_path(entity) { fail UsageError { detail: "a name can only have letters, digits, and . _ - /" } }
-            Command.Create { path: entity, like }
+            if given.contains("--like") && like.is_empty() { fail UsageError { detail: "--like takes the queue, topic or subscription to copy the settings of" } }
+            if topic && !like.is_empty() { fail UsageError { detail: "choose one of --topic and --like" } }
+            if topic && sb_core.send_target(entity) != entity { fail UsageError { detail: "$entity names a subscription, so --topic does not apply" } }
+            for i in 0..changes.len() {
+                for j in 0..i { if changes[i].name == changes[j].name { fail UsageError { detail: "a setting is given twice" } } }
+            }
+            Command.Create { path: entity, like, topic, settings: changes }
         }
         _ => fail UsageError { detail: "unknown command '$name'" }
     }

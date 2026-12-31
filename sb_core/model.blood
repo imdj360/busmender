@@ -175,6 +175,10 @@ pub struct MessageDraft {
     binary_body: bool = false
     /// Custom properties. A change keeps the original's others.
     props: Vec<DraftProp> = []
+    /// Changes only: the original's properties to leave out, unless `props` sets them again.
+    remove_props: Vec<str> = []
+    /// Changes only: send the copy without a subject.
+    clear_subject: bool = false
 }
 
 /// What a message that is sent with `d`'s body holds.

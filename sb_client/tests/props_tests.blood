@@ -133,3 +133,34 @@ test "properties that cannot be sent as they are do not pass for text or numbers
         assert peeked[0].props.any({ p => p.key == "whole" && p.value == "5.0" && p.kind == .Number })
     }
 }
+
+test "a copy can leave out properties and the subject" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 1 })
+        defer b.stop()
+        resend(b, 1, sb_core.MessageDraft { keep_body: true, content_type: "" })?
+        b.wait_idle()
+        let whole = b.copied_message()
+        assert whole.contains("property:tenant=") && whole.contains("property:isVip=bool:1\n") && whole.contains("subject=OrderCreated\n")
+        resend(b, 1, sb_core.MessageDraft { keep_body: true, content_type: "", remove_props: ["tenant", "nope"], clear_subject: true })?
+        b.wait_idle()
+        let copy = b.copied_message()
+        assert !copy.contains("property:tenant=") && !copy.contains("property:nope") && copy.contains("property:isVip=bool:1\n") && copy.contains("subject=\n")
+        resend(b, 1, sb_core.MessageDraft { keep_body: true, content_type: "", remove_props: ["tenant"], props: [sb_core.DraftProp { name: "tenant", value: "new" }] })?
+        b.wait_idle()
+        assert b.copied_message().contains("property:tenant=string:new\n") && b.copied_message().contains("subject=OrderCreated\n")
+    }
+}
+
+test "an edited replay can leave out properties and the subject" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let edited = sb_core.MessageDraft { keep_body: true, content_type: "", remove_props: ["isVip"], clear_subject: true }
+        amqp_replay_dlq(broker_config(b), "orders", "orders", 1, .Some(edited), "", "", 3_000u32)?
+        b.wait_idle()
+        let copy = b.copied_message()
+        assert !copy.contains("isVip") && copy.contains("property:tenant=") && copy.contains("subject=\n")
+        assert b.dlq_remaining() == 0
+    }
+}

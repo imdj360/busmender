@@ -225,11 +225,13 @@ class Checks:
 
     def resent(self):
         m = {x.message_id: x for x in self.a.waiting(READ)}
-        self.a.check(len(m) == 122 and body(m["m1"]) == b'{"n": 1}', "the originals are still there", sorted(m))
+        self.a.check(len(m) == 123 and body(m["m1"]) == b'{"n": 1}', "the originals are still there", sorted(m))
         copy = m["m1-copy"]
         got = body(copy), copy.subject, copy.correlation_id, typed(copy)
-        self.a.check(got == (b'{\n  "fixed": true\n}', "OrderFixed", "c1", {"tenant": (str, "acme"), "amount": (int, 7), "checked": (bool, True)}), "the copy has the new body, subject and properties and keeps the rest", got)
+        self.a.check(got == (b'{\n  "fixed": true\n}', "OrderFixed", "c1", {"amount": (int, 7), "checked": (bool, True)}), "the copy has the new body, subject and properties, lacks the removed one and keeps the rest", got)
         self.a.check(body(m["m2-copy"]) == BINARY, "the binary copy has the same bytes", body(m["m2-copy"]))
+        got = m["m3-copy"].subject, props(m["m3-copy"]), m["m3"].subject
+        self.a.check(got == (None, {"tenant": "acme", "amount": 3}, "OrderCreated"), "a copy without the subject keeps its properties, and the original keeps its subject", got)
 
     def replayed_edited(self):
         waiting, dead = self.a.waiting(DEAD), self.a.dead(DEAD)

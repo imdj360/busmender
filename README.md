@@ -110,6 +110,8 @@ echo '{"id": 1}' | ./target/busmender send orders --body -
 ./target/busmender change-settings orders --status paused --yes          # or active, no-sending, no-receiving
 ./target/busmender change-settings orders --forward-to archive --yes     # or none
 ./target/busmender create orders-2 --like orders           # another queue with the same settings
+./target/busmender create invoices --sessions --lock 2m --expire 14d    # a queue from scratch
+./target/busmender create events --topic                   # or a topic; events/Subscriptions/audit is a subscription
 ./target/busmender delete old-queue                        # says what is in it, and changes nothing
 
 ./target/busmender sessions payments                       # which sessions have messages
@@ -160,7 +162,7 @@ Replaying, moving, deleting and cancelling first tell what they would do, and th
 - **Send** a message, including to queues that require a session ID, with a subject and custom properties that are text, numbers or true/false. The body box has room for many lines, and **Format JSON** puts one value on each line. The type matters: a filter such as `amount > 100` never matches a number sent as text.
 - **Schedule** a message for later, and cancel it before it is delivered, one by one or all of a queue. Azure does not list what is scheduled on a topic, so note the number you get there: it is the only way to cancel it.
 - **Templates**: save a message and send it again later, with a fresh ID or time filled in.
-- **Edit and resend** a copy of an active message. The original stays where it is.
+- **Edit and resend** a copy of an active message, also without its subject or some of its properties. The original stays where it is.
 - **Replay** a dead letter, edited or unchanged. The original is removed only after the broker has accepted the copy.
 - **Replay a group**: all loaded dead letters with the same reason, in batches of 20. You can stop between batches. Refused messages are skipped and listed, and the replay stops if it is unclear whether a copy arrived.
 - **Move all messages** of a queue or subscription, waiting or failed, to another queue or topic of the same namespace. The order is kept, within each session too, and each original is removed only after its copy has arrived.
@@ -182,8 +184,6 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 
 - Access policies of the whole namespace
 - Finding sessions that have a state but no messages
-- Removing a custom property or the subject from a copy
-- Creating a queue from the command line without another one to copy the settings of
 - Replaying a message that is not among the first 4,000 dead letters
 - Microsoft Entra sign-in without the Azure CLI, and for Azure Government or Azure China
 - A window for Linux, saved connections on Linux, and anything for Windows

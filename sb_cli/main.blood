@@ -29,7 +29,7 @@ const HELP: str = """
       settings [entity]    Settings of a queue, topic or subscription
       change-settings [entity]
                            Pause it, forward its messages, or change how long it keeps them
-      create <path>        A new queue, topic or subscription with the settings of another one
+      create <path>        A new queue, topic or subscription
       policies [entity]    Access policies of a queue or topic: names and rights, never a key
       add-policy, delete-policy, renew-policy [entity]
       policy-connection [entity]
@@ -96,9 +96,17 @@ const HELP: str = """
       --expire <time>      How long a message is kept, such as 14d, or never
       --max-deliveries <number>
 
-    create does not ask:
-      --like <entity>      Where to take the settings from. Filters of a subscription are not copied.
-                           A subscription is named as <topic>/Subscriptions/<name>
+    create does not ask. It makes a queue, or a subscription when the path is
+    <topic>/Subscriptions/<name>:
+      --topic              Make a topic
+      --like <entity>      Take the settings from this one, except those given here. Filters of a
+                           subscription are not copied
+      --sessions, --duplicate-detection
+                           Cannot be changed later
+      --dead-letter-expired
+                           Move expired messages to the dead letters instead of deleting them
+      --lock, --expire, --max-deliveries, --forward-to, --forward-dead-letters-to
+                           As for change-settings; Azure chooses what you leave out
 
     session-state takes the session for a moment, so a receiver may have to wait:
       --session <id>       The session, as 'sessions' lists it

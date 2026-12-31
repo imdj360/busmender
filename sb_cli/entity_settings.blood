@@ -171,7 +171,48 @@ fn change_entity_settings(entity: str, changes: Vec<sb_core.EntitySetting>, json
     Output { text: told_change(entity, told, true, json), tally: if needed.is_empty() { .None } else { .Some(Tally { count: 1 }) } }
 }
 
-fn create_like(path: str, like: str, json: bool) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusAdmin } fails { sb_core.SbError } {
+priv fn kind_word(kind: sb_core.EntityKind) -> str {
+    match kind {
+        .Queue => "queue"
+        .Topic => "topic"
+        .Subscription => "subscription"
+    }
+}
+
+/// Refuses what the user asked for that a new entity cannot have, instead of leaving it out.
+priv fn check_new(kind: sb_core.EntityKind, path: str, asked: Vec<sb_core.EntitySetting>, all: Vec<sb_core.EntitySetting>) fails { sb_core.SbError } {
+    for a in asked {
+        if !sb_core.has_setting(kind, a.name) { fail sb_core.SbError.Refused { detail: "a ${kind_word(kind)} has no ${label_of(a.name)}" } }
+        if sb_core.is_forwarding(a.name) && std.text.eq_ignore_ascii_case(a.value, path) { fail sb_core.SbError.Refused { detail: "$path cannot forward to itself" } }
+    }
+    if setting_of(all, "RequiresSession") == "true" && !setting_of(all, "ForwardTo").is_empty() {
+        fail sb_core.SbError.Refused { detail: "an entity with sessions cannot forward messages" }
+    }
+}
+
+priv fn label_of(name: str) -> str {
+    for s in shown_settings() { if s.azure == name { return s.label.clone() } }
+    name.clone()
+}
+
+/// Azure chooses the settings that are not given.
+priv fn create_new(path: str, topic: bool, asked: Vec<sb_core.EntitySetting>, json: bool) -> Output needs { sb_core.ServiceBusAdmin } fails { sb_core.SbError } {
+    let kind: sb_core.EntityKind = if sb_core.send_target(path) != path { .Subscription } else if topic { .Topic } else { .Queue }
+    check_new(kind, path, asked, asked)?
+    sb_core.ServiceBusAdmin.create_entity(kind, path, asked)?
+    let note = if kind == .Subscription { "It receives every message of its topic until you change its filters." } else { "" }
+    if json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("created", path)
+        w.field_str("kind", kind_word(kind))
+        w.end_object()
+        return Output { text: pretty(w.finish()), note, tally: .Some(Tally { count: 1 }) }
+    }
+    Output { text: "Created the ${kind_word(kind)} ${printable(path)}.", note, tally: .Some(Tally { count: 1 }) }
+}
+
+fn create_like(path: str, like: str, asked: Vec<sb_core.EntitySetting>, json: bool) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusAdmin } fails { sb_core.SbError } {
     let settings = sb_core.ServiceBusRead.entity_settings(like)?
     let subscription = sb_core.send_target(like) != like
     if subscription != (sb_core.send_target(path) != path) {
@@ -183,7 +224,14 @@ fn create_like(path: str, like: str, json: bool) -> Output needs { sb_core.Servi
         fail sb_core.SbError.Refused { detail }
     }
     let kind: sb_core.EntityKind = if subscription { .Subscription } else if is_topic(settings) { .Topic } else { .Queue }
-    sb_core.ServiceBusAdmin.create_entity(kind, path, sb_core.settings_for_copy(settings))?
+    let wanted = sb_core.settings_for_copy(settings).filter { s => !asked.any({ a => a.name == s.name }) }
+    let except = ""
+    for a in asked {
+        wanted.push(a.clone())
+        except.push(if except.is_empty() { ", except ${label_of(a.name)}" } else { ", ${label_of(a.name)}" })
+    }
+    check_new(kind, path, asked, wanted)?
+    sb_core.ServiceBusAdmin.create_entity(kind, path, wanted)?
     let note = if subscription { "The filters of ${printable(like)} are not copied." } else { "" }
     if json {
         let w = std.json.Writer.new()
@@ -193,5 +241,5 @@ fn create_like(path: str, like: str, json: bool) -> Output needs { sb_core.Servi
         w.end_object()
         return Output { text: pretty(w.finish()), note, tally: .Some(Tally { count: 1 }) }
     }
-    Output { text: "Created ${printable(path)} with the settings of ${printable(like)}.", note, tally: .Some(Tally { count: 1 }) }
+    Output { text: "Created ${printable(path)} with the settings of ${printable(like)}$except.", note, tally: .Some(Tally { count: 1 }) }
 }

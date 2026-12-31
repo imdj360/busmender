@@ -62,6 +62,8 @@ pub enum PropEdit {
     /// From text to number to true or false, and back.
     NextKind { ix: u64 }
     Remove { ix: u64 }
+    /// Leaves a property of the original out of the copy, or keeps it after all.
+    ToggleOriginal { name: str }
 }
 
 pub enum Msg {
@@ -272,6 +274,8 @@ pub struct AppState {
     /// macOS was told to type at the caret of the message body.
     typing_in_body: bool = false
     send_props: Vec<sb_core.DraftProp> = []
+    /// Properties of the original that the copy leaves out.
+    send_removed: Vec<str> = []
     /// The list of properties has yet to scroll to the one that was added.
     added_prop: bool = false
     /// Why the message in the dialog cannot be sent.
@@ -623,6 +627,7 @@ pub fn AppState.access_label(s: AppState) -> str {
 
 /// What the send dialog currently holds.
 pub fn AppState.edited_draft(s: AppState) -> sb_core.MessageDraft {
+    let changes = s.send_mode != .New
     sb_core.MessageDraft {
         message_id: s.send_msg_id.clone()
         correlation_id: s.send_corr_id.clone()
@@ -632,6 +637,8 @@ pub fn AppState.edited_draft(s: AppState) -> sb_core.MessageDraft {
         body: s.send_body.text.clone()
         keep_body: s.send_keep_body
         props: s.send_props.clone()
+        remove_props: if changes { s.send_removed.clone() } else { [] }
+        clear_subject: changes && s.send_subject.is_empty() && !s.replay_source_msg.subject.is_empty()
     }
 }
 
@@ -694,6 +701,15 @@ fn AppState.edit_props(mut s: AppState, move edit: PropEdit) {
             for i in 0..s.send_props.len() { if i != ix { kept.push(s.send_props[i].clone()) } }
             s.send_props = kept
         }
+        .ToggleOriginal { name } => {
+            if s.send_removed.contains(name) {
+                s.send_removed = s.send_removed.filter { r => r != name }
+            } else if sb_core.can_remove_prop(name) {
+                s.send_removed.push(name)
+            } else {
+                s.send_error = "This property cannot be removed, as its name has a character that cannot be sent"
+            }
+        }
     }
 }
 
@@ -720,6 +736,7 @@ fn AppState.set_replay_source(mut s: AppState, m: sb_core.ServiceBusMessage) {
     s.replay_source_entity = s.selected_entity.clone()
     s.replay_source_seq = m.sequence_number
     s.replay_source_msg = m.clone()
+    s.send_removed = []
 }
 
 fn AppState.send_in_demo(mut s: AppState, due_ms: u64) -> u64 fails { sb_core.SbError } {

@@ -248,6 +248,8 @@ fn resend(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     d.press(mut s, "$SEND/sm_cols/sm_right/sm_body_head/sm_format")
     d.check(s.send_body.rows.len() == 3, "Format JSON puts one value on each line", s)
     d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_sub_col/sm_sub", "OrderFixed")
+    d.press(mut s, "$SEND/sm_cols/sm_left/sm_props/#10000/o_toggle")
+    d.check(s.send_removed == ["tenant"], "Remove leaves a property of the original out", s)
     d.add_prop(mut s, 0, .Number, "amount", "7")
     d.add_prop(mut s, 1, .Bool, "checked", "true")
     d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
@@ -258,6 +260,13 @@ fn resend(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_ids/sm_mid_col/sm_mid", "m2-copy")
     d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
     d.check(s.modal == .None && !s.status_is_error, "sends a copy of a binary message", s)
+    d.press(mut s, "$PANE/msg_scroll/#2")
+    d.press(mut s, "$INSPECTOR/insp_actions/btn_clone_send")
+    d.check(s.send_msg_id == "m3" && s.send_subject == "OrderCreated", "opens a message with a subject", s)
+    d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_ids/sm_mid_col/sm_mid", "m3-copy")
+    d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_sub_col/sm_sub", "")
+    d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
+    d.check(s.modal == .None && !s.status_is_error, "sends a copy without the subject", s)
     ask("resent")
 }
 

@@ -116,7 +116,8 @@ int32_t sb_amqp_cancel_scheduled(
 );
 
 // Sends a changed copy of active message `seq`; the original stays in the queue. Empty fields
-// keep their original values, and `props` leaves properties with other names alone.
+// keep their original values, and `props` leaves properties with other names alone. In a change,
+// `props` can also hold X and a name, which removes that property, and S, which removes the subject.
 int32_t sb_amqp_resend(
     const char *host,
     uint16_t port,

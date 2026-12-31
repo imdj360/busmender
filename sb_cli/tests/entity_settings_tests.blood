@@ -115,7 +115,7 @@ test "unclear settings commands are refused" {
     for pair in [
         ("change-settings orders", "what to change"), ("change-settings orders --status off", "--status"), ("change-settings orders --lock soon", "--lock"),
         ("change-settings orders --expire x", "--expire"), ("change-settings orders --max-deliveries 0", "--max-deliveries"),
-        ("change-settings orders --forward-to a?b", "--forward-to"), ("create a", "--like"), ("create --like orders", "name the new"),
+        ("change-settings orders --forward-to a?b", "--forward-to"), ("create a --like=", "--like"), ("create a --topic --like orders", "one of"), ("create t/Subscriptions/s --topic", "names a subscription"), ("create a --lock 1m --lock 2m", "twice"), ("create a --status paused", "does not apply"), ("create a --sessions=yes", "takes no value"), ("change-settings orders --sessions", "does not apply"), ("create --like orders", "name the new"),
         ("create a?b --like orders", "letters"), ("settings orders --status paused", "does not apply"),
         ("change-settings orders --status paused --yes --demo", "demo data"), ("create a --like orders --demo", "demo data"),
     ] {
@@ -139,5 +139,41 @@ test "metadata that reads true is shown as it is written" {
         assert look("settings orders --json")?.text.contains("\"metadata\": \"true\"")
         let lines = look("settings orders")?.text.split("\n")
         assert lines.any({ l => l.contains("metadata") && l.contains("true") })
+    }
+}
+
+test "create makes an entity from scratch" {
+    provide { sb_core.MemRead(settings_store()?), NotedSettings } {
+        let out = act("create invoices --sessions --duplicate-detection --dead-letter-expired --lock 2m --expire 14d --max-deliveries 5 --forward-dead-letters-to orders")?
+        assert out.text == "Created the queue invoices." && out.note == "" && out.tally == .Some(Tally { count: 1 })
+        assert SettingNotes.noted() == ["create invoices EntityKind.Queue", "RequiresSession=true", "RequiresDuplicateDetection=true", "DeadLetteringOnMessageExpiration=true", "LockDuration=PT2M", "DefaultMessageTimeToLive=P14D", "MaxDeliveryCount=5", "ForwardDeadLetteredMessagesTo=orders"]
+        assert act("create news --topic --expire 1d")?.text == "Created the topic news."
+        let sub = act("create news/Subscriptions/all --json")?
+        assert sub.text.contains("\"created\": \"news/Subscriptions/all\"") && sub.text.contains("\"kind\": \"subscription\"")
+        assert sub.note.contains("every message") && SettingNotes.noted().contains("create news/Subscriptions/all EntityKind.Subscription")
+    }
+}
+
+test "create with --like takes the given settings instead" {
+    provide { sb_core.MemRead(settings_store()?), NotedSettings } {
+        assert act("create orders-2 --like orders --forward-to none --lock 2m")?.text == "Created orders-2 with the settings of orders, except forward-to, lock."
+        let noted = SettingNotes.noted()
+        assert noted.contains("LockDuration=PT2M") && !noted.contains("LockDuration=PT1M") && !noted.contains("ForwardTo=inventory-sync")
+    }
+}
+
+test "create refuses what an entity cannot have" {
+    provide { sb_core.MemRead(settings_store()?), NotedSettings } {
+        for pair in [
+            ("create a --topic --lock 1m", "a topic has no lock"), ("create a --topic --sessions", "a topic has no sessions"),
+            ("create order-events/Subscriptions/x --duplicate-detection", "a subscription has no duplicate-detection"),
+            ("create a --forward-to A", "itself"), ("create a --sessions --forward-to orders", "with sessions cannot forward"), ("create a --like orders --sessions", "with sessions cannot forward"),
+        ] {
+            let (line, reason) = pair
+            let call = parse_args(line.split(" "))?
+            let .Err(e) = try run_manage(call) else { assert false; return }
+            assert sb_core.error_text(e).contains(reason)
+        }
+        assert SettingNotes.noted().is_empty()
     }
 }

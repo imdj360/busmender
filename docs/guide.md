@@ -217,7 +217,7 @@ Click **+ Send** at the top right and fill in the queue or topic and the message
 
 To send it later, fill in **Deliver At** with a delay such as `30m`, `2h` or `1d`, or with a time such as `2027-01-15T08:00:00Z`. That time is in UTC.
 
-**Custom Properties** are values next to the body that filters can use. Click **+ Add** and fill in a name and a value. The button between them sets the type: **Text**, **Number** or **True/False**. Choose **Number** for a filter such as `amount > 100`, because it never matches text. In **Edit & Resend**, the copy keeps the properties of the original. Add one with the same name to change it.
+**Custom Properties** are values next to the body that filters can use. Click **+ Add** and fill in a name and a value. The button between them sets the type: **Text**, **Number** or **True/False**. Choose **Number** for a filter such as `amount > 100`, because it never matches text. In **Edit & Resend**, the copy keeps the properties of the original. Add one with the same name to change it, or click **Remove** to leave one out. To send the copy without a subject, empty that field. The other fields keep their original value when you empty them.
 
 A scheduled message is listed under **Waiting**. To cancel it, click it and then **Cancel Message…**.
 

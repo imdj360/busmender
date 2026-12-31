@@ -31,6 +31,9 @@ priv fn schema_order(kind: EntityKind) -> Vec<str> {
 }
 
 /// Whether the setting names where an entity passes its messages on to.
+/// Whether an entity of `kind` has the setting `name`.
+pub fn has_setting(kind: EntityKind, name: str) -> bool { known_settings(kind).contains(name) }
+
 pub fn is_forwarding(name: str) -> bool { name == "ForwardTo" || name == "ForwardDeadLetteredMessagesTo" }
 
 /// `PT1H30M` as `1h 30m`. What cannot be shown exactly stays as it is.

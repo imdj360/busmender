@@ -414,7 +414,7 @@ pub fn amqp_resend(
     let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
     let keep_body: i32 = if change.keep_body { 1 } else { 0 }
     let body_bytes = draft_body(change)?
-    let props = std.bytes.of_str(sb_core.props_to_wire(change.props))
+    let props = std.bytes.of_str(sb_core.change_to_wire(change))
 
     let rc = provide { std.mem.Arena } {
         let c_host = cstr(cfg.endpoint_host)?
@@ -463,7 +463,7 @@ pub fn amqp_replay_dlq(
     let d = modified ?? sb_core.MessageDraft {}
     let keep_body: i32 = if d.keep_body { 1 } else { 0 }
     let body_bytes = draft_body(d)?
-    let props = std.bytes.of_str(sb_core.props_to_wire(d.props))
+    let props = std.bytes.of_str(sb_core.change_to_wire(d))
 
     let rc = provide { std.mem.Arena } {
         let c_host = cstr(cfg.endpoint_host)?

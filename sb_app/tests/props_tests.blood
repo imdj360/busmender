@@ -149,3 +149,44 @@ test "a refused message in the demo is explained in plain words" {
     send_msg(mut s, .SubmitSend)
     assert s.send_error == "Send failed: there is no entity 'nowhere'"
 }
+
+fn with_original_props(count: u64) -> AppState {
+    let s = live_state(1u16, "orders")
+    for m in mut s.messages {
+        m.subject = "Original"
+        m.props = []
+        for i in 0..count { m.props.push(sb_core.MessageProp { key: "o$i", value: "v$i" }) }
+    }
+    send_msg(mut s, .OpenEditResend)
+    s
+}
+
+test "a copy leaves out what was removed, and an emptied subject" {
+    let s = with_original_props(3)
+    for name in ["o0", "o1", "o1"] { send_msg(mut s, .EditProps { edit: .ToggleOriginal { name: name.clone() } }) }
+    send_msg(mut s, .SetSendSubject { text: "" })
+    send_msg(mut s, .SubmitSend)
+    let w = s.take_write()
+    let .Some(d) = w.change else { assert false; return }
+    assert d.remove_props == ["o0"] && d.clear_subject
+}
+
+test "nothing is left out unless asked, and the next message starts afresh" {
+    let s = with_original_props(1)
+    assert s.edited_draft().remove_props.is_empty() && !s.edited_draft().clear_subject
+    send_msg(mut s, .EditProps { edit: .ToggleOriginal { name: "o0" } })
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .OpenEditResend)
+    assert s.edited_draft().remove_props.is_empty()
+    send_msg(mut s, .EditProps { edit: .ToggleOriginal { name: "o0" } })
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .OpenSendModal)
+    assert s.edited_draft().remove_props.is_empty() && !s.edited_draft().clear_subject
+}
+
+test "the edit dialog fits with many original properties" {
+    let s = with_original_props(30)
+    for i in 0..5u64 { s.add_prop("p$i", "v") }
+    s.send_error = "Something went wrong"
+    assert_send_dialog_fits(s, 600.0)
+}
