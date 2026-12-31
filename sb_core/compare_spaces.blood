@@ -445,8 +445,8 @@ pub fn UnreadPart.text(u: UnreadPart, left: str, right: str) -> str {
 pub fn SpaceDiff.notes(d: SpaceDiff) -> Vec<str> {
     let out: Vec<str> = []
     if d.skipped > 0 {
-        let what = if d.skipped == 1 { "1 topic or subscription" } else { "${d.skipped} topics and subscriptions" }
-        out.push("Stopped early: $what were not compared in full.")
+        let what = if d.skipped == 1 { "1 topic or subscription was" } else { "${d.skipped} topics and subscriptions were" }
+        out.push("Stopped early: $what not compared in full.")
     }
     if d.changed.any({ c => c.rules.any({ x => x.part != .Rule }) }) { out.push("SQL is compared as text. Filters that mean the same can be written in different ways.") }
     out
@@ -454,11 +454,14 @@ pub fn SpaceDiff.notes(d: SpaceDiff) -> Vec<str> {
 
 pub fn SpaceDiff.summary(d: SpaceDiff) -> str {
     if d.compared == 0 && !d.has_differences() { return if d.filter.is_empty() { "There is nothing to compare." } else { "Nothing matches '${d.filter}'." } }
-    let both = if d.compared == 1 { "1 queue, topic or subscription is in both." } else { "${d.compared} queues, topics and subscriptions are in both." }
+    let both = if d.compared == 0 { "Nothing is in both." } else if d.compared == 1 { "1 queue, topic or subscription is in both." } else { "${d.compared} queues, topics and subscriptions are in both." }
     if d.is_same() { return "No differences. $both" }
     if !d.has_differences() { return "No differences found, but not everything could be compared. $both" }
     let only = d.only_left.len() + d.only_right.len()
-    "$only ${if only == 1 { "is" } else { "are" }} only on one side, ${d.changed.len()} ${if d.changed.len() == 1 { "differs" } else { "differ" }}. $both"
+    let found: Vec<str> = []
+    if only > 0 { found.push("$only ${if only == 1 { "is" } else { "are" }} only on one side") }
+    if !d.changed.is_empty() { found.push("${d.changed.len()} ${if d.changed.len() == 1 { "differs" } else { "differ" }}") }
+    "${std.text.join(found, ", ")}. $both"
 }
 
 /// The comparison as plain text, one difference on each line.

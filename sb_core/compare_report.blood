@@ -1,0 +1,86 @@
+namespace sb_core
+
+/// A namespace as a report names it.
+@derive(Eq)
+pub struct ReportEnd {
+    name: str
+    address: str
+}
+
+const REPORT_STYLE: str = """
+    :root { color-scheme: light; }
+    body { margin: 0 auto; max-width: 960px; padding: 40px 24px; background: #fff; color: #1d2b28; font: 15px/1.5 -apple-system, "Segoe UI", system-ui, sans-serif; }
+    h1 { margin: 0 0 4px; font-size: 26px; line-height: 1.25; }
+    h2 { margin: 36px 0 8px; padding-top: 12px; border-top: 2px solid #2f6f5e; font-size: 18px; }
+    h3 { margin: 24px 0 6px; font-size: 15px; overflow-wrap: anywhere; }
+    p { margin: 6px 0; }
+    .muted, .none { color: #5d6e69; }
+    .summary { margin: 20px 0; font-size: 17px; font-weight: 600; }
+    .warning { padding: 10px 14px; border-left: 4px solid #b4541f; background: #fdf3ec; }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    th, td { padding: 7px 10px; border-bottom: 1px solid #d5dfdc; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+    th { background: #eef4f2; font-size: 13px; }
+    th:first-child, td:first-child { width: 28%; }
+    @media print { body { padding: 0; } tr, h3 { break-inside: avoid; } h2, h3 { break-after: avoid; } }
+    """
+
+/// The comparison as a web page of its own, to open, send or print. `when` is the time in UTC, as
+/// `2026-12-31T20:00:00Z`.
+pub fn SpaceDiff.to_html(d: SpaceDiff, left: ReportEnd, right: ReportEnd, when: str) -> str {
+    let (a, b) = (escaped(left.name), escaped(right.name))
+    let out = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width\">\n<title>$a compared with $b</title>\n<style>\n$REPORT_STYLE\n</style>\n</head>\n<body>\n"
+    out.push("<h1>$a compared with $b</h1>\n")
+    out.push("<p class=\"muted\">${escaped(left.address)} and ${escaped(right.address)}</p>\n")
+    if when.len() >= 16 { out.push("<p class=\"muted\">Made with BusMender on ${escaped(when[0..10].clone())} ${escaped(when[11..16].clone())} UTC</p>\n") }
+    if !d.filter.is_empty() { out.push("<p>Only names that contain “${escaped(d.filter)}” were compared.</p>\n") }
+    out.push("<p class=\"summary\">${escaped(d.summary())}</p>\n")
+    for n in d.notes() { out.push("<p class=\"warning\">${escaped(n)}</p>\n") }
+    if !d.unread.is_empty() {
+        out.push("<h2>Could not compare</h2>\n<ul>\n")
+        for u in d.unread { out.push("<li>${escaped(u.text(left.name, right.name))}</li>\n") }
+        out.push("</ul>\n")
+    }
+    for (name, list) in [(a.clone(), d.only_left.clone()), (b.clone(), d.only_right.clone())] {
+        if list.is_empty() { continue }
+        out.push("<h2>Only in $name</h2>\n<table>\n<tr><th>Kind</th><th>Name</th></tr>\n")
+        for e in list { out.push("<tr><td>${e.kind.word()}</td><td>${escaped(e.path)}</td></tr>\n") }
+        out.push("</table>\n")
+    }
+    if !d.changed.is_empty() { out.push("<h2>Different</h2>\n") }
+    for c in d.changed {
+        out.push("<h3>${c.kind.word()} ${escaped(c.path)}</h3>\n<table>\n<tr><th>What</th><th>$a</th><th>$b</th></tr>\n")
+        for x in c.settings { out.push(value_row(x.label(), x.values(), (x.left.is_empty(), x.right.is_empty()))) }
+        for x in c.rules { out.push(value_row(x.label(), x.values(), (x.left.is_empty(), x.right.is_empty()))) }
+        out.push("</table>\n")
+    }
+    "$out</body>\n</html>\n"
+}
+
+/// `absent` tells which side has nothing, whose value only says so.
+priv fn value_row(label: str, values: (str, str), absent: (bool, bool)) -> str {
+    let (a, b) = values
+    let (no_a, no_b) = absent
+    let out = "<tr><td>${escaped(label)}</td>"
+    for (value, none) in [(a.clone(), no_a), (b.clone(), no_b)] { out.push(if none { "<td class=\"none\">${escaped(value)}</td>" } else { "<td>${escaped(value)}</td>" }) }
+    "$out</tr>\n"
+}
+
+/// A file name without an ending, from the names of both namespaces.
+pub fn report_name(left: str, right: str, stamp: str) -> str {
+    let words: Vec<str> = ["compare"]
+    for name in [left.clone(), right.clone()] {
+        let safe = ""
+        for i in 0..name.len() {
+            let c = name.byte(i)
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+                safe.push(name[i..i + 1])
+            } else if !safe.is_empty() && !safe.ends_with("-") {
+                safe.push("-")
+            }
+        }
+        if safe.ends_with("-") { safe = safe[0..safe.len() - 1].clone() }
+        if !safe.is_empty() { words.push(safe) }
+    }
+    words.push(stamp.clone())
+    std.text.join(words, "-")
+}

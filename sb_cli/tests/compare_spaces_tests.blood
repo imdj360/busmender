@@ -91,3 +91,19 @@ test "a namespace is not compared with itself" {
         assert (try run_compare(call, space_config("prod"), space_config("PROD"), "a", "b")) is .Err(_)
     }
 }
+
+test "compare can write the report as a web page" {
+    provide { std.tasks.PoolTasks, sb_client.AmqpNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
+        serve_queues("prod", [("orders", "PT1M")])
+        serve_queues("test", [("orders", "PT30S")])
+        let out = compared("compare --to-saved test --html")?
+        assert out.code() == 1u8 && out.text.starts_with("<!doctype html>") && out.text.contains("test.servicebus.windows.net")
+        let call = parse_args(["compare", "--to-saved", "x", "--html"])?
+        let unnamed = run_compare(call, space_config("prod"), space_config("test"), "prod.servicebus.windows.net", "my test")?
+        assert unnamed.text.contains("<h1>prod compared with my test</h1>") && unnamed.text.contains("prod.servicebus.windows.net and test.servicebus.windows.net")
+    }
+    for (line, why) in [("compare --to-saved a --html --json", "--json and --html"), ("list --html", "--html does not apply")] {
+        let .Err(e) = try parse_args(line.split(" ")) else { assert false; return }
+        assert e.detail.contains(why)
+    }
+}

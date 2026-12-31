@@ -24,7 +24,7 @@ pub fn AppState.save_export(mut s: AppState, dir: str) -> bool needs { std.sys.F
     let base = "$dir/${sb_core.export_name(e.entity, e.sub_queue, utc_stamp())}"
     let count = e.messages.len()
     try {
-        let path = unused_path(base)?
+        let path = unused_path(base, "json")?
         // Atomic, so a full disk cannot leave half a file behind.
         std.sys.Fs.write_atomic(path, std.bytes.of_str(sb_core.messages_to_json(e.messages)).view_of())?
         s.status_text = "Exported $count ${if count == 1 { "message" } else { "messages" }} to $path"
@@ -38,12 +38,12 @@ pub fn AppState.save_export(mut s: AppState, dir: str) -> bool needs { std.sys.F
     true
 }
 
-/// `base.json`, or `base-2.json` and so on when that exists.
-priv fn unused_path(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = "$base.json"
+/// `base.ending`, or `base-2.ending` and so on when that exists.
+priv fn unused_path(base: str, ending: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$base.$ending"
     let n: u64 = 2
     while std.sys.Fs.exists(path)? {
-        path = "$base-$n.json"
+        path = "$base-$n.$ending"
         n += 1
     }
     path

@@ -108,6 +108,8 @@ pub struct Invocation {
     command: Command
     source: Source = .Environment
     json: bool = false
+    /// The report of `compare` as a web page.
+    html: bool = false
     /// Longest message body to return, in bytes; 0 for no limit.
     body_limit: u64 = 0
     /// Most messages, filters or sessions that a trace or a list returns; 0 for no limit.
@@ -123,7 +125,7 @@ pub struct UsageError {
 }
 
 const MAX_MESSAGES: u64 = 5000
-const FLAGS: [str; 16] = ["--topic", "--sessions", "--duplicate-detection", "--dead-letter-expired", "--clear", "--new-ids", "--help", "--json", "--demo", "--emulator", "--dlq", "--active", "--all", "--yes", "--allow-changes", "--allow-deletes"]
+const FLAGS: [str; 17] = ["--html", "--topic", "--sessions", "--duplicate-detection", "--dead-letter-expired", "--clear", "--new-ids", "--help", "--json", "--demo", "--emulator", "--dlq", "--active", "--all", "--yes", "--allow-changes", "--allow-deletes"]
 
 /// Whether running `c` changes entities or filters.
 pub fn Command.manages(c: Command) -> bool {
@@ -146,6 +148,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     // Options that only some commands take.
     let given: Vec<str> = []
     let json = false
+    let html = false
     let source = Source.Environment
     let sources: u64 = 0
     let sub_queue = sb_core.SubQueue.Active
@@ -204,6 +207,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
         match a {
             "--help" | "-h" => return Invocation { command: .Help }
             "--json" => { json = true }
+            "--html" => { html = true }
             "--demo" => {
                 source = .Demo
                 sources += 1
@@ -373,7 +377,8 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             Command.CopyAcross { entity, sub_queue, seqs, target: to, to: destinations[0].clone(), confirmed }
         }
         "compare" => {
-            for o in ["--to-saved", "--to-namespace", "--filter"] { options.push(o.clone()) }
+            for o in ["--to-saved", "--to-namespace", "--filter", "--html"] { options.push(o.clone()) }
+            if json && html { fail UsageError { detail: "choose one of --json and --html" } }
             if source == .Demo { fail UsageError { detail: "the sample data cannot be compared" } }
             if destinations.len() != 1 { fail UsageError { detail: "say which namespace to compare with, with one of --to-saved or --to-namespace" } }
             Command.Compare { filter, to: destinations[0].clone() }
@@ -500,7 +505,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     }
     if source == .Demo && (command.changes() || command.manages() || allow_changes) { fail UsageError { detail: "the demo data cannot be changed from here" } }
     let typed: Vec<str> = if template.is_empty() { [] } else { given }
-    Invocation { command, source, json, template, typed }
+    Invocation { command, source, json, html, template, typed }
 }
 
 /// The setting that `option` asks for, as Azure calls it.

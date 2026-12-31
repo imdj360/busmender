@@ -85,6 +85,7 @@ const HELP: str = """
 
     compare takes the other namespace as copy does, with --to-saved or --to-namespace:
       --filter <text>      Only queues, topics and subscriptions with this in their name
+      --html               The report as a web page, such as 'busmender compare … --html > report.html'
       It ends with 0 when nothing differs, 1 when something does, and 2 when not everything
       could be compared. SQL filters are compared as text
 

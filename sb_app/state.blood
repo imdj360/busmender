@@ -305,6 +305,7 @@ pub struct AppState {
     status_is_error: bool = false
     proton_version: str = "qpid-proton"
     pending_export: Option<Export> = .None
+    pending_report: Option<SpaceReport> = .None
     pending_read: LiveRead = .None
     pending_recount: Vec<str> = []
     pending_write: Option<sb_client.LiveWrite> = .None

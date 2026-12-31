@@ -289,13 +289,15 @@ Does it work in test, but not in production? A setting or filter that differs is
 
 ![Two namespaces compared: queues that only one has, a missing filter and three settings that differ](guide-spaces.png)
 
-You see which queues, topics and subscriptions only one of them has, and which settings and filters differ. Messages and their counts are left out. **Copy Report** copies everything as text.
+You see which queues, topics and subscriptions only one of them has, and which settings and filters differ. Messages and their counts are left out.
+
+To pass it on, click **Save Report**. It saves a web page in your Downloads folder that opens in any browser, so you can send or print it. **Copy Report** copies the same as plain text. Both hold the names of your queues and your filters, but no keys and no messages.
 
 - When a whole topic is missing, its subscriptions are not listed one by one.
 - SQL filters are compared as text. Two that mean the same but are written in another way show up as different.
 - If something could not be read, for example because your account may not see it, it says so. It is never shown as missing or as the same.
 
-The command line can do this too, for example before a release: `busmender compare --saved production --to-saved test`. It ends with 0 when nothing differs, 1 when something does, and 2 when it could not read everything. Add `--json` to use the result in a script.
+The command line can do this too, for example before a release: `busmender compare --saved production --to-saved test`. It ends with 0 when nothing differs, 1 when something does, and 2 when it could not read everything. Add `--json` to use the result in a script, or `--html > report.html` for the web page.
 
 ## Create and change queues, topics and subscriptions
 

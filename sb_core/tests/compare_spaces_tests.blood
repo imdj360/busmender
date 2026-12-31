@@ -211,3 +211,12 @@ test "never is never, also as Microsoft's Python library rounds it" {
     let right = described(.Queue, "q", [("DefaultMessageTimeToLive", "P10675199DT2H48M5.477539S")])
     assert compared_spaces(FakeSpace { entities: [left] }, FakeSpace { entities: [right] }, "").is_same()
 }
+
+test "the summary leaves out what is not there, and speaks of one thing in the singular" {
+    let one = SpaceDiff { compared: 1, changed: [EntityDiff { kind: .Queue, path: "q" }] }
+    assert one.summary() == "1 differs. 1 queue, topic or subscription is in both."
+    let missing = SpaceDiff { compared: 2, only_left: [plain_queue("a"), plain_queue("b")] }
+    assert missing.summary() == "2 are only on one side. 2 queues, topics and subscriptions are in both."
+    assert SpaceDiff { compared: 0, only_left: [plain_queue("a")] }.summary() == "1 is only on one side. Nothing is in both."
+    assert SpaceDiff { compared: 1, skipped: 1 }.notes() == ["Stopped early: 1 topic or subscription was not compared in full."]
+}

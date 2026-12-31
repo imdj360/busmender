@@ -15,13 +15,23 @@ fn run_compare(call: Invocation, left: sb_core.ConnectionConfig, right: sb_core.
     let failure = run.failure(left_name, right_name)
     if !failure.is_empty() { return Output { text: "", note: "busmender: ${printable(failure)}", exit: INCOMPLETE } }
     let diff = run.result()
-    let text = diff.to_json()
-    if !call.json {
+    let text = if call.html {
+        let now = sb_core.utc_text((std.time.wall_ns() / 1_000_000).to_u64())
+        diff.to_html(report_end(left, left_name), report_end(right, right_name), now)
+    } else {
+        diff.to_json()
+    }
+    if !call.json && !call.html {
         let shown: Vec<str> = []
         for line in diff.report(left_name, right_name).split("\n") { shown.push(printable(line)) }
         text = lines(shown)
     }
     Output { text, exit: if diff.has_differences() { 1u8 } else if diff.is_same() { 0u8 } else { INCOMPLETE } }
+}
+
+/// The page has the whole address once, and a short name everywhere else.
+priv fn report_end(cfg: sb_core.ConnectionConfig, name: str) -> sb_core.ReportEnd {
+    sb_core.ReportEnd { name: name.replace(".servicebus.windows.net", ""), address: cfg.display_target() }
 }
 
 /// Reads both namespaces with a few workers, each doing one read at a time.

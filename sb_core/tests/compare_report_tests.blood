@@ -1,0 +1,33 @@
+namespace sb_core
+
+fn report_ends() -> (ReportEnd, ReportEnd) {
+    (ReportEnd { name: "production", address: "shop-prod.servicebus.windows.net" }, ReportEnd { name: "test <1>", address: "shop-test.servicebus.windows.net" })
+}
+
+test "the report is one page with the summary, what is missing and what differs" {
+    let left = topic_space([("LockDuration", "PT1M")], [sql_rule("eu", "a < 5 AND b = 'x'")])
+    left.entities.push(plain_queue("old"))
+    let right = topic_space([("LockDuration", "PT30S")], [])
+    let (a, b) = report_ends()
+    let page = compared_spaces(left, right, "").to_html(a, b, "2026-12-31T20:00:00Z")
+    assert page.starts_with("<!doctype html>") && page.trim().ends_with("</html>") && page.contains("<meta charset=\"utf-8\">")
+    for part in ["shop-prod.servicebus.windows.net", "2026-12-31 20:00 UTC", "Only in production", "<td>Queue</td><td>old</td>", "orders/Subscriptions/billing", "<td>Lock duration</td><td>1m</td><td>30s</td>", "a &lt; 5 AND b = 'x'", "class=\"none\">not there<"] {
+        assert page.contains(part)
+    }
+    // It opens without a network, and nothing in it can run.
+    for part in ["<script", "http://", "https://", "test <1>", "a < 5"] { assert !page.contains(part) }
+}
+
+test "the report says when nothing differs, and what could not be compared" {
+    let (a, b) = report_ends()
+    let same = compared_spaces(FakeSpace { entities: [plain_queue("q")] }, FakeSpace { entities: [plain_queue("q")] }, "").to_html(a, b, "")
+    assert same.contains("No differences. 1 queue, topic or subscription is in both.") && !same.contains("<table")
+    let whole = topic_space([], [])
+    let part = compared_spaces(whole, FakeSpace { entities: whole.entities.clone() }, "").to_html(a, b, "")
+    assert part.contains("Could not compare") && part.contains("the subscriptions of orders in test &lt;1&gt;: no answer")
+}
+
+test "the name of a report is safe for a file" {
+    assert report_name("Shop (live)", "../test", "20261231-200000Z") == "compare-Shop-live-test-20261231-200000Z"
+    assert report_name("", "", "x") == "compare-x"
+}

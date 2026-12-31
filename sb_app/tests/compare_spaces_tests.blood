@@ -158,3 +158,28 @@ test "a long comparison fits in the smallest window" {
     let .Some(card) = scene.rect_of(spaces_card()) else { assert false; return }
     assert card.y >= 0.0 && card.bottom() <= 600.0 && card.x >= 0.0 && card.right() <= 960.0
 }
+
+test "the comparison is saved as a web page, and the dialog says where" {
+    let s = comparing()
+    spaces(mut s, .Start)
+    s.answer_lists()
+    spaces(mut s, .Save)
+    assert s.comparing.saved == "" && s.pending_report is .None
+    for _ in 0..2 {
+        let request = s.take_part()
+        s.answer_part(request, .{})
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/home/Downloads")?
+        spaces(mut s, .Save)
+        assert s.save_report("/home/Downloads") && !s.save_report("/home/Downloads")
+        let path = s.comparing.saved.clone()
+        assert path.starts_with("/home/Downloads/compare-dev-prod-") && path.ends_with(".html")
+        assert std.sys.Fs.read_text(path)?.contains("<td>Lock duration</td><td>1m</td><td>30s</td>")
+        assert shows(s, spaces_card().child("cs_saved"))
+        spaces(mut s, .Save)
+        assert s.save_report("/home/Downloads") && s.comparing.saved.ends_with("-2.html")
+        spaces(mut s, .Save)
+        assert s.save_report("/nowhere") && s.comparing.save_failed && s.comparing.saved.contains("Could not save")
+    }
+}

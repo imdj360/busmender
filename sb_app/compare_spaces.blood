@@ -14,6 +14,15 @@ pub enum CompareSpacesAct {
     Start
     Stop
     Copy
+    /// Saves the report as a web page.
+    Save
+}
+
+/// A report that has yet to be saved.
+pub struct SpaceReport {
+    diff: sb_core.SpaceDiff
+    left: sb_core.ReportEnd
+    right: sb_core.ReportEnd
 }
 
 /// Compares the namespace in use with another open one.
@@ -33,6 +42,9 @@ pub struct CompareSpaces {
     running: u32 = 0
     /// The result, once there is nothing left to read.
     diff: Option<sb_core.SpaceDiff> = .None
+    /// Where the report was saved, or why it was not.
+    saved: str = ""
+    save_failed: bool = false
 }
 
 pub fn CompareSpaces.is_busy(c: CompareSpaces) -> bool { c.running > 0 || c.run.left_to_read() > 0 }
@@ -59,7 +71,33 @@ fn AppState.on_compare_spaces(mut s: AppState, move act: CompareSpacesAct) {
         .Copy => {
             if s.comparing.diff is .Some(d) { s.copy_text(d.report(s.comparing.left_name, s.comparing.right_name), "the comparison") }
         }
+        .Save => {
+            let .Some(diff) = s.comparing.diff.clone() else { return }
+            s.pending_report = .Some(SpaceReport {
+                diff
+                left: sb_core.ReportEnd { name: s.comparing.left_name.clone(), address: s.comparing.left.display_target() }
+                right: sb_core.ReportEnd { name: s.comparing.right_name.clone(), address: s.comparing.right.display_target() }
+            })
+        }
     }
+}
+
+/// Saves the report the user asked for in `dir`. Returns whether there was one.
+pub fn AppState.save_report(mut s: AppState, dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(r) = std.mem.take(mut s.pending_report) else { return false }
+    let page = r.diff.to_html(r.left, r.right, sb_core.utc_text((std.time.wall_ns() / 1_000_000).to_u64()))
+    s.comparing.save_failed = false
+    try {
+        let path = unused_path("$dir/${sb_core.report_name(r.left.name, r.right.name, utc_stamp())}", "html")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(page).view_of())?
+        s.comparing.saved = path
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            s.comparing.saved = "Could not save the report in $dir: $kind"
+            s.comparing.save_failed = true
+        }
+    }
+    true
 }
 
 priv fn AppState.compare_with(s: AppState) -> Option<Namespace> {
@@ -131,7 +169,7 @@ fn draw_compare_spaces_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     let failed = c.run.failed is .Some(_)
     let rows = std.num.min(others.len(), SPACE_ROWS)
     // What the title, the choice, the status and the buttons leave over.
-    let list_h = std.num.max(std.num.min(v.height() - 270.0 - rows.to_f32() * SPACE_ROW_H, 560.0), 160.0)
+    let list_h = std.num.max(std.num.min(v.height() - 295.0 - rows.to_f32() * SPACE_ROW_H, 560.0), 160.0)
 
     v.col("cs_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
         close_on_escape(mut v)
@@ -160,9 +198,13 @@ fn draw_compare_spaces_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             if c.diff is .Some(d) && (d.has_differences() || !d.unread.is_empty() || !d.notes().is_empty()) {
                 v.scroll("cs_list", ui.Box { w: .Fill, h: ui.Sizing.fixed(list_h), gap: 2.0 }) { mut v => draw_space_diff(c, d, mut v) }
             }
+            if !c.saved.is_empty() { v.text_box("cs_saved", if c.save_failed { c.saved.clone() } else { "Saved as ${c.saved}. Open it in any browser." }, .Fill, .Hug, text_style(mut v, if c.save_failed { col_red() } else { col_text_secondary() }, font_regular(12.0))) }
             v.row("cs_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.spacer("cs_sp", .Fill, .Hug)
-                if c.diff is .Some(_) { v.button_styled("cs_copy", "Copy Report", btn_secondary_style(mut v), .CompareSpaces { act: .Copy }) }
+                if c.diff is .Some(_) {
+                    v.button_styled("cs_copy", "Copy Report", btn_secondary_style(mut v), .CompareSpaces { act: .Copy })
+                    v.button_styled("cs_save", "Save Report", btn_secondary_style(mut v), .CompareSpaces { act: .Save })
+                }
                 v.button_styled("cs_close", "Close", btn_secondary_style(mut v), .CloseModal)
             }
         }

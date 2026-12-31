@@ -107,6 +107,7 @@ fn AppState.drop_dialog_reads(mut s: AppState) {
     s.pending_sessions = .None
     s.pending_try = .None
     s.comparing = CompareSpaces {}
+    s.pending_report = .None
     if s.pending_session_state is .Some(_) {
         s.pending_session_state = .None
         s.sessions.reading = false
