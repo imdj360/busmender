@@ -8,7 +8,7 @@ It shows the messages in your queues, topics and subscriptions, tells you why so
 
 If you are here for the language, read [what Blood made easier](#what-blood-made-easier) and [what it made harder](#what-blood-made-harder).
 
-If you need a Service Bus tool for daily work, good ones already exist: [Service Bus Explorer](https://github.com/paolosalvatori/ServiceBusExplorer), the established choice on Windows, and [Dispatched](https://github.com/Horizon-Tech-doo/dispatched), which runs on macOS, Windows and Linux. Dispatched is a public preview, and its authors say it is not ready for production use yet.
+If you need a Service Bus tool for daily work, good ones already exist: [Service Bus Explorer](https://github.com/paolosalvatori/ServiceBusExplorer), the established choice on Windows, and [Dispatched](https://github.com/Horizon-Tech-doo/dispatched), which runs on macOS, Windows and Linux. Dispatched is a public preview, and its authors say it is not ready for production use yet. [How it compares](#how-it-compares) shows what each of them can do.
 
 **New here?** [Using BusMender](docs/guide.md) starts with a five-minute tour on sample data.
 
@@ -187,6 +187,31 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 - Replaying a message that is not among the first 4,000 dead letters
 - Microsoft Entra sign-in without the Azure CLI, and for Azure Government or Azure China
 - A window for Linux, saved connections on Linux, and anything for Windows
+
+## How it compares
+
+This is what the pages of the other tools said on 31 December 2026, and for Service Bus Explorer also its code. A dash means that we found no mention of it, not that it is certainly missing. If something here is wrong or out of date, please [open an issue](https://github.com/imdj360/busmender/issues).
+
+| | BusMender 0.5 | [Dispatched](https://github.com/Horizon-Tech-doo/dispatched) 0.1 | [Busman](https://github.com/matiaspalomeque/busman) 0.1.42 | [PurpleExplorer](https://github.com/philipmat/PurpleExplorer) | [Service Bus Explorer](https://github.com/paolosalvatori/ServiceBusExplorer) 6.5 |
+|---|---|---|---|---|---|
+| Window for | Mac | Mac, Windows, Linux | Mac, Windows, Linux | Mac, Windows, Linux | Windows |
+| Command line | Mac and Linux | Yes | – | – | – |
+| Tools for AI assistants | Yes | Yes, more of them | – | – | – |
+| Microsoft Entra sign-in | Through the Azure CLI | Built in | Through the Azure CLI | – | Built in |
+| Dead letters by reason | Yes | Yes | Yes | – | As a filter |
+| Trace an ID through all queues | Yes | – | Yes | – | – |
+| Replay a few first, then the rest | Yes | – | Yes | – | – |
+| Notices replays that duplicate detection would drop | Yes | – | Yes | – | – |
+| Compare two messages | Yes | – | Yes | In two windows | – |
+| Copy messages to another namespace | Yes | Through a file | – | – | – |
+| Try a filter before saving it | Yes | – | – | – | – |
+| Watch new messages arrive | Yes | Yes | – | – | Yes |
+| Sessions | Yes | Yes | Their state | – | Yes |
+| Cancel scheduled messages | Yes | Yes | – | – | Yes |
+| Access policies | Yes | Yes | – | – | Yes |
+| Log of changes | Yes | Yes | Yes | – | – |
+
+The others also do things that BusMender does not. Dispatched is in the app stores and searches with patterns. Busman warns when dead letters pile up and compares the settings of two namespaces. PurpleExplorer opens messages in windows of their own. Service Bus Explorer also handles Event Hubs, Relay and Notification Hubs, and imports and exports the setup of a whole namespace.
 
 ## How fast it is
 
