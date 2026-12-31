@@ -35,6 +35,7 @@ struct ReplayArgs {
     entity: Option<str> = .None
     sequence_numbers: Option<Vec<u64>> = .None
     reason: Option<str> = .None
+    first: Option<u64> = .None
     confirm: Option<bool> = .None
 }
 
@@ -97,6 +98,7 @@ priv fn change_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
                 "entity":{"type":"string","description":"Path from list_entities"},
                 "sequence_numbers":{"type":"array","items":{"type":"integer","minimum":0},"minItems":1,"description":"Replay these dead letters"},
                 "reason":{"type":"string","description":"Replay the dead letters with this reason, as count_dead_letter_reasons gives it"},
+                "first":{"type":"integer","minimum":1,"description":"With reason: replay only this many, to see whether they fail again before the rest"},
                 "confirm":{"type":"boolean","description":"Really do it (default false)"}
             },"additionalProperties":false}"#,
         )?,
@@ -162,7 +164,9 @@ priv fn change_of(call: mcp.Tool.Call) -> Option<Command> fails { UsageError } {
                 (.None, .Some(text)) => Pick.Reason { text: text.clone() }
                 _ => fail UsageError { detail: "give either sequence_numbers or reason" }
             }
-            .Some(.Replay { entity: a.entity ?? "", pick, confirmed: a.confirm ?? false })
+            if a.first == .Some(0) { fail UsageError { detail: "first must be at least 1" } }
+            if a.first is .Some(_) && pick is .Sequences { .. } { fail UsageError { detail: "first goes with reason" } }
+            .Some(.Replay { entity: a.entity ?? "", pick, first: a.first ?? 0, confirmed: a.confirm ?? false })
         }
         "send_message" => {
             let a = call.decode<SendArgs>() catch { e => fail bad_arguments(e) }

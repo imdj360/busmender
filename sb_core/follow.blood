@@ -1,0 +1,90 @@
+namespace sb_core
+
+/// Messages asked for at a time. Every request opens a connection, which takes most of the time.
+const PAGE: u32 = 1000
+/// Messages of a queue among which copies are looked for.
+pub const FOLLOW_REACH: u32 = 1000
+/// Sequence numbers from here on start with the number of a partition.
+const PARTITIONED: u64 = 281_474_976_710_656
+
+/// How to recognise replayed copies.
+@derive(Eq, std.Default)
+pub struct CopyTrail {
+    /// Their message IDs.
+    ids: Vec<str> = []
+    /// Dead letters from before the replay, which may have the same IDs.
+    seen: Vec<u64> = []
+    /// The copies come at or after this sequence number.
+    from_seq: u64 = 0
+}
+
+/// What became of replayed copies.
+@derive(Eq, std.Default)
+pub struct CopyReport {
+    failed: u64 = 0
+    /// Why the first of them failed again.
+    reason: str = ""
+    waiting: u64 = 0
+    /// Neither waiting nor failed, so a consumer took them.
+    handled: u64 = 0
+    /// Not found, but `partial` says that they may be further on.
+    missing: u64 = 0
+    partial: bool = false
+}
+
+/// Where to start looking for copies of dead letters, given those that are known.
+pub fn first_copy_seq(known: Vec<ServiceBusMessage>) -> u64 {
+    let newest: u64 = 0
+    for m in known { newest = std.num.max(newest, m.sequence_number) }
+    if newest == 0 || newest >= PARTITIONED { 0 } else { newest + 1 }
+}
+
+/// Looks for the copies in `entity`, a queue or subscription.
+pub fn follow_copies(entity: str, trail: CopyTrail) -> CopyReport needs { ServiceBusRead } fails { SbError } {
+    // The dead letters come second: a copy that fails in between is then found twice, not missed.
+    let waiting = peek_up_to(entity, .Active, trail.from_seq, FOLLOW_REACH)?
+    let dead = peek_up_to(entity, .DeadLetter, trail.from_seq, FOLLOW_REACH)?
+    let r = CopyReport { partial: waiting.len() == FOLLOW_REACH.to_u64() || dead.len() == FOLLOW_REACH.to_u64() }
+    let failed: Vec<str> = []
+    for m in dead {
+        if !trail.ids.contains(m.message_id) || trail.seen.contains(m.sequence_number) { continue }
+        if failed.is_empty() { r.reason = m.dead_letter_reason.clone() }
+        failed.push(m.message_id.clone())
+    }
+    for m in waiting {
+        if trail.ids.contains(m.message_id) && !failed.contains(m.message_id) { r.waiting += 1 }
+    }
+    r.failed = failed.len()
+    let found = r.failed + r.waiting
+    let left = if trail.ids.len() > found { trail.ids.len() - found } else { 0 }
+    if left == 0 { r.partial = false } else if r.partial { r.missing = left } else { r.handled = left }
+    r
+}
+
+/// Peeks up to `max` messages, in as many requests as that takes.
+pub fn peek_up_to(
+    entity: str,
+    sub_queue: SubQueue,
+    from_seq: u64,
+    max: u32,
+) -> Vec<ServiceBusMessage> needs { ServiceBusRead } fails { SbError } {
+    let out: Vec<ServiceBusMessage> = []
+    let next = from_seq
+    let left = max
+    let limit = PAGE
+    while left > 0 {
+        let wanted = if left < limit { left } else { limit }
+        let page = ServiceBusRead.peek(entity, sub_queue, next, wanted) catch {
+            SbError.TooLarge { .. } if wanted > 1 => {
+                limit = wanted / 2
+                continue
+            }
+            e => fail e
+        }
+        for m in page { out.push(m.clone()) }
+        if page.len() < wanted.to_u64() { break }
+        next = page[page.len() - 1].sequence_number + 1
+        left -= wanted
+    }
+    out
+}

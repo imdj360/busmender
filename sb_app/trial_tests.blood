@@ -1,0 +1,201 @@
+namespace sb_app
+
+fn trial_bar_id() -> ui.Id { area_id().child("trial_bar") }
+
+/// A group of 45 of which 5 were tried, waiting for the user. The first look at the copies is not
+/// done yet.
+fn tried_state() -> AppState {
+    let s = long_state()
+    for m in mut s.messages { m.message_id = "msg-${m.sequence_number}" }
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    send_msg(mut s, .TryReplayGroup)
+    let w = s.take_write()
+    s.finish_whole_batch(w)
+    s
+}
+
+fn AppState.take_check(mut s: AppState) -> sb_client.CopyCheck {
+    while s.take_live_job() is .Some(job) {
+        if job is .FollowCopies { request } { return request.clone() }
+    }
+    assert false
+    sb_client.CopyCheck { id: 0, config: s.config.clone(), entity: "", trail: sb_core.CopyTrail {} }
+}
+
+fn AppState.finish_check(mut s: AppState, request: sb_client.CopyCheck, report: sb_core.CopyReport, error: str) {
+    s.apply_live_result(.FollowCopies { request: request.clone(), report: report.clone(), error: error.clone() })
+}
+
+test "a trial replays five messages and then waits" {
+    let s = long_state()
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    send_msg(mut s, .TryReplayGroup)
+    assert s.modal == .None
+    let w = s.take_write()
+    assert seqs_of(w) == [1, 2, 3, 4, 5]
+    s.finish_whole_batch(w)
+    assert s.group.paused && s.pending_write is .None
+    assert s.messages.len() == 40
+    assert !s.can_write()
+    assert s.status_text == "Replayed 5 of 45 messages to orders to try it" && !s.status_is_error
+}
+
+test "after a trial BusMender looks for the copies" {
+    let s = tried_state()
+    let c = s.take_check()
+    assert c.entity == "orders" && c.config == s.group.config
+    assert c.trail.ids == ["msg-1", "msg-2", "msg-3", "msg-4", "msg-5"]
+    assert c.trail.from_seq == 46
+    assert s.trial_result() == "Looking for the copies…"
+    s.finish_check(c, .{ handled: 2, waiting: 1, failed: 2, reason: "BadJson" }, "")
+    assert s.trial_result() == "2 failed again (BadJson), 1 still waiting, 2 handled"
+    assert s.reads_running == 0
+}
+
+/// The outcome after another look that gives `report`.
+fn AppState.look_again(mut s: AppState, report: sb_core.CopyReport, error: str) -> str {
+    send_msg(mut s, .CheckCopies)
+    let c = s.take_check()
+    s.finish_check(c, report, error)
+    s.trial_result()
+}
+
+test "the outcome of a trial is told in plain words" {
+    let s = tried_state()
+    assert s.look_again(.{ waiting: 5 }, "") == "5 still waiting"
+    assert s.look_again(.{ handled: 5 }, "") == "5 handled"
+    assert s.look_again(.{ failed: 1, missing: 4, partial: true }, "") == "1 failed again, 4 not found among so many messages"
+    assert s.look_again(.{}, "no answer") == "Could not look for the copies: no answer"
+}
+
+test "the copies can be looked for again" {
+    let s = tried_state()
+    let first = s.take_check()
+    s.finish_check(first, .{ waiting: 5 }, "")
+    send_msg(mut s, .CheckCopies)
+    let second = s.take_check()
+    assert second.id != first.id && second.trail.ids == first.trail.ids
+    s.finish_check(second, .{ failed: 5, reason: "BadJson" }, "")
+    assert s.trial_result() == "5 failed again (BadJson)"
+}
+
+test "an answer that comes late does not replace a newer one" {
+    let s = tried_state()
+    let first = s.take_check()
+    send_msg(mut s, .CheckCopies)
+    let second = s.take_check()
+    s.finish_check(second, .{ handled: 5 }, "")
+    s.finish_check(first, .{ waiting: 5 }, "")
+    assert s.trial_result() == "5 handled"
+}
+
+test "the rest is replayed in batches after a trial" {
+    let s = tried_state()
+    send_msg(mut s, .ResumeGroupReplay)
+    assert !s.group.paused
+    let second = s.take_write()
+    assert second.items.len() == 20 && second.items[0].seq == 6
+    s.finish_whole_batch(second)
+    let third = s.take_write()
+    s.finish_whole_batch(third)
+    assert s.status_text == "Replayed 45 of 45 messages to orders"
+    assert s.can_write()
+}
+
+test "a trial can be stopped, and the rest stays" {
+    let s = tried_state()
+    send_msg(mut s, .StopGroupReplay)
+    assert !s.group.running && s.can_write()
+    assert s.status_text == "Replayed 5 of 45 messages to orders, stopped with 40 not tried" && !s.status_is_error
+    let c = sb_client.CopyCheck { id: 1, config: s.config.clone(), entity: "orders", trail: sb_core.CopyTrail {} }
+    s.reads_running += 1
+    s.finish_check(c, .{ failed: 5 }, "")
+    assert s.can_write()
+}
+
+test "locking writes ends a trial" {
+    let s = tried_state()
+    send_msg(mut s, .ToggleReadOnly)
+    assert !s.group.running
+    send_msg(mut s, .ResumeGroupReplay)
+    assert s.pending_write is .None
+}
+
+test "nothing else can be changed until the user decides about the rest" {
+    let s = tried_state()
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    assert s.modal == .None && s.group.items.len() == 45
+    assert s.status_text == "Replay or stop the rest of the trial first" && s.status_is_error
+}
+
+test "a trial that fails ends the replay" {
+    let s = long_state()
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    send_msg(mut s, .TryReplayGroup)
+    let w = s.take_write()
+    s.finish_batch(w, .{ replayed: [1, 2], uncertain: 3, stopped: "no answer" })
+    assert !s.group.running && s.status_is_error
+}
+
+test "only copies that were sent and have an ID are followed" {
+    let s = long_state()
+    for m in mut s.messages { if m.sequence_number != 2 { m.message_id = "msg-${m.sequence_number}" } }
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    send_msg(mut s, .TryReplayGroup)
+    let w = s.take_write()
+    s.finish_batch(w, .{ replayed: [1, 2, 4, 5], refused: [3], refusal: "too old" })
+    let c = s.take_check()
+    assert c.trail.ids == ["msg-1", "msg-4", "msg-5"]
+    s.finish_check(c, .{ handled: 3 }, "")
+    assert s.trial_title() == "Tried 5 of 45: 4 copies sent to orders, skipped #3 (too old)"
+    assert s.trial_result() == "3 handled, 1 without a message ID cannot be followed"
+}
+
+test "new message IDs are followed when the copies get them" {
+    let s = long_state()
+    s.selected_entity = "dedup"
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    send_msg(mut s, .TryReplayGroup)
+    let w = s.take_write()
+    s.finish_whole_batch(w)
+    assert s.take_check().trail.ids[0] == w.items[0].new_id
+}
+
+test "a trial is offered only when it leaves messages for later" {
+    let s = replayable_state("orders")
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    let try_id = ui.Id.root().child("root").child("rgr_backdrop").child("rgr_card").child("rgr_btns").child("rgr_try")
+    assert demo_scene(s).rect_of(try_id) is .None
+    let long = long_state()
+    send_msg(mut long, .ReplayGroup { reason: "Common" })
+    let scene = demo_scene(long)
+    click_corner(mut scene, mut long, try_id)
+    assert long.group.running && long.pending_write is .Some(_)
+}
+
+test "the bar above the messages leads on from a trial" {
+    let s = tried_state()
+    let c = s.take_check()
+    s.finish_check(c, .{ waiting: 5 }, "")
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, trial_bar_id().child("trial_check"))
+    assert s.trial_result() == "Looking for the copies…"
+    click_corner(mut scene, mut s, trial_bar_id().child("trial_go"))
+    assert !s.group.paused && s.pending_write is .Some(_)
+}
+
+test "a trial works with the demo data" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), false, "test")
+    for b in mut s.mem_store.buckets {
+        if b.entity.path != "orders" { continue }
+        b.dlq.clear()
+        for i in 1..9u64 { b.dlq.push(sb_core.ServiceBusMessage { sequence_number: i, message_id: "m-$i", dead_letter_reason: "Common" }) }
+    }
+    s.reload_demo_messages()
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    send_msg(mut s, .TryReplayGroup)
+    assert s.group.paused && s.messages.len() == 3
+    assert s.trial_result() == "5 still waiting"
+    send_msg(mut s, .ResumeGroupReplay)
+    assert s.status_text == "Replayed 8 of 8 messages to orders" && s.messages.is_empty()
+}

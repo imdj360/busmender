@@ -287,10 +287,14 @@ priv fn set_counts(mut entities: Vec<sb_core.EntityInfo>, counts: Vec<sb_client.
     }
 }
 
+/// Name of an open namespace.
+fn AppState.name_of(s: AppState, cfg: sb_core.ConnectionConfig) -> str {
+    if cfg == s.config { return namespace_name(s.namespace_label, cfg) }
+    for n in s.parked { if n.config == cfg { return namespace_name(n.label, cfg) } }
+    namespace_name("", cfg)
+}
+
 /// Says which namespace the status text is about when that is not the one in use.
 fn AppState.name_status(mut s: AppState, cfg: sb_core.ConnectionConfig) {
-    if cfg == s.config { return }
-    let name = namespace_name("", cfg)
-    for n in s.parked { if n.config == cfg { name = namespace_name(n.label, cfg) } }
-    s.status_text = "$name: ${s.status_text}"
+    if cfg != s.config { s.status_text = "${s.name_of(cfg)}: ${s.status_text}" }
 }

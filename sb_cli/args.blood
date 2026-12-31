@@ -29,8 +29,8 @@ pub enum Command {
     /// An empty `entity` means the one in the connection string.
     Peek { entity: str, sub_queue: sb_core.SubQueue, from_seq: u64, max: u32, filter: str }
     Reasons { entity: str, max: u32 }
-    /// Without `confirmed`, only tells what it would do.
-    Replay { entity: str, pick: Pick, confirmed: bool }
+    /// Without `confirmed`, only tells what it would do. `first` limits how many; 0 is no limit.
+    Replay { entity: str, pick: Pick, first: u64, confirmed: bool }
     /// Without `confirmed`, only tells what it would do.
     Purge { entity: str, sub_queue: sb_core.SubQueue, confirmed: bool }
     /// A `body` of `-` stands for standard input.
@@ -97,6 +97,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let max: Option<u64> = .None
     let filter = ""
     let picks: Vec<Pick> = []
+    let first: u64 = 0
     let purge_active = false
     let confirmed = false
     let allow_changes = false
@@ -158,6 +159,11 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             "--seq" => { picks.push(.Sequences { list: sequences_of(value_of(args, a, inline, mut i)?)? }) }
             "--reason" => { picks.push(.Reason { text: value_of(args, a, inline, mut i)? }) }
             "--all" => { picks.push(.All) }
+            "--first" => {
+                let value = value_of(args, a, inline, mut i)?
+                first = std.num.parse_u64(value) catch { Malformed | std.Overflow => 0 }
+                if first == 0 { fail UsageError { detail: "--first needs a number from 1" } }
+            }
             "--yes" => { confirmed = true }
             "--allow-changes" => { allow_changes = true }
             "--body" => { draft.body = value_of(args, a, inline, mut i)? }
@@ -215,9 +221,10 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
         }
         "replay" => {
             max_words = 2
-            for o in ["--seq", "--reason", "--all", "--yes"] { options.push(o.clone()) }
+            for o in ["--seq", "--reason", "--all", "--first", "--yes"] { options.push(o.clone()) }
             if picks.len() != 1 { fail UsageError { detail: "choose the dead letters to replay with one of --seq, --reason and --all" } }
-            Command.Replay { entity, pick: picks[0].clone(), confirmed }
+            if first > 0 && picks[0] is .Sequences { .. } { fail UsageError { detail: "--first goes with --reason or --all" } }
+            Command.Replay { entity, pick: picks[0].clone(), first, confirmed }
         }
         "purge" => {
             max_words = 2
@@ -329,7 +336,7 @@ pub fn with_entity(command: Command, fallback: str) -> Command fails { UsageErro
         .Peek { entity, sub_queue, from_seq, max, filter } => {
             .Peek { entity: entity_or(entity, fallback)?, sub_queue, from_seq, max, filter: filter.clone() }
         }
-        .Replay { entity, pick, confirmed } => .Replay { entity: entity_or(entity, fallback)?, pick: pick.clone(), confirmed }
+        .Replay { entity, pick, first, confirmed } => .Replay { entity: entity_or(entity, fallback)?, pick: pick.clone(), first, confirmed }
         .Purge { entity, sub_queue, confirmed } => .Purge { entity: entity_or(entity, fallback)?, sub_queue, confirmed }
         .Send { entity, draft, at } => .Send { entity: entity_or(entity, fallback)?, draft: draft.clone(), at: at.clone() }
         .Cancel { entity, seqs, confirmed } => .Cancel { entity: entity_or(entity, fallback)?, seqs: seqs.clone(), confirmed }

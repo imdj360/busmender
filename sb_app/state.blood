@@ -98,6 +98,12 @@ pub enum Msg {
     ConfirmReplayNewId
     ReplayGroup { reason: str }
     ConfirmReplayGroup
+    /// Replays the first few of the group, then waits.
+    TryReplayGroup
+    /// Looks again what became of the copies of a trial.
+    CheckCopies
+    /// Replays what a trial left.
+    ResumeGroupReplay
     StopGroupReplay
     LoadMore
     ExportShown
@@ -153,6 +159,8 @@ pub struct AppState {
     has_more: bool = false
     /// The group being replayed, or shown in the dialog that asks whether to.
     group: GroupReplay = GroupReplay {}
+    pending_check: Option<sb_client.CopyCheck> = .None
+    last_check_id: u64 = 0
     /// The purge that is running, or shown in the dialog that asks whether to.
     purge: Purge = Purge {}
     entity_form: EntityForm = EntityForm {}
@@ -597,13 +605,13 @@ fn AppState.send_in_demo(mut s: AppState, due_ms: u64) -> u64 fails { sb_core.Sb
 }
 
 fn AppState.write_is_busy(s: AppState) -> bool {
-    s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_change is .Some(_)
+    s.group.paused || s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_change is .Some(_)
 }
 
 /// Reports and returns true while an earlier change is unfinished.
 fn AppState.write_must_wait(mut s: AppState) -> bool {
     if !s.write_is_busy() { return false }
-    s.status_text = "The previous change has not finished yet"
+    s.status_text = if s.group.paused { "Replay or stop the rest of the trial first" } else { "The previous change has not finished yet" }
     s.status_is_error = true
     true
 }
@@ -905,16 +913,10 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.status_text = "Generated a new message ID"
         }
         .ReplayGroup { reason } => { s.prepare_group(reason) }
-        .ConfirmReplayGroup => {
-            s.modal = .None
-            if s.read_only {
-                s.status_text = READ_ONLY_NOTE
-                s.status_is_error = true
-                return
-            }
-            if s.write_must_wait() { return }
-            s.start_group_replay()
-        }
+        .ConfirmReplayGroup => { s.confirm_group(s.group.items.len()) }
+        .TryReplayGroup => { s.confirm_group(TRIAL_SIZE) }
+        .CheckCopies => { s.check_copies() }
+        .ResumeGroupReplay => { s.resume_group() }
         .StopGroupReplay => { s.stop_group() }
         .LoadMore => {
             if !s.has_more || s.is_loading() { return }

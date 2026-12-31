@@ -75,6 +75,14 @@ pub struct SettingsRequest {
     path: str
 }
 
+/// Asks what became of the copies of a trial replay. `id` tells the answers apart.
+pub struct CopyCheck {
+    id: u64
+    config: sb_core.ConnectionConfig
+    entity: str
+    trail: sb_core.CopyTrail
+}
+
 @derive(Eq)
 pub enum EntityAction {
     Create { kind: sb_core.EntityKind, settings: Vec<sb_core.EntitySetting> }
@@ -95,6 +103,7 @@ pub struct EntityChange {
 }
 
 pub enum LiveJob {
+    FollowCopies { request: CopyCheck }
     Manage { change: EntityChange }
     Purge { batch: PurgeBatch }
     Read { request: ReadRequest }
@@ -104,6 +113,7 @@ pub enum LiveJob {
 }
 
 pub enum LiveResult {
+    FollowCopies { request: CopyCheck, report: sb_core.CopyReport, error: str }
     /// `error` is empty when the change succeeded.
     Manage { change: EntityChange, error: str }
     Purge { batch: PurgeBatch, report: sb_core.PurgeReport }
@@ -120,6 +130,14 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
         .Read { request } => {
             provide { BrokerRead(request.config.clone()) } {
                 .Read { result: run_read(request) }
+            }
+        }
+        .FollowCopies { request } => {
+            provide { BrokerRead(request.config.clone()) } {
+                try {
+                    let report = sb_core.follow_copies(request.entity, request.trail)?
+                    .FollowCopies { request: request.clone(), report, error: "" }
+                } catch { e => .FollowCopies { request: request.clone(), report: sb_core.CopyReport {}, error: sb_core.error_text(e) } }
             }
         }
         .ReadSettings { request } => {

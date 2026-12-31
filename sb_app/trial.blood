@@ -1,0 +1,102 @@
+namespace sb_app
+
+/// Waits for the user after the first messages of the group, and looks what became of their copies.
+fn AppState.pause_group(mut s: AppState) {
+    s.group.paused = true
+    let ids: Vec<str> = []
+    for i in 0..s.group.done {
+        let id = s.group.copy_ids[i].clone()
+        if !id.is_empty() && !s.group.skipped.contains(s.group.items[i].seq) { ids.push(id) }
+    }
+    s.group.trail.ids = ids
+    s.status_text = "Replayed ${s.group.replayed} of ${s.group.items.len()} messages to ${s.group.target} to try it"
+    s.status_is_error = false
+    s.check_copies()
+}
+
+fn AppState.check_copies(mut s: AppState) {
+    if !s.group.paused || s.group.trail.ids.is_empty() { return }
+    s.last_check_id += 1
+    s.group.check_id = s.last_check_id
+    s.group.copies = .None
+    s.group.check_error = ""
+    if s.group.config.mode != .Demo {
+        s.pending_check = .Some(sb_client.CopyCheck {
+            id: s.last_check_id
+            config: s.group.config.clone()
+            entity: s.group.source.clone()
+            trail: s.group.trail.clone()
+        })
+        return
+    }
+    provide { sb_core.MemRead(s.mem_store.clone()) } {
+        try {
+            s.group.copies = .Some(sb_core.follow_copies(s.group.source, s.group.trail)?)
+        } catch { e => { s.group.check_error = sb_core.error_text(e) } }
+    }
+}
+
+fn AppState.apply_check(mut s: AppState, id: u64, report: sb_core.CopyReport, error: str) {
+    if !s.group.paused || s.group.check_id != id { return }
+    if error.is_empty() { s.group.copies = .Some(report.clone()) } else { s.group.check_error = error.clone() }
+}
+
+fn AppState.resume_group(mut s: AppState) {
+    if !s.group.paused { return }
+    s.group.paused = false
+    s.pending_check = .None
+    s.group.pause_at = s.group.items.len()
+    s.go_on_with_group()
+}
+
+fn AppState.trial_title(s: AppState) -> str {
+    let g = s.group
+    let copies = if g.replayed == 1 { "1 copy" } else { "${g.replayed} copies" }
+    let text = "Tried ${g.done} of ${g.items.len()}: $copies sent to ${g.target}"
+    if g.skipped.is_empty() { text } else { "$text, skipped ${named(g.skipped)} (${g.skip_reason})" }
+}
+
+/// What became of the copies, as far as is known.
+pub fn AppState.trial_result(s: AppState) -> str {
+    let g = s.group
+    if g.replayed == 0 { return "No copy was sent, so there is nothing to look for" }
+    if g.trail.ids.is_empty() { return "The copies have no message ID, so BusMender cannot follow them" }
+    if !g.check_error.is_empty() { return "Could not look for the copies: ${g.check_error}" }
+    let .Some(r) = g.copies else { return "Looking for the copies…" }
+    let parts: Vec<str> = []
+    if r.failed > 0 { parts.push(if r.reason.is_empty() { "${r.failed} failed again" } else { "${r.failed} failed again (${r.reason})" }) }
+    if r.waiting > 0 { parts.push("${r.waiting} still waiting") }
+    if r.handled > 0 { parts.push("${r.handled} handled") }
+    if r.missing > 0 { parts.push("${r.missing} not found among so many messages") }
+    let nameless = g.replayed - g.trail.ids.len()
+    if nameless > 0 { parts.push("$nameless without a message ID cannot be followed") }
+    let text = ""
+    for p in parts { text = if text.is_empty() { p.clone() } else { "$text, $p" } }
+    text
+}
+
+/// Above the messages of every queue while a trial waits for the user, as the rest of the group
+/// blocks other changes.
+fn draw_trial_bar(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
+    let g = s.group
+    let failed = g.copies is .Some(r) && r.failed > 0
+    let bar_st = v.style(ui.Style { bg: .Some(if failed { col_red_soft() } else { col_accent_soft() }), pad: ui.Insets.xy(16.0, 9.0) })
+    let result_color = if failed || !g.check_error.is_empty() { col_red() } else { col_text_secondary() }
+    let title_font = font_semibold(13.0)
+    let result_font = font_regular(12.0)
+    let title = if s.has_several_namespaces() { "${s.name_of(g.config)}: ${s.trial_title()}" } else { s.trial_title() }
+    // What the buttons to the right leave over.
+    let text_w = std.num.max(width - 350.0, 120.0)
+    let left = g.items.len() - g.done
+
+    v.row("trial_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: bar_st }) { mut v =>
+        v.col("trial_text", ui.Box { w: ui.Sizing.fixed(text_w), h: .Hug, gap: 3.0 }) { mut v =>
+            v.text("trial_title", fit_text(mut v, title, title_font, text_w), text_style(mut v, col_text(), title_font))
+            v.text("trial_result", fit_text(mut v, s.trial_result(), result_font, text_w), text_style(mut v, result_color, result_font))
+        }
+        v.spacer("trial_sp", .Fill, .Hug)
+        v.button_styled("trial_check", "Check Again", btn_secondary_style(mut v), .CheckCopies)
+        v.button_styled("trial_stop", "Stop", btn_secondary_style(mut v), .StopGroupReplay)
+        v.button_styled("trial_go", "Replay Other $left", btn_primary_style(mut v, true), .ResumeGroupReplay)
+    }
+}

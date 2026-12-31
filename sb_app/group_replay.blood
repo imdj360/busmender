@@ -3,6 +3,8 @@ namespace sb_app
 /// Messages replayed over one connection. A batch cannot be interrupted, but a larger one fetches
 /// the head of the dead-letter queue less often.
 const BATCH_SIZE: u64 = 20
+/// Messages that a trial replays before it waits for the user.
+const TRIAL_SIZE: u64 = 5
 /// Skipped messages named in the status bar.
 const MAX_NAMED: u64 = 5
 
@@ -17,14 +19,26 @@ pub struct GroupReplay {
     /// The copies get new message IDs.
     new_ids: bool = false
     items: Vec<sb_core.ReplayItem> = []
+    /// The message ID that the copy of each item has.
+    copy_ids: Vec<str> = []
     /// How many of `items` were tried.
     done: u64 = 0
+    /// How many of `items` to try before waiting for the user.
+    pause_at: u64 = 0
     replayed: u64 = 0
     skipped: Vec<u64> = []
     /// Why the first skipped message was refused.
     skip_reason: str = ""
     running: bool = false
     stopping: bool = false
+    /// A trial is done, and the user decides about the rest. `running` stays true meanwhile.
+    paused: bool = false
+    /// How to find the copies of the trial.
+    trail: sb_core.CopyTrail = sb_core.CopyTrail {}
+    /// The last look for the copies, and its answer.
+    check_id: u64 = 0
+    copies: Option<sb_core.CopyReport> = .None
+    check_error: str = ""
 }
 
 /// Fixes which messages a group replay covers and opens the dialog that asks whether to start.
@@ -40,24 +54,46 @@ fn AppState.prepare_group(mut s: AppState, reason: str) {
         let target = sb_core.send_target(s.selected_entity)
         let new_ids = s.duplicate_detection(target) != .Off
         let items: Vec<sb_core.ReplayItem> = []
+        let copy_ids: Vec<str> = []
         for m in g.messages {
             let new_id = if new_ids { sb_core.replay_message_id(s.selected_entity, m, 0) } else { "" }
+            copy_ids.push(if new_ids { new_id.clone() } else { m.message_id.clone() })
             items.push(sb_core.ReplayItem { seq: m.sequence_number, new_id })
         }
-        s.group = GroupReplay { config: s.config.clone(), label: g.label(), source: s.selected_entity.clone(), target, new_ids, items }
+        let seen: Vec<u64> = []
+        for m in s.messages { seen.push(m.sequence_number) }
+        let trail = sb_core.CopyTrail { seen, from_seq: sb_core.first_copy_seq(s.messages) }
+        s.group = GroupReplay { config: s.config.clone(), label: g.label(), source: s.selected_entity.clone(), target, new_ids, items, copy_ids, trail }
         s.modal = .ReplayGroup
         return
     }
 }
 
-fn AppState.start_group_replay(mut s: AppState) {
+/// Replays up to `pause_at` messages of the group in the dialog, and then waits when there are more.
+fn AppState.confirm_group(mut s: AppState, pause_at: u64) {
+    s.modal = .None
+    if s.read_only {
+        s.status_text = READ_ONLY_NOTE
+        s.status_is_error = true
+        return
+    }
+    if !s.write_must_wait() { s.start_group_replay(pause_at) }
+}
+
+priv fn AppState.start_group_replay(mut s: AppState, pause_at: u64) {
     if s.group.items.is_empty() { return }
     s.group.running = true
-    if s.config.mode != .Demo {
+    s.group.pause_at = std.num.min(pause_at, s.group.items.len())
+    s.go_on_with_group()
+}
+
+fn AppState.go_on_with_group(mut s: AppState) {
+    if s.group.config.mode != .Demo {
         s.replay_next_batch()
         return
     }
-    for item in s.group.items.clone() {
+    for i in s.group.done..s.group.pause_at {
+        let item = s.group.items[i].clone()
         let error = try {
             let _ = s.mem_store.replay_dlq(s.group.source, s.group.target, item.seq, .Some(new_id_change(item.new_id)))?
             ""
@@ -67,13 +103,13 @@ fn AppState.start_group_replay(mut s: AppState) {
     }
     s.reload_demo_entities()
     s.reload_demo_messages()
-    s.end_group("", "")
+    if s.group.not_tried() == 0 { s.end_group("", "") } else { s.pause_group() }
 }
 
 priv fn AppState.replay_next_batch(mut s: AppState) {
     let first = s.group.done
     let total = s.group.items.len()
-    let end = if total - first > BATCH_SIZE { first + BATCH_SIZE } else { total }
+    let end = std.num.min(first + BATCH_SIZE, s.group.pause_at)
     let items: Vec<sb_core.ReplayItem> = []
     for i in first..end { items.push(s.group.items[i].clone()) }
     s.pending_write = .Some(sb_client.LiveWrite {
@@ -106,6 +142,8 @@ fn AppState.apply_batch(mut s: AppState, w: sb_client.LiveWrite, error: str, r: 
         s.end_group("", "")
     } else if s.group.stopping {
         s.end_group(stopped_label("stopped", left), "")
+    } else if s.group.done >= s.group.pause_at {
+        s.pause_group()
     } else {
         s.replay_next_batch()
         return
@@ -116,6 +154,10 @@ fn AppState.apply_batch(mut s: AppState, w: sb_client.LiveWrite, error: str, r: 
 /// Starts no other batch. One that is already being replayed is finished first.
 fn AppState.stop_group(mut s: AppState) {
     if !s.group.running { return }
+    if s.group.paused {
+        s.end_group(stopped_label("stopped", s.group.not_tried()), "")
+        return
+    }
     if s.pending_write is .Some(w) {
         let next = w.clone()
         s.pending_write = .None
@@ -128,11 +170,11 @@ fn AppState.stop_group(mut s: AppState) {
     s.status_is_error = false
 }
 
-priv fn GroupReplay.not_tried(g: GroupReplay) -> u64 {
+fn GroupReplay.not_tried(g: GroupReplay) -> u64 {
     g.items.len() - g.done
 }
 
-priv fn stopped_label(how: str, not_tried: u64) -> str {
+fn stopped_label(how: str, not_tried: u64) -> str {
     if not_tried == 0 { ", $how" } else { ", $how with $not_tried not tried" }
 }
 
@@ -146,7 +188,7 @@ priv fn AppState.end_group(mut s: AppState, stopped: str, error: str) {
     s.status_is_error = !cause.is_empty()
 }
 
-priv fn named(seqs: Vec<u64>) -> str {
+fn named(seqs: Vec<u64>) -> str {
     let out = ""
     for i in 0..seqs.len() {
         if i == MAX_NAMED { return "$out and ${seqs.len() - i} more" }

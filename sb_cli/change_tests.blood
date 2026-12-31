@@ -74,7 +74,7 @@ test "copies get a new ID unless the target is known to accept repeated ones" {
 
 test "one request tells whether the target accepts repeated IDs" {
     provide { PartialRead(store_with(1, .Off), true) } {
-        assert !plan_replay("orders", .All)?.new_ids
+        assert !plan_replay("orders", .All, 0)?.new_ids
     }
 }
 
@@ -270,5 +270,23 @@ test "purge --active refuses a queue with sessions" {
         let r = try run_command(parse_args(["purge", "orders", "--active"])?, true)
         assert r is .Err(_)
         assert run_command(parse_args(["purge", "orders"])?, true)?.text.contains("4 dead letters")
+    }
+}
+
+test "a replay can try the first few and leave the rest" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 30 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(30, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let asked = run_command(parse_args("replay orders --reason BadJson --first 4".split(" "))?, true)?
+            assert asked.text == "Would replay the first 4 of 10 dead letters from orders to orders."
+            let out = change("replay orders --reason BadJson --first 4 --yes")?
+            assert out.text == "Replayed 4 of 4 dead letters to orders." && !out.failed
+            assert out.note == "6 more match. 'busmender reasons orders' shows whether any failed again."
+            b.wait_idle()
+            assert b.copies() == 4 && b.copied_message().contains("id=msg-12\n")
+            assert change("replay orders --reason BadJson --first 4 --yes --json")?.text.contains("\"more\": true")
+            assert change("replay orders --reason BadJson --first 50 --yes --json")?.text.contains("\"more\": false")
+        }
     }
 }

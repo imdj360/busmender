@@ -10,16 +10,13 @@ pub struct Output {
     failed: bool = false
 }
 
-/// Messages asked for at a time. Every request opens a connection, which takes most of the time.
-const PAGE: u32 = 1000
-
 /// Runs a command that reads a namespace. Holds `ServiceBusRead` only, so no command can send or
 /// remove a message. `counts_known` is false when the namespace does not report message counts.
 pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let json = call.json
     match call.command {
         .Help | .Saved | .Mcp { .. } | .Send { .. } | .AddFilter { .. } | .ChangeFilter { .. } => Output { text: "" }
-        .Replay { entity, pick, .. } => preview_replay(plan_replay(entity, pick)?, json)
+        .Replay { entity, pick, first, .. } => preview_replay(plan_replay(entity, pick, first)?, json)
         .Purge { entity, sub_queue: .DeadLetter, .. } => preview_purge(entity, json)?
         .Purge { entity, .. } => preview_empty(entity, json)?
         .Cancel { entity, seqs, .. } => preview_cancel(entity, seqs, json)
@@ -31,7 +28,7 @@ pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_co
             Output { text: if json { entities_to_json(entities, counts_known) } else { entity_table(entities, counts_known) } }
         }
         .Peek { entity, sub_queue, from_seq, max, filter } => {
-            let msgs = peek_up_to(entity, sub_queue, from_seq, max)?
+            let msgs = sb_core.peek_up_to(entity, sub_queue, from_seq, max)?
             let shown = shorten_bodies(sb_core.filter_messages(msgs, filter), call.body_limit)
             let next_seq: u64 = if msgs.len() < max.to_u64() { 0 } else { msgs[msgs.len() - 1].sequence_number + 1 }
             Output {
@@ -41,7 +38,7 @@ pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_co
             }
         }
         .Reasons { entity, max } => {
-            let msgs = peek_up_to(entity, .DeadLetter, 0, max)?
+            let msgs = sb_core.peek_up_to(entity, .DeadLetter, 0, max)?
             let groups = sb_core.group_by_reason(msgs)
             Output {
                 text: if json { reasons_to_json(groups) } else { reason_table(groups) }
@@ -53,33 +50,6 @@ pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_co
             }
         }
     }
-}
-
-fn peek_up_to(
-    entity: str,
-    sub_queue: sb_core.SubQueue,
-    from_seq: u64,
-    max: u32,
-) -> Vec<sb_core.ServiceBusMessage> needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
-    let out: Vec<sb_core.ServiceBusMessage> = []
-    let next = from_seq
-    let left = max
-    let limit = PAGE
-    while left > 0 {
-        let wanted = if left < limit { left } else { limit }
-        let page = sb_core.ServiceBusRead.peek(entity, sub_queue, next, wanted) catch {
-            sb_core.SbError.TooLarge { .. } if wanted > 1 => {
-                limit = wanted / 2
-                continue
-            }
-            e => fail e
-        }
-        for m in page { out.push(m.clone()) }
-        if page.len() < wanted.to_u64() { break }
-        next = page[page.len() - 1].sequence_number + 1
-        left -= wanted
-    }
-    out
 }
 
 priv fn shorten_bodies(msgs: Vec<sb_core.ServiceBusMessage>, limit: u64) -> Vec<sb_core.ServiceBusMessage> {

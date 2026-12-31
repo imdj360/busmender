@@ -19,12 +19,14 @@ struct ReplayPlan {
     new_ids: bool = false
     /// Wanted sequence numbers that are not within reach.
     missing: Vec<u64> = []
+    /// Dead letters that match but are left for later.
+    left: u64 = 0
     /// Whether there may be dead letters that were not looked at.
     more: bool = false
 }
 
-fn plan_replay(entity: str, pick: Pick) -> ReplayPlan needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
-    let msgs = peek_up_to(entity, .DeadLetter, 0, REPLAY_REACH)?
+fn plan_replay(entity: str, pick: Pick, first: u64) -> ReplayPlan needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let msgs = sb_core.peek_up_to(entity, .DeadLetter, 0, REPLAY_REACH)?
     let target = sb_core.send_target(entity)
     let new_ids = may_drop_repeated_ids(target)
     let plan = ReplayPlan { source: entity.clone(), target, new_ids, more: msgs.len() == REPLAY_REACH.to_u64() }
@@ -37,6 +39,10 @@ fn plan_replay(entity: str, pick: Pick) -> ReplayPlan needs { sb_core.ServiceBus
         }
         if !wanted { continue }
         found.push(m.sequence_number)
+        if first > 0 && plan.items.len() == first {
+            plan.left += 1
+            continue
+        }
         let new_id = if new_ids { sb_core.replay_message_id(entity, m, 0) } else { "" }
         plan.items.push(sb_core.ReplayItem { seq: m.sequence_number, new_id })
     }
@@ -55,9 +61,10 @@ priv fn may_drop_repeated_ids(target: str) -> bool needs { sb_core.ServiceBusRea
 
 fn preview_replay(p: ReplayPlan, json: bool) -> Output {
     let note = if p.items.is_empty() { "" } else { ASK_CONFIRMATION.clone() }
-    if json { return Output { text: result_json("wouldReplay", p.items.len(), p.missing, [], p.more, ""), note } }
+    if json { return Output { text: result_json("wouldReplay", p.items.len(), p.missing, [], p.more || p.left > 0, ""), note } }
     if p.items.is_empty() { return Output { text: no_match(p) } }
-    let text = "Would replay ${count_of(p.items.len(), .DeadLetter)} from ${printable(p.source)} to ${printable(p.target)}."
+    let count = if p.left == 0 { count_of(p.items.len(), .DeadLetter) } else { "the first ${p.items.len()} of ${count_of(p.items.len() + p.left, .DeadLetter)}" }
+    let text = "Would replay $count from ${printable(p.source)} to ${printable(p.target)}."
     if p.new_ids { text = "$text\nEvery copy would get a new message ID, as ${printable(p.target)} may discard repeated ones." }
     if p.source != p.target { text = "$text\nEvery subscription of ${printable(p.target)} would receive the copies." }
     if !p.missing.is_empty() { text = "$text\n${missing_text(p)}" }
@@ -66,7 +73,7 @@ fn preview_replay(p: ReplayPlan, json: bool) -> Output {
 }
 
 fn preview_purge(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
-    let found = peek_up_to(entity, .DeadLetter, 0, REPLAY_REACH)?.len()
+    let found = sb_core.peek_up_to(entity, .DeadLetter, 0, REPLAY_REACH)?.len()
     let more = found == REPLAY_REACH.to_u64()
     let note = if found == 0 { "" } else { ASK_CONFIRMATION.clone() }
     if json { return Output { text: result_json("wouldDelete", found, [], [], more, ""), note } }
@@ -93,7 +100,7 @@ fn count_waiting(entity: str) -> PurgeLimit needs { sb_core.ServiceBusRead } fai
         }
     }
     if (try sb_core.ServiceBusRead.entity_counts(entity)) is .Ok(c) { return PurgeLimit { count: c.active, more: false } }
-    let msgs = peek_up_to(entity, .Active, 0, REPLAY_REACH)?
+    let msgs = sb_core.peek_up_to(entity, .Active, 0, REPLAY_REACH)?
     let count: u64 = 0
     for m in msgs { if m.scheduled_for_utc.is_empty() { count += 1 } }
     PurgeLimit { count, more: msgs.len() == REPLAY_REACH.to_u64() }
@@ -162,7 +169,7 @@ pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
             sb_core.ServiceBusWrite.send(entity, draft)?
             Output { text: if call.json { result_json("sent", 1, [], [], false, "") } else { "Sent 1 message to ${printable(entity)}." } }
         }
-        .Replay { entity, pick, confirmed: true } => replay_all(plan_replay(entity, pick)?, call.json)
+        .Replay { entity, pick, first, confirmed: true } => replay_all(plan_replay(entity, pick, first)?, call.json)
         .Purge { entity, sub_queue: .DeadLetter, confirmed: true } => {
             purge_all(entity, .DeadLetter, PurgeLimit { count: PURGE_MAX_BATCHES * PURGE_BATCH.to_u64(), more: true }, call.json)
         }
@@ -203,13 +210,14 @@ priv fn replay_all(p: ReplayPlan, json: bool) -> Output needs { sb_core.ServiceB
         } else {
             ""
         }
-        return Output { text: result_json("replayed", replayed, p.missing, skipped, p.more, error), failed }
+        return Output { text: result_json("replayed", replayed, p.missing, skipped, p.more || p.left > 0, error), failed }
     }
     if p.items.is_empty() { return Output { text: "", note: no_match(p), failed } }
     let notes: Vec<str> = []
     if !p.missing.is_empty() { notes.push(missing_text(p)) }
     if !skipped.is_empty() { notes.push("Skipped ${numbers(skipped)}: ${printable(refusal)}") }
     if !stopped.is_empty() { notes.push("Stopped early: ${printable(stopped)}") }
+    if p.left > 0 { notes.push("${p.left} more match. 'busmender reasons ${printable(p.source)}' shows whether any failed again.") }
     if p.more && !failed { notes.push("Only the first $REPLAY_REACH dead letters were looked at. Run it again for the rest.") }
     Output { text: "Replayed $replayed of ${count_of(wanted, .DeadLetter)} to ${printable(p.target)}.", note: lines(notes), failed }
 }

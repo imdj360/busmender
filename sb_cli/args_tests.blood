@@ -80,7 +80,7 @@ test "the entity of the connection string is used when none is named" {
 }
 
 test "changes have to be confirmed" {
-    assert parsed("replay orders --all")?.command == .Replay { entity: "orders", pick: .All, confirmed: false }
+    assert parsed("replay orders --all")?.command == .Replay { entity: "orders", pick: .All, first: 0, confirmed: false }
     assert !parsed("replay orders --all")?.command.changes()
     assert parsed("replay orders --all --yes")?.command.changes()
     assert parsed("purge orders")?.command == .Purge { entity: "orders", sub_queue: .DeadLetter, confirmed: false }
@@ -92,13 +92,17 @@ test "changes have to be confirmed" {
 }
 
 test "replay needs one clear choice of dead letters" {
-    assert parsed("replay orders --seq 12,15,12")?.command == .Replay { entity: "orders", pick: .Sequences { list: [12, 15] }, confirmed: false }
-    assert parse_args(["replay", "orders", "--reason", "Too many tries"])?.command == .Replay { entity: "orders", pick: .Reason { text: "Too many tries" }, confirmed: false }
+    assert parsed("replay orders --seq 12,15,12")?.command == .Replay { entity: "orders", pick: .Sequences { list: [12, 15] }, first: 0, confirmed: false }
+    assert parse_args(["replay", "orders", "--reason", "Too many tries"])?.command == .Replay { entity: "orders", pick: .Reason { text: "Too many tries" }, first: 0, confirmed: false }
     assert usage_error("replay orders").starts_with("choose the dead letters")
     assert usage_error("replay orders --all --seq 1").starts_with("choose the dead letters")
     assert usage_error("replay orders --seq 1,x").starts_with("--seq needs sequence numbers")
     assert usage_error("replay orders --seq 1,").starts_with("--seq needs sequence numbers")
     assert usage_error("peek orders --yes") == "--yes does not apply to 'peek'"
+    assert parsed("replay orders --all --first 5")?.command == .Replay { entity: "orders", pick: .All, first: 5, confirmed: false }
+    for wrong in ["0", "x"] { assert usage_error("replay orders --all --first $wrong") == "--first needs a number from 1" }
+    assert usage_error("replay orders --seq 1,2 --first 1") == "--first goes with --reason or --all"
+    assert usage_error("purge orders --first 5") == "--first does not apply to 'purge'"
     assert usage_error("purge orders --all") == "--all does not apply to 'purge'"
 }
 
@@ -122,7 +126,7 @@ test "the demo data cannot be changed" {
 
 test "help is a command, not a value" {
     assert parsed("peek orders --filter help")?.command == .Peek { entity: "orders", sub_queue: .Active, from_seq: 0, max: 50, filter: "help" }
-    assert parsed("replay orders --reason help")?.command == .Replay { entity: "orders", pick: .Reason { text: "help" }, confirmed: false }
+    assert parsed("replay orders --reason help")?.command == .Replay { entity: "orders", pick: .Reason { text: "help" }, first: 0, confirmed: false }
     assert parsed("send orders --body -h")?.command.changes()
     assert parsed("peek help")?.command == .Peek { entity: "help", sub_queue: .Active, from_seq: 0, max: 50, filter: "" }
     assert parsed("-h")?.command == .Help

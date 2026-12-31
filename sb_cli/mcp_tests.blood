@@ -128,6 +128,10 @@ test "an assistant replays only after confirmation" {
             let done = served_with_changes([tool_call(r#""name":"replay_dead_letters","arguments":{"reason":"BadJson","confirm":true}"#)])?
             assert text_of(done)?.contains("\"replayed\": 2")
             assert b.copies() == 2 && b.dlq_remaining() == 4
+            let trial = served_with_changes([tool_call(r#""name":"replay_dead_letters","arguments":{"reason":"BadJson","first":1}"#)])?
+            assert trial.contains("Would replay the first 1 of 2 dead letters")
+            let none = served_with_changes([tool_call(r#""name":"replay_dead_letters","arguments":{"reason":"BadJson","first":0}"#)])?
+            assert none.contains("first must be at least 1")
             let gone = served_with_changes([tool_call(r#""name":"replay_dead_letters","arguments":{"sequence_numbers":[99],"confirm":true}"#)])?
             assert gone.contains("\"isError\":true")
             let twice = served_with_changes([tool_call(r#""name":"replay_dead_letters","arguments":{"sequence_numbers":[99,1,99,1]}"#)])?

@@ -1,0 +1,59 @@
+namespace sb_core
+
+/// `orders` with these IDs waiting and failed, numbered on from `first`.
+fn orders_with(waiting: Vec<str>, failed: Vec<str>, first: u64) -> MemStore {
+    let store = MemStore.seeded()
+    for b in mut store.buckets {
+        if b.entity.path != "orders" { continue }
+        b.active.clear()
+        b.dlq.clear()
+        for i in 0..waiting.len() { b.active.push(ServiceBusMessage { sequence_number: first + i, message_id: waiting[i].clone() }) }
+        for i in 0..failed.len() { b.dlq.push(ServiceBusMessage { sequence_number: first + i, message_id: failed[i].clone(), dead_letter_reason: "BadJson" }) }
+    }
+    store
+}
+
+test "each copy is waiting, failed again or handled" {
+    provide { MemRead(orders_with(["b", "other"], ["c", "other"], 10)) } {
+        let r = follow_copies("orders", CopyTrail { ids: ["a", "b", "c"] })?
+        assert r.waiting == 1 && r.failed == 1 && r.handled == 1
+        assert r.reason == "BadJson" && !r.partial
+    }
+}
+
+test "a dead letter that was there before is not a copy that failed again" {
+    provide { MemRead(orders_with([], ["a", "a"], 10)) } {
+        let r = follow_copies("orders", CopyTrail { ids: ["a"], seen: [10] })?
+        assert r.failed == 1
+        let none = follow_copies("orders", CopyTrail { ids: ["a"], seen: [10, 11] })?
+        assert none.failed == 0 && none.handled == 1
+    }
+}
+
+test "a copy that fails while it is looked for counts once" {
+    provide { MemRead(orders_with(["a"], ["a"], 10)) } {
+        let r = follow_copies("orders", CopyTrail { ids: ["a"] })?
+        assert r.failed == 1 && r.waiting == 0 && r.handled == 0
+    }
+}
+
+test "copies that may be out of reach are not called handled" {
+    let many: Vec<str> = []
+    for i in 0..FOLLOW_REACH.to_u64() + 5 { many.push("other-$i") }
+    many.push("late")
+    provide { MemRead(orders_with(many, [], 10)) } {
+        let r = follow_copies("orders", CopyTrail { ids: ["late", "gone"] })?
+        assert r.partial && r.handled == 0 && r.missing == 2
+        let near = follow_copies("orders", CopyTrail { ids: ["late", "gone"], from_seq: 100 })?
+        assert !near.partial && near.waiting == 1 && near.handled == 1
+    }
+}
+
+test "copies are looked for after the newest dead letter that is known" {
+    let msgs: Vec<ServiceBusMessage> = [ServiceBusMessage { sequence_number: 7 }, ServiceBusMessage { sequence_number: 12 }]
+    assert first_copy_seq(msgs) == 13
+    // In a partitioned queue the partition is part of the number, so a later message can have a lower one.
+    msgs.push(ServiceBusMessage { sequence_number: 3 * 281_474_976_710_656 + 1 })
+    assert first_copy_seq(msgs) == 0
+    assert first_copy_seq([]) == 0
+}

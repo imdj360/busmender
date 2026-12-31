@@ -174,3 +174,27 @@ test "emptying a live queue leaves the scheduled message and the dead letters" {
         assert s.messages.len() == 1
     }
 }
+
+test "a trial replays five, looks for the copies, and then replays the rest" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 30 })
+        defer b.stop()
+        let s = live_state(b.port, "orders")
+        s.pending_read = .Peek
+        run_pending(mut s)
+        assert s.messages.len() == 30
+        send_msg(mut s, .ReplayGroup { reason: "Boom" })
+        send_msg(mut s, .TryReplayGroup)
+        run_pending(mut s)
+        assert s.group.paused && b.dlq_remaining() == 25
+        run_pending(mut s)
+        assert s.trial_result() == "5 handled"
+        run_pending(mut s)
+        assert s.messages.len() == 25
+        send_msg(mut s, .ResumeGroupReplay)
+        for _ in 0..2 { run_pending(mut s) }
+        assert s.status_text == "Replayed 30 of 30 messages to orders"
+        b.wait_idle()
+        assert b.copies() == 30 && b.dlq_remaining() == 0
+    }
+}

@@ -90,6 +90,7 @@ First make sure that the cause is fixed. Otherwise the messages will fail again.
 - **One message:** click it, then **Replay to Queue**.
 - **One message, repaired:** click it, then **Edit & Resend**. Change the body on the right and click **Replay Message**. If the body is one long line, click **Format JSON** first. Everything you do not see in the dialog is kept.
 - **Every message with the same reason:** click **Replay all** next to the reason. BusMender says how many there are before it starts. You can click **Stop** at the bottom while it runs. It then finishes its current batch of up to 20 messages, and the rest stay where they are.
+- **Try a few first:** when a reason has more than five messages, the same dialog also has **Try 5 First**. BusMender replays five and waits. A bar above the messages tells what became of them: **handled**, **still waiting**, or **failed again**. Your receiver may need some time, so click **Check Again** now and then. Then click **Replay Other** for the rest, or **Stop** to leave them where they are. Nothing else can be changed until you choose.
 
 ![BusMender asks before it replays three messages](guide-replay.png)
 

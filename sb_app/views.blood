@@ -25,6 +25,10 @@ priv fn draw_window(s: AppState, mut v: ui.View<Msg>) needs { Look } {
                 v.col("queue_area", ui.Box { w: ui.Sizing.fixed(area_w), h: .Fill }) { mut v =>
                     draw_queue_bar(s, area_w, mut v)
                     draw_divider_h(mut v, "bar_div")
+                    if s.group.paused {
+                        draw_trial_bar(s, area_w, mut v)
+                        draw_divider_h(mut v, "trial_div")
+                    }
                     v.row("panes", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                         draw_message_list(s, columns.list, mut v)
                         draw_handle(mut v, "div_2", false, { x => Msg.ResizeList { width: x - columns.side - HANDLE_W } })
@@ -89,7 +93,7 @@ priv fn draw_status_bar(s: AppState, mut v: ui.View<Msg>) needs { Look } {
 
     v.row("status_bar", ui.Box { w: .Fill, h: ui.Sizing.fixed(30.0), gap: 12.0, align: .Center, style: bar_st }) { mut v =>
         v.text("st_msg", s.status_text, status_st)
-        if s.group.running {
+        if s.group.running && !s.group.paused {
             v.button_styled("st_stop", if s.group.stopping { "Stopping…" } else { "Stop" }, small_button_style(mut v, !s.group.stopping), .StopGroupReplay)
         }
         if s.purge.running {
@@ -295,6 +299,7 @@ priv fn draw_replay_group_modal(s: AppState, mut v: ui.View<Msg>) needs { Look }
             v.row("rgr_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.spacer("rgr_sp", .Fill, .Hug)
                 v.button_styled("rgr_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
+                if count > TRIAL_SIZE { v.button_styled("rgr_try", "Try $TRIAL_SIZE First", if s.can_write() { btn_secondary_style(mut v) } else { btn_primary_style(mut v, false) }, .TryReplayGroup) }
                 v.button_styled("rgr_go", "Replay $count", btn_primary_style(mut v, s.can_write()), .ConfirmReplayGroup)
             }
         }

@@ -41,6 +41,12 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         s.write_running = true
         return .Some(.Manage { change })
     }
+    if s.pending_check is .Some(c) && s.reads_running < MAX_READS {
+        let request = c.clone()
+        s.pending_check = .None
+        s.reads_running += 1
+        return .Some(.FollowCopies { request })
+    }
     if s.pending_settings is .Some(r) && s.reads_running < MAX_READS {
         let request = r.clone()
         s.pending_settings = .None
@@ -86,6 +92,10 @@ pub fn AppState.is_working(s: AppState) -> bool {
 
 pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult) {
     match result {
+        .FollowCopies { request, report, error } => {
+            s.reads_running -= 1
+            s.apply_check(request.id, report, error)
+        }
         .Read { result: read } => s.apply_read(read)
         .Purge { batch, report } => {
             s.apply_purge(batch, report)
