@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -28,6 +29,7 @@ from azure.servicebus.management import ServiceBusAdministrationClient
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 READ, DEAD, DEDUP, SEED = "clicks-read", "clicks-dead", "clicks-dedup", "clicks-seed"
+TRIAL, FROM, TO, TODUP, CHAIN = "clicks-trial", "clicks-from", "clicks-to", "clicks-todup", "clicks-chain"
 NEW, FULL, TOPIC, TOPIC2 = "clicks-new", "clicks-full", "clicks-topic", "clicks-topic2"
 BINARY = bytes(range(256))
 FAILED = ServiceBusSubQueue.DEAD_LETTER
@@ -74,6 +76,28 @@ class Azure:
         self.fail(self.client.get_queue_receiver(DEAD), 47, lambda id: "BadJson" if id in ("d1", "d2") else "Timeout")
         self.fail(self.client.get_queue_receiver(DEDUP), 3)
         self.fail(self.client.get_subscription_receiver(SEED, "s1"), 2)
+
+    def prepare_flows(self):
+        for name in (TRIAL, FROM, TO):
+            self.admin.create_queue(name)
+        self.admin.create_queue(TODUP, requires_duplicate_detection=True, duplicate_detection_history_time_window=timedelta(hours=1))
+        self.admin.create_topic(CHAIN)
+        for name in ("s1", "s2"):
+            self.admin.create_subscription(CHAIN, name)
+        self.send(self.client.get_queue_sender(TRIAL), [message(f"t{n}", n) for n in range(1, 13)])
+        self.fail(self.client.get_queue_receiver(TRIAL), 12)
+        self.send(self.client.get_queue_sender(FROM), [message(f"f{n}", n) for n in range(1, 231)])
+        self.fail(self.client.get_queue_receiver(FROM, prefetch_count=100), 230)
+        chain = lambda id: ServiceBusMessage("{}", message_id=id, correlation_id="chain-1")
+        self.send(self.client.get_queue_sender(FROM), [message(f"w{n}", n) for n in range(1, 70)])
+        self.send(self.client.get_queue_sender(FROM), ServiceBusMessage('{"n": 70}', message_id="chain-1", application_properties={"amount": 70}))
+        time.sleep(0.2)
+        self.send(self.client.get_topic_sender(CHAIN), chain("event"))
+        time.sleep(0.2)
+        self.send(self.client.get_queue_sender(TO), chain("reply"))
+        with self.client.get_queue_sender(FROM) as sender:
+            sender.schedule_messages(chain("later"), datetime.now(timezone.utc) + timedelta(hours=3))
+        self.fail(self.client.get_subscription_receiver(CHAIN, "s1"), 1)
 
     @staticmethod
     def send(sender, messages):
@@ -271,6 +295,56 @@ class Checks:
         self.a.check(got == ["after", "later"], "the 601 are gone; the scheduled one and the one that came after the question are not", got)
 
 
+    def work_on_trial(self):
+        """Handles two of the five copies, fails one, and leaves two."""
+        with self.a.client.get_queue_receiver(TRIAL) as receiver:
+            got = []
+            while len(got) < 3 and (more := receiver.receive_messages(3 - len(got), max_wait_time=20)):
+                got += more
+            for m in got[:2]:
+                receiver.complete_message(m)
+            receiver.dead_letter_message(got[2], reason="StillBroken", error_description="Made for a test")
+        self.handled = ids(got[:2])
+
+    def trial_done(self):
+        waiting, dead = self.a.waiting(TRIAL), self.a.dead(TRIAL)
+        everything = sorted(f"t{n}" for n in range(1, 13))
+        got = len(waiting), len(dead), sorted(ids(waiting + dead) + self.handled)
+        self.a.check(got == (9, 1, everything), "every message was replayed once, and the one that failed again is still there", got)
+
+    def remember_failed(self):
+        self.failed = self.a.dead(FROM)
+
+    def moved_failed(self):
+        moved, left = [m for m in self.a.waiting(TO) if m.message_id != "reply"], self.a.dead(FROM)
+        got = [m.message_id for m in moved], len(left)
+        self.a.check(got == ([m.message_id for m in self.failed], 0), "all 230 are in the other queue, once and in the same order", got)
+        bad = [m.message_id for m, old in zip(moved, self.failed)
+               if (body(m), m.subject, m.correlation_id, m.content_type, typed(m)) != (body(old), old.subject, old.correlation_id, old.content_type, typed(old))]
+        self.a.check(not bad, "the copies have the same body, fields and properties", bad)
+        got = {props(m).get("DeadLetterReason") for m in moved}
+        self.a.check(got == {"Timeout"}, "they still say why they failed", got)
+
+    def moved_waiting(self):
+        moved = self.a.waiting(TODUP)
+        got = [props(m)["amount"] for m in moved], len(set(ids(moved)) - {f"w{n}" for n in range(1, 70)} - {"chain-1"}), ids(self.a.waiting(FROM))
+        self.a.check(got == (list(range(1, 71)), 70, ["later"]), "all 70 are in the queue that drops repeated IDs, in order and with new IDs, and the scheduled one stayed", got)
+
+    def moved_back(self):
+        waiting = self.a.waiting(TRIAL)
+        reasons = [m.message_id for m in waiting if "DeadLetterReason" in props(m)]
+        got = len(waiting), len(self.a.dead(TRIAL)), reasons
+        self.a.check(got == (10, 0, []), "the failed one is back in its own queue, without its old reason", got)
+
+    def moved_to_topic(self):
+        got = [len(self.a.peek(self.a.client.get_subscription_receiver(CHAIN, n))) for n in ("s1", "s2")], len(self.a.waiting(TRIAL))
+        self.a.check(got == ([10, 11], 0), "every subscription of the topic got the ten", got)
+
+    def moved_from_subscription(self):
+        got = len(self.a.peek(self.a.client.get_subscription_receiver(CHAIN, "s1", sub_queue=FAILED))), ids(self.a.waiting(TO)).count("event")
+        self.a.check(got == (0, 1), "the failed message of a subscription is in the other queue", got)
+
+
 def seconds(d):
     return int(d.total_seconds()) if isinstance(d, timedelta) else d
 
@@ -288,11 +362,11 @@ def forget_test_connections():
         pass
 
 
-def click(azure, half, host, program):
-    """Runs one half of steps.blood. Returns whether every check in the window passed."""
+def click(azure, part, host, program):
+    """Runs one part of steps.blood. Returns whether every check in the window passed."""
     with tempfile.TemporaryDirectory() as folder:
         checks = Checks(azure, folder)
-        run = subprocess.Popen([program, half, host, folder], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        run = subprocess.Popen([program, part, host, folder], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
         try:
             for line in run.stderr:
                 if not line.startswith("ASK "):
@@ -321,11 +395,19 @@ def entities(host, program):
     return azure, click(azure, "entities", host, program)
 
 
+def flows(host, program):
+    azure = Azure(host)
+    azure.prepare_flows()
+    return azure, click(azure, "flows", host, program)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("namespace", help="such as my-test-namespace.servicebus.windows.net")
     p.add_argument("--clean", action="store_true", help="first delete the clicks-* entities of an earlier run")
+    p.add_argument("--only", choices=["messages", "entities", "flows"], help="run one of the three parts")
     args = p.parse_args()
+    parts = [f for f in (messages, entities, flows) if args.only in (None, f.__name__)]
 
     program = os.path.join(ROOT, "target", "clicks")
     subprocess.run(["blood", "build", "sb_app.clicks.main", "-o", program], cwd=ROOT, check=True)
@@ -338,8 +420,8 @@ def main():
     passed = True
     try:
         with ThreadPoolExecutor() as pool:
-            for half in [pool.submit(f, args.namespace, program) for f in (messages, entities)]:
-                done, ok = half.result()
+            for part in [pool.submit(f, args.namespace, program) for f in parts]:
+                done, ok = part.result()
                 print("\n".join(done.log), flush=True)
                 azure.passed, azure.failed, passed = azure.passed + done.passed, azure.failed + done.failed, passed and ok
     finally:

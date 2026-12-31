@@ -31,7 +31,11 @@ pub fn main() -> u8 {
                     let _ = s.pump_vault(vault_jobs, vault_results)
                     let _ = s.pump_live(jobs, results)
                 },
-                if args[0] == "messages" { .Messages } else { .Entities },
+                match args[0] {
+                    "messages" => .Messages
+                    "flows" => .Flows
+                    _ => .Entities
+                },
                 args[1],
                 args[2],
             )

@@ -1,11 +1,17 @@
 namespace sb_app.clicks
 
-// `run.py` creates the first five; the window creates and deletes the others.
+// `run.py` creates the first ten; the window creates and deletes the others.
 const READ: str = "clicks-read"
 const DEAD: str = "clicks-dead"
 const DEDUP: str = "clicks-dedup"
 const SEED: str = "clicks-seed"
 const SEED_SUB: str = "clicks-seed/Subscriptions/s1"
+const TRIAL: str = "clicks-trial"
+const FROM: str = "clicks-from"
+const TO: str = "clicks-to"
+const TODUP: str = "clicks-todup"
+const CHAIN: str = "clicks-chain"
+const CHAIN_SUB: str = "clicks-chain/Subscriptions/s1"
 const NEW: str = "clicks-new"
 const FULL: str = "clicks-full"
 const TOPIC: str = "clicks-topic"
@@ -20,20 +26,25 @@ const PANE: str = "app_root/main_body/queue_area/panes/msg_pane"
 const INSPECTOR: str = "app_root/main_body/queue_area/panes/inspector"
 const CONNECT: str = "conn_backdrop/conn_card"
 const SEND: str = "send_backdrop/send_card"
+const TRIAL_BAR: str = "app_root/main_body/queue_area/trial_bar"
+const MOVE: str = "mv_backdrop/mv_card"
+const TRACE: str = "tr_backdrop/tr_card"
 const FORM: str = "ent_backdrop/ent_card"
 const RULES: str = "rul_backdrop/rul_card"
 
-/// The halves use different entities, so that `run.py` can run them at the same time.
+/// The parts use different entities, so that `run.py` can run them at the same time.
 @derive(Copy, Eq)
-enum Half {
+enum Part {
     Messages
     Entities
+    /// Trial replays, moves and traces.
+    Flows
 }
 
 /// Returns how many checks failed.
-fn click_through(mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), half: Half, host: str, export_dir: str) -> u64 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+fn click_through(mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), part: Part, host: str, export_dir: str) -> u64 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let d = Drive { scene: ui.Scene.open<sb_app.Msg>(4096, WIDTH, HEIGHT) }
-    match half {
+    match part {
         .Messages => {
             connect(mut d, mut s, turn, host)
             read(mut d, mut s, turn)
@@ -51,6 +62,12 @@ fn click_through(mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), half
             sql_filters(mut d, mut s, turn)
             send_and_purge(mut d, mut s, turn)
             delete(mut d, mut s, turn)
+        }
+        .Flows => {
+            connect_once(mut d, mut s, turn, host)
+            trace(mut d, mut s, turn)
+            try_first(mut d, mut s, turn)
+            move_all(mut d, mut s, turn)
         }
     }
     say("WINDOW ${d.passed} ok, ${d.failed} failed")
@@ -307,6 +324,92 @@ fn replay(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     ask("topic-replayed")
 }
 
+fn trace(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
+    say("TRACE")
+    d.press(mut s, "$BAR/btn_trace_id")
+    d.type_in(mut s, "$TRACE/tr_ask/tr_id", "chain-1")
+    let start = std.time.wall_ns()
+    d.key(mut s, .Enter, ui.Mods {})
+    settle(mut s, turn)
+    let ms = (std.time.wall_ns() - start) / 1_000_000
+    let found = s.trace.found
+    let where_found = ""
+    for h in found.hits { where_found = "$where_found ${h.message.message_id} in ${h.place.label()}," }
+    d.check(found.hits.len() == 5 && found.unread.is_empty(), "finds five messages in ${s.trace.searched} lists in $ms ms:$where_found", s)
+    let in_order = true
+    for i in 1..found.hits.len() { if found.hits[i].message.enqueued_ms < found.hits[i - 1].message.enqueued_ms { in_order = false } }
+    d.check(in_order && found.hits.len() > 0 && found.hits[0].message.message_id == "chain-1" && found.hits[0].message.enqueued_ms > 0, "lists them in the order in which they arrived, the first message first", s)
+    d.click(mut s, turn, "$TRACE/tr_list/#0")
+    d.check(s.modal == .None && s.selected_entity == FROM && s.sub_queue == .Active && s.messages.len() == 70, "a click opens the queue, up to the message: ${s.messages.len()} loaded", s)
+    let at: u64 = 0
+    for m in s.messages { if m.sequence_number == s.selected_seq && m.message_id == "chain-1" { at += 1 } }
+    d.check(at == 1 && s.reveal_pending, "and selects it", s)
+    s.reveal_pending = false
+
+    d.press(mut s, "$BAR/btn_trace_id")
+    let failed: u64 = 0
+    for i in 0..s.trace.found.hits.len() { if s.trace.found.hits[i].place.sub_queue.is_dlq() { failed = i } }
+    d.click(mut s, turn, "$TRACE/tr_list/#$failed")
+    d.check(s.selected_entity == CHAIN_SUB && s.sub_queue == .DeadLetter && s.selected_seq > 0, "a failed message opens under Failed", s)
+    d.press(mut s, "$INSPECTOR/insp_actions/btn_trace")
+    d.check(s.modal == .Trace && s.trace.wanted == "chain-1" && !s.trace.is_busy(), "Trace in a message shows the same result without a new search", s)
+    d.escape(mut s)
+}
+
+fn try_first(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
+    say("TRY FIVE FIRST")
+    d.open(mut s, turn, TRIAL)
+    d.check(s.messages.len() == 12, "12 failed messages", s)
+    d.press(mut s, "$PANE/msg_scroll/#0/rh_replay")
+    d.click(mut s, turn, "rgr_backdrop/rgr_card/rgr_btns/rgr_try")
+    d.check(s.group.paused && s.trial_result() == "5 still waiting", "replays five and finds the copies: ${s.trial_result()}", s)
+    ask("work-on-trial")
+    d.click(mut s, turn, "$TRIAL_BAR/trial_check")
+    d.check(s.trial_result() == "1 failed again (StillBroken), 2 still waiting, 2 handled", "tells what became of the copies: ${s.trial_result()}", s)
+    d.click(mut s, turn, "$TRIAL_BAR/trial_go")
+    d.check(!s.group.running && !s.status_is_error, "replays the rest: ${s.status_text}", s)
+    ask("trial-done")
+}
+
+fn move_all(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
+    say("MOVE")
+    ask("remember-failed")
+    d.open(mut s, turn, FROM)
+    d.click(mut s, turn, "$QUEUE/subq_tabs/tab_dlq")
+    d.move_to(mut s, turn, TO, 230)
+    ask("moved-failed")
+    d.click(mut s, turn, "$QUEUE/subq_tabs/tab_active")
+    d.move_to(mut s, turn, TODUP, 70)
+    ask("moved-waiting")
+
+    d.open(mut s, turn, TRIAL)
+    d.click(mut s, turn, "$QUEUE/btn_refresh")
+    d.click(mut s, turn, "$QUEUE/subq_tabs/tab_dlq")
+    d.move_to(mut s, turn, TRIAL, 1)
+    ask("moved-back")
+    d.click(mut s, turn, "$QUEUE/btn_refresh")
+    d.click(mut s, turn, "$QUEUE/subq_tabs/tab_active")
+    d.move_to(mut s, turn, CHAIN, 10)
+    ask("moved-to-topic")
+    d.open(mut s, turn, CHAIN_SUB)
+    d.click(mut s, turn, "$QUEUE/subq_tabs/tab_dlq")
+    d.move_to(mut s, turn, TO, 1)
+    ask("moved-from-subscription")
+}
+
+/// Moves the open list to `target`, which must hold `count` messages.
+fn Drive.move_to(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), target: str, count: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    d.press(mut s, "$QUEUE/btn_more")
+    d.press(mut s, "$MENU/btn_move")
+    d.check(s.modal == .Move && s.moving.limit == count, "says how many it would move: ${s.moving.limit}", s)
+    d.type_in(mut s, "$MOVE/mv_name", target)
+    d.press(mut s, "$MOVE/mv_list/$target")
+    let start = std.time.wall_ns()
+    d.click(mut s, turn, "$MOVE/mv_btns/mv_go")
+    let ms = (std.time.wall_ns() - start) / 1_000_000
+    d.check(!s.moving.running && !s.status_is_error && s.status_text.starts_with("Moved $count "), "${s.status_text} in $ms ms", s)
+}
+
 fn create(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
     say("CREATE")
     d.new_entity(mut s, NEW)
@@ -534,7 +637,7 @@ fn delete(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     }
 }
 
-/// With a connection string when there is one, as the other half signs in.
+/// With a connection string when there is one, as the first part signs in.
 fn connect_once(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), host: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
     say("CONNECT WITHOUT SAVING")
     let secret = std.sys.Env.var("BUSMENDER_CONNECTION_STRING") ?? ""
