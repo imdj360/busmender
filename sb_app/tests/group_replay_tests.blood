@@ -273,7 +273,7 @@ test "the type that the user chose stays, and the dialog shows the fields" {
     let s = replayable_state("orders")
     send_msg(mut s, .ReplayGroup { reason: "Common" })
     let card = ui.Id.root().child("root").child("rgr_backdrop").child("rgr_card")
-    assert shows(s, card.child("rgp_closed").child("rgp_open")) && !shows(s, card.child("rgp"))
+    assert shows(s, card.child("rgr_changes").child("rgp_open")) && !shows(s, card.child("rgp"))
     group_prop(mut s, .Open)
     group_prop(mut s, .NextKind)
     group_prop(mut s, .Name { text: "n" })
@@ -296,5 +296,71 @@ test "the sample data replays a group with a changed property" {
     assert s.messages.len() < before
     let changed = false
     for b in s.mem_store.buckets { for m in b.active { if m.props.any({ p => p.key == "fixed" && p.value == "yes" }) { changed = true } } }
+    assert changed
+}
+
+fn group_body(mut s: AppState, move act: GroupBodyAct) { send_msg(mut s, .GroupBody { act }) }
+
+/// The bodies of messages 2, 3 and 5, which have the reason "Common".
+fn with_bodies(two: str, three: str, five: str) -> AppState {
+    let s = replayable_state("orders")
+    s.messages[1].body = two.clone()
+    s.messages[2].body = three.clone()
+    s.messages[4].body = five.clone()
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    s
+}
+
+test "a field changes in every body of a group, after a look at the first one" {
+    let s = with_bodies("{\"n\":1,\"s\":\"Nw\"}", "{\"n\":2, \"s\":\"Nw\"}", "{\"s\":\"New\"}")
+    let card = ui.Id.root().child("root").child("rgr_backdrop").child("rgr_card")
+    group_body(mut s, .Open)
+    group_body(mut s, .Name { text: "s" })
+    assert s.group.body.typed.kind == .Text && !shows(s, card.child("rgb").child("rgb_diff"))
+    group_body(mut s, .Value { text: "New" })
+    assert shows(s, card.child("rgb").child("rgb_diff")) && s.group.body.plan.first_seq == 2
+    assert s.group.body.plan.notes() == ["s is now \"Nw\" in 2, \"New\" in 1."] && s.group_size() == 3
+    send_msg(mut s, .ConfirmReplayGroup)
+    let w = s.take_write()
+    assert w.items.map({ i => (i.body ?? "").clone() }) == ["{\"n\":1,\"s\":\"New\"}", "{\"n\":2, \"s\":\"New\"}", "{\"s\":\"New\"}"]
+}
+
+test "messages without the field stay, and the type follows the messages" {
+    let s = with_bodies("{\"n\":1}", "text", "{\"n\":3}")
+    group_body(mut s, .Open)
+    group_body(mut s, .Name { text: "n" })
+    assert s.group.body.typed.kind == .Number && s.group.body.error.is_empty()
+    send_msg(mut s, .ConfirmReplayGroup)
+    assert s.modal == .ReplayGroup && s.group.body.error.contains("not a number")
+    group_body(mut s, .Value { text: "7" })
+    assert s.group_size() == 2 && s.group.body.plan.skipped == [3]
+    send_msg(mut s, .ConfirmReplayGroup)
+    let w = s.take_write()
+    assert seqs_of(w) == [2, 5] && w.items[1].body == .Some("{\"n\":7}") && s.group.copy_ids == ["msg-2", "msg-5"]
+}
+
+test "a field that no message has cannot be changed" {
+    let s = with_bodies("{}", "{}", "{}")
+    group_body(mut s, .Open)
+    group_body(mut s, .Name { text: "gone" })
+    group_body(mut s, .Value { text: "x" })
+    send_msg(mut s, .ConfirmReplayGroup)
+    assert s.modal == .ReplayGroup && s.group.body.error == "None of these messages can be changed" && s.group.items.len() == 3
+    group_body(mut s, .Close)
+    send_msg(mut s, .ConfirmReplayGroup)
+    assert s.take_write().items.all({ i => i.body is .None })
+}
+
+test "the sample data replays a group with a changed body" {
+    let s = demo_window()
+    send_msg(mut s, .ToggleReadOnly)
+    let reason = s.messages[0].dead_letter_reason.clone()
+    send_msg(mut s, .ReplayGroup { reason })
+    group_body(mut s, .Open)
+    group_body(mut s, .Name { text: "currency" })
+    group_body(mut s, .Value { text: "USD" })
+    send_msg(mut s, .ConfirmReplayGroup)
+    let changed = false
+    for b in s.mem_store.buckets { for m in b.active { if m.body.contains("\"USD\"") && m.body.contains("1299.00") { changed = true } } }
     assert changed
 }

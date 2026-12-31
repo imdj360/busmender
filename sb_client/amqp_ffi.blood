@@ -139,6 +139,8 @@ shareable extern service AmqpNative {
         seqs: [u64],
         new_ids: std.ffi.CStr,
         props: [u8],
+        bodies: [u8],
+        body_lens: [u64],
         timeout_ms: u32,
         mut results: [u8],
         mut err_buf: [u8],
@@ -494,6 +496,9 @@ pub fn amqp_replay_dlq(
     }
 }
 
+/// In place of a length, for a message that keeps its body.
+const KEEP_BODY: u64 = 18_446_744_073_709_551_615
+
 /// Replays several dead letters of `entity_path` to `target_path` over one connection. A failure
 /// to connect is reported as a batch that stopped before its first message.
 pub fn amqp_replay_many(
@@ -513,9 +518,13 @@ pub fn amqp_replay_many(
     let results: Vec<u8> = Vec.filled(items.len(), 0u8)
     let seqs: Vec<u64> = []
     let new_ids = ""
+    let bodies = std.bytes.Bytes.new()
+    let body_lens: Vec<u64> = []
     for item in items {
         seqs.push(item.seq)
         new_ids = "$new_ids${item.new_id}\n"
+        if item.body is .Some(text) { bodies.push_str(text) }
+        body_lens.push(if item.body is .Some(text) { text.len() } else { KEEP_BODY })
     }
     let props = std.bytes.of_str(sb_core.change_to_wire(change.draft("")))
 
@@ -529,7 +538,7 @@ pub fn amqp_replay_many(
         AmqpNative.replay_many(
             c_host, cfg.port, use_tls, c_sas, c_ent,
             c_target, c_target_sas,
-            seqs.view_of(), c_ids, props.view_of(), timeout_ms,
+            seqs.view_of(), c_ids, props.view_of(), bodies.view_of(), body_lens.view_of(), timeout_ms,
             mut results.items.slice_mut(0, results.len()),
             mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
         )

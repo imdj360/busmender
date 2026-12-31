@@ -1,0 +1,257 @@
+namespace sb_core
+
+/// A field of a JSON body that gets another value.
+pub struct BodyEdit {
+    /// As the user wrote it, such as `customer.city`.
+    name: str
+    path: Vec<PathStep>
+    /// The new value as JSON.
+    literal: str
+}
+
+/// Longest value that is shown in full.
+const SHOWN_VALUE: u64 = 60
+
+/// Reads the field and its new value, or says why it cannot be used.
+pub fn body_edit(p: DraftProp) -> BodyEdit fails { SbError } {
+    let name = p.name.trim()
+    if name.is_empty() { fail SbError.InvalidProperty { reason: "the field has no name" } }
+    let path = json_path(name)
+    if path.is_empty() { fail SbError.InvalidProperty { reason: "$name is not a field. Write it like status, customer.city or items[0].sku" } }
+    let value = p.value.trim()
+    let literal = match p.kind {
+        .Text => std.json.encode(p.value)
+        .Number => {
+            if parse_decimal(value) is .None { fail SbError.InvalidProperty { reason: "the value of $name, $value, is not a number" } }
+            value
+        }
+        .Bool => {
+            let lower = std.text.ascii_lower_str(value)
+            if lower != "true" && lower != "false" { fail SbError.InvalidProperty { reason: "$name must be true or false" } }
+            lower
+        }
+    }
+    BodyEdit { name, path, literal }
+}
+
+/// Reads `status=New`, `total:number=5` or `customer.vip:bool=true`, and checks it.
+pub fn parse_body_field(text: str) -> DraftProp fails { SbError } {
+    let p = split_prop(text, "field")?
+    let _ = body_edit(p)?
+    p
+}
+
+/// `with status = "New" in the body`, or nothing.
+pub fn body_edits_text(edits: Vec<BodyEdit>) -> str {
+    if edits.is_empty() { return "" }
+    "with ${std.text.join(edits.map({ e => "${e.name} = ${shortened(e.literal)}" }), ", ")} in the body"
+}
+
+pub struct ChangedBody {
+    body: str
+    /// For each field that has another value now, what was there and what is.
+    lines: Vec<(str, str)> = []
+    /// What each field held, as JSON.
+    held: Vec<str> = []
+    /// Why the body cannot be changed; empty when it can.
+    why: str = ""
+}
+
+/// Changes only the characters of the values, so that long numbers and the formatting stay.
+pub fn change_body(m: ServiceBusMessage, edits: Vec<BodyEdit>) -> ChangedBody {
+    let out = ChangedBody { body: m.body.clone() }
+    let doc = std.json.Doc.new()
+    if !parse_body(m, mut doc) { return ChangedBody { body: "", why: "its body is not JSON" } }
+    for e in edits {
+        let (from, to) = match find_value(out.body, e.path) {
+            .At { from, to } => (from, to)
+            .Missing => return ChangedBody { body: "", why: "it has no field ${e.name}" }
+            .Twice => return ChangedBody { body: "", why: "it has ${e.name} twice" }
+            .Nested => return ChangedBody { body: "", why: "${e.name} holds more than one value" }
+        }
+        let old = out.body[from..to].clone()
+        out.held.push(old.clone())
+        if old == e.literal { continue }
+        let key = std.json.encode(e.name)
+        out.lines.push(("$key: ${shortened(old)}", "$key: ${shortened(e.literal)}"))
+        out.body = "${out.body[0..from]}${e.literal}${out.body[to..]}"
+    }
+    out
+}
+
+priv fn shortened(value: str) -> str {
+    if value.len() <= SHOWN_VALUE { return value.clone() }
+    "${value[0..value.floor_char_boundary(SHOWN_VALUE)]}…"
+}
+
+@derive(Copy, Eq)
+enum ValuePlace {
+    At { from: u64, to: u64 }
+    Missing
+    /// JSON does not say which of the two counts.
+    Twice
+    /// An object or an array.
+    Nested
+}
+
+/// Where the value at `path` is in `text`, which has to be valid JSON.
+priv fn find_value(text: str, path: Vec<PathStep>) -> ValuePlace {
+    let at = after_space(text, 0)
+    for step in path {
+        let found: Option<u64> = .None
+        let i = at + 1
+        let place: u64 = 0
+        if text.byte(at) != (match step { .Key { .. } => '{', .Index { .. } => '[' }) { return .Missing }
+        loop {
+            i = after_space(text, i)
+            let c = text.byte(i)
+            if c == '}' || c == ']' { break }
+            if c == ',' {
+                i += 1
+                continue
+            }
+            let wanted = match step {
+                .Key { name } => {
+                    let end = after_value(text, i)
+                    let same = is_key(text[i..end].clone(), name)
+                    // Past the colon.
+                    i = after_space(text, after_space(text, end) + 1)
+                    same
+                }
+                .Index { at: n } => place == n
+            }
+            if wanted {
+                if found is .Some(_) { return .Twice }
+                found = .Some(i)
+            }
+            place += 1
+            i = after_value(text, i)
+        }
+        let .Some(next) = found else { return .Missing }
+        at = next
+    }
+    if text.byte(at) == '{' || text.byte(at) == '[' { return .Nested }
+    .At { from: at, to: after_value(text, at) }
+}
+
+/// Whether `quoted`, a string as it is written in JSON, stands for `name`.
+priv fn is_key(quoted: str, name: str) -> bool {
+    if !quoted.contains("\\") { return quoted[1..quoted.len() - 1] == name }
+    let read: Option<str> = try std.json.decode<str>(quoted)
+    read is .Some(key) && key == name
+}
+
+priv fn after_space(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\n' || text.byte(i) == '\r' || text.byte(i) == '\t') { i += 1 }
+    i
+}
+
+/// Where the value that starts at `from` ends.
+priv fn after_value(text: str, from: u64) -> u64 {
+    let i = from
+    let depth: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '"' {
+            i += 1
+            while i < text.len() && text.byte(i) != '"' { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+            i += 1
+            if depth == 0 { return i }
+            continue
+        }
+        if c == '{' || c == '[' {
+            depth += 1
+        } else if c == '}' || c == ']' {
+            if depth <= 1 { return if depth == 0 { i } else { i + 1 } }
+            depth -= 1
+        } else if depth == 0 && (c == ',' || c == ':' || c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+            return i
+        }
+        i += 1
+    }
+    i
+}
+
+/// What a change of the body does to the messages of a group.
+pub struct BodyPlan {
+    edits: Vec<BodyEdit> = []
+    changed: u64 = 0
+    /// Messages that cannot be changed, so they are not replayed.
+    skipped: Vec<u64> = []
+    reasons: Vec<str> = []
+    /// For each edit, the values that are there now and how many messages have them.
+    held: Vec<Vec<(str, u64)>> = []
+    /// The first message that changes, and how.
+    first_seq: u64 = 0
+    lines: Vec<(str, str)> = []
+}
+
+pub fn BodyPlan.start(edits: Vec<BodyEdit>) -> BodyPlan {
+    let held: Vec<Vec<(str, u64)>> = []
+    for _ in edits { held.push([]) }
+    BodyPlan { edits: edits.clone(), held }
+}
+
+pub fn BodyPlan.is_empty(p: BodyPlan) -> bool { p.edits.is_empty() }
+
+pub fn BodyPlan.text(p: BodyPlan) -> str { body_edits_text(p.edits) }
+
+/// The type of the value that the first field has in most messages, as far as it can be sent.
+pub fn BodyPlan.common_kind(p: BodyPlan) -> PropKind {
+    if p.held.is_empty() || p.held[0].is_empty() { return .Text }
+    let most = p.held[0][0].clone()
+    for h in p.held[0] { if h.1 > most.1 { most = h.clone() } }
+    let c = most.0.byte(0)
+    if c == 't' || c == 'f' { .Bool } else if c == '-' || std.text.is_ascii_digit(c) { .Number } else { .Text }
+}
+
+/// The new body of `m`, or nothing when it cannot be changed.
+pub fn BodyPlan.take(mut p: BodyPlan, m: ServiceBusMessage) -> Option<str> {
+    let c = change_body(m, p.edits)
+    if !c.why.is_empty() {
+        p.skipped.push(m.sequence_number)
+        p.reasons.push(c.why.clone())
+        return .None
+    }
+    p.changed += 1
+    for i in 0..c.held.len() {
+        let known = false
+        for h in mut p.held[i] {
+            if h.0 != c.held[i] { continue }
+            h.1 += 1
+            known = true
+        }
+        if !known { p.held[i].push((c.held[i].clone(), 1u64)) }
+    }
+    if p.lines.is_empty() && !c.lines.is_empty() {
+        p.first_seq = m.sequence_number
+        p.lines = c.lines.clone()
+    }
+    .Some(c.body)
+}
+
+/// Different values that are told; more of them say little.
+const TOLD_VALUES: u64 = 4
+const TOLD_SKIPPED: u64 = 3
+
+/// What the user should know before the messages are sent.
+pub fn BodyPlan.notes(p: BodyPlan) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..p.edits.len() {
+        let values = p.held[i].clone()
+        if values.is_empty() { continue }
+        values.sort_by { a, b => b.1.cmp(a.1) }
+        let parts: Vec<str> = []
+        for k in 0..std.num.min(values.len(), TOLD_VALUES) { parts.push("${shortened(values[k].0)} in ${values[k].1}") }
+        if values.len() > TOLD_VALUES { parts.push("and ${values.len() - TOLD_VALUES} other values") }
+        out.push("${p.edits[i].name} is now ${std.text.join(parts, ", ")}.")
+    }
+    if !p.skipped.is_empty() {
+        let who: Vec<str> = []
+        for k in 0..std.num.min(p.skipped.len(), TOLD_SKIPPED) { who.push("#${p.skipped[k]} (${p.reasons[k]})") }
+        let more = if p.skipped.len() > TOLD_SKIPPED { " and ${p.skipped.len() - TOLD_SKIPPED} more" } else { "" }
+        out.push("${if p.skipped.len() == 1 { "1 message stays where it is" } else { "${p.skipped.len()} messages stay where they are" }}: ${std.text.join(who, ", ")}$more.")
+    }
+    out
+}

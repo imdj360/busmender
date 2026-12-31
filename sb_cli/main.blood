@@ -78,6 +78,9 @@ const HELP: str = """
       --property <name=value>
                            replay: set a custom property on every copy. Can be given again.
                            Text, or 'name:number=5' or 'name:bool=true'
+      --body-field <field=value>
+                           replay: change a field in the JSON body of every copy, such as
+                           status=New, total:number=5 or customer.city=Gent. Can be given again
       --remove-property <name>
                            replay: leave a custom property out of every copy. Can be given again
       --active             purge: the active messages instead, but none that arrives later

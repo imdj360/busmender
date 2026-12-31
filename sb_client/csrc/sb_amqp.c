@@ -1333,11 +1333,16 @@ static int sb_prepare_copy(pn_message_t *msg, const sb_override *ovr, bool keep_
     if (sb_props_clear_subject(ovr->props, ovr->props_len)) pn_message_set_subject(msg, NULL);
     if (ovr->subject && ovr->subject[0]) pn_message_set_subject(msg, ovr->subject);
     if (ovr->keep_body) return 0;
-    pn_message_set_inferred(msg, true);
-    pn_data_clear(pn_message_body(msg));
+    pn_data_t *body = pn_message_body(msg);
+    pn_data_rewind(body);
+    // Java programs send text as an AMQP value, and may read nothing else.
+    bool is_value = pn_data_next(body) && pn_data_type(body) == PN_STRING;
+    pn_message_set_inferred(msg, !is_value);
+    pn_data_clear(body);
     // A decoded message has room for its original body only.
-    pn_data_set_decode_limits(pn_message_body(msg), 0, 0);
-    return pn_data_put_binary(pn_message_body(msg), pn_bytes(ovr->body_len, ovr->body ? ovr->body : ""));
+    pn_data_set_decode_limits(body, 0, 0);
+    pn_bytes_t bytes = pn_bytes(ovr->body_len, ovr->body ? ovr->body : "");
+    return is_value ? pn_data_put_string(body, bytes) : pn_data_put_binary(body, bytes);
 }
 
 // Every scanned message stays locked until the replay ends, so the scan must not cover a whole
@@ -2465,11 +2470,12 @@ int32_t sb_amqp_replay_many(
     const char *host, uint16_t port, int32_t use_tls, const char *sas_token,
     const char *entity_path, const char *target_path, const char *target_sas_token,
     const uint64_t *seqs, size_t count, const char *new_ids,
-    const char *props, size_t props_len, uint32_t timeout_ms,
+    const char *props, size_t props_len,
+    const char *bodies, size_t bodies_len, const uint64_t *body_lens, size_t body_lens_len, uint32_t timeout_ms,
     uint8_t *results, size_t results_cap,
     uint8_t *err_buf, size_t err_cap, uint32_t *err_len
 ) {
-    if (!host || !entity_path || !target_path || !seqs || !new_ids || !results || count == 0 || results_cap < count || !err_buf || !err_len) {
+    if (!host || !entity_path || !target_path || !seqs || !new_ids || !results || count == 0 || results_cap < count || !body_lens || body_lens_len != count || !err_buf || !err_len) {
         return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_replay_many");
     }
     sb_replay_item *items = (sb_replay_item *)calloc(count, sizeof(*items));
@@ -2479,11 +2485,18 @@ int32_t sb_amqp_replay_many(
     int rc = -1;
     if (items && changes && ids) {
         char *line = ids;
+        size_t body_at = 0;
         for (size_t i = 0; i < count; i++) {
             char *end = line + strcspn(line, "\n");
             char *next = *end ? end + 1 : end;
             *end = '\0';
             changes[i] = (sb_override){ .message_id = line, .props = props, .props_len = props_len, .keep_body = true };
+            if (body_lens[i] != UINT64_MAX && body_lens[i] <= bodies_len - body_at) {
+                changes[i].keep_body = false;
+                changes[i].body = bodies + body_at;
+                changes[i].body_len = (size_t)body_lens[i];
+                body_at += (size_t)body_lens[i];
+            }
             items[i] = (sb_replay_item){ .seq = seqs[i], .change = &changes[i] };
             line = next;
         }

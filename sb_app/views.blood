@@ -316,7 +316,7 @@ priv fn draw_replay_group_modal(s: AppState, mut v: ui.View<Msg>) needs { Look }
     let title_st = text_style(mut v, col_text(), font_bold(15.0))
     let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
     let warn_st = text_style(mut v, col_alert(), font_regular(12.0))
-    let count = s.group.items.len()
+    let count = s.group_size()
     let what = if count == 1 { "1 dead letter" } else { "$count dead letters" }
     let notes = s.group_notes()
 
@@ -333,7 +333,14 @@ priv fn draw_replay_group_modal(s: AppState, mut v: ui.View<Msg>) needs { Look }
                     }
                 }
             }
-            draw_group_prop(s.group.typed, mut v)
+            if !s.group.typed.open || !s.group.body.open {
+                v.row("rgr_changes", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    if !s.group.typed.open { v.button_styled("rgp_open", "Change a Property…", small_button_style(mut v, true), .GroupProp { act: .Open }) }
+                    if !s.group.body.open { v.button_styled("rgb_open", "Change a Body Field…", small_button_style(mut v, true), .GroupBody { act: .Open }) }
+                }
+            }
+            if s.group.typed.open { draw_group_prop(s.group.typed, mut v) }
+            if s.group.body.open { draw_group_body(s.group.body, mut v) }
             v.text("rgr_note", "Each copy is confirmed before its original is removed. A message that is refused is skipped and stays here. If it is unclear whether a copy arrived, the replay stops.", sub_st)
             v.row("rgr_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.spacer("rgr_sp", .Fill, .Hug)
@@ -579,12 +586,41 @@ priv fn kind_words(kind: sb_core.PropKind) -> (str, str) {
     }
 }
 
+/// The field that changes in every body of a group, and what that does to the first message.
+priv fn draw_group_body(b: GroupBody, mut v: ui.View<Msg>) needs { Look } {
+    let (kind, hint) = kind_words(b.typed.kind)
+    let field = ui.Sizing.fixed(PROP_ROW_H)
+    let note_st = text_style(mut v, col_text_muted(), font_regular(12.0))
+    v.col("rgb", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("rgb_head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("rgb_label", "In every JSON body", text_style(mut v, col_text_secondary(), font_medium(11.5)))
+            v.spacer("rgb_sp", .Fill, .Hug)
+            v.button_styled("rgb_close", "✕", small_button_style(mut v, true), .GroupBody { act: .Close })
+        }
+        v.row("rgb_fields", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.field("rgb_name", "status or customer.city", b.typed.name, ui.FieldSpec { w: .Fill, h: field, style: input_style(mut v, b.typed.name) }, { move text => Msg.GroupBody { act: .Name { text } } })
+            v.row("rgb_kind_box", ui.Box { w: ui.Sizing.fixed(76.0), h: .Hug, justify: .Center }) { mut v =>
+                v.button_styled("rgb_kind", kind, small_button_style(mut v, true), .GroupBody { act: .NextKind })
+            }
+            v.field("rgb_value", hint, b.typed.value, ui.FieldSpec { w: .Fill, h: field, style: input_style(mut v, b.typed.value) }, { move text => Msg.GroupBody { act: .Value { text } } })
+        }
+        if !b.error.is_empty() { v.text("rgb_error", b.error, text_style(mut v, col_red(), font_regular(12.0))) }
+        let notes = b.plan.notes()
+        for i in 0..notes.len() { v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("rgb_note", notes[i], note_st) } }
+        if !b.typed.value.is_empty() && !b.plan.lines.is_empty() {
+            let code_st = v.style(ui.Style { bg: .Some(col_code_bg()), border: .Some(col_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(8.0) })
+            let (before, after) = b.plan.lines[0]
+            v.text("rgb_first", "First, in message #${b.plan.first_seq}:", note_st)
+            v.col("rgb_diff", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: code_st }) { mut v =>
+                v.text("rgb_before", "- $before", text_style(mut v, col_red(), font_mono(11.5)))
+                v.text("rgb_after", "+ $after", text_style(mut v, col_accent(), font_mono(11.5)))
+            }
+        }
+    }
+}
+
 /// The property that changes on every copy of a group.
 priv fn draw_group_prop(p: GroupProp, mut v: ui.View<Msg>) needs { Look } {
-    if !p.open {
-        v.row("rgp_closed", ui.Box { w: .Fill, h: .Hug }) { mut v => v.button_styled("rgp_open", "Change a Property…", small_button_style(mut v, true), .GroupProp { act: .Open }) }
-        return
-    }
     let (kind, hint) = kind_words(p.prop.kind)
     let field = ui.Sizing.fixed(PROP_ROW_H)
     v.col("rgp", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>

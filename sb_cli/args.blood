@@ -41,7 +41,7 @@ pub enum Command {
     /// Looks for a correlation ID or message ID among the first `max` messages of every list.
     Trace { id: str, max: u32 }
     /// Without `confirmed`, only tells what it would do. `first` limits how many; 0 is no limit.
-    Replay { entity: str, pick: Pick, first: u64, change: sb_core.PropChange = sb_core.PropChange {}, confirmed: bool }
+    Replay { entity: str, pick: Pick, first: u64, change: sb_core.PropChange = sb_core.PropChange {}, body: Vec<sb_core.DraftProp> = [], confirmed: bool }
     /// Deletes only the messages in `seqs`, or all when it is empty. Without `confirmed`, only tells
     /// what it would do.
     Purge { entity: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>, confirmed: bool }
@@ -150,6 +150,11 @@ pub fn Command.changes(c: Command) -> bool {
     }
 }
 
+/// A field of the body to change, which was checked.
+fn body_field(text: str) -> sb_core.DraftProp fails { UsageError } {
+    sb_core.parse_body_field(text) catch { e => fail UsageError { detail: sb_core.error_text(e) } }
+}
+
 pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let words: Vec<str> = []
     // Options that only some commands take.
@@ -174,6 +179,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let template = ""
     let draft = sb_core.MessageDraft {}
     let removed: Vec<str> = []
+    let body_fields: Vec<sb_core.DraftProp> = []
     let at: Option<str> = .None
     let destinations: Vec<Destination> = []
     let filter_name = ""
@@ -294,6 +300,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
                 let typed = value_of(args, a, inline, mut i)?
                 draft.props.push(sb_core.parse_prop(typed) catch { e => fail UsageError { detail: "--property: ${sb_core.error_text(e)}" } })
             }
+            "--body-field" => { body_fields.push(body_field(value_of(args, a, inline, mut i)?)?) }
             "--remove-property" => { removed.push(value_of(args, a, inline, mut i)?) }
             _ => fail UsageError { detail: "unknown option '$a'" }
         }
@@ -346,11 +353,11 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
         }
         "replay" => {
             max_words = 2
-            for o in ["--seq", "--reason", "--all", "--first", "--yes", "--property", "--remove-property"] { options.push(o.clone()) }
+            for o in ["--seq", "--reason", "--all", "--first", "--yes", "--property", "--remove-property", "--body-field"] { options.push(o.clone()) }
             if picks.len() != 1 { fail UsageError { detail: "choose the dead letters to replay with one of --seq, --reason and --all" } }
             if first > 0 && picks[0] is .Sequences { .. } { fail UsageError { detail: "--first goes with --reason or --all" } }
             let change = sb_core.prop_change(draft.props, removed) catch { e => fail UsageError { detail: sb_core.error_text(e) } }
-            Command.Replay { entity, pick: picks[0].clone(), first, change, confirmed }
+            Command.Replay { entity, pick: picks[0].clone(), first, change, body: body_fields, confirmed }
         }
         "purge" => {
             max_words = 2
@@ -619,7 +626,7 @@ pub fn with_entity(command: Command, fallback: str) -> Command fails { UsageErro
         .Peek { entity, sub_queue, from_seq, max, filter } => {
             .Peek { entity: entity_or(entity, fallback)?, sub_queue, from_seq, max, filter: filter.clone() }
         }
-        .Replay { entity, pick, first, change, confirmed } => .Replay { entity: entity_or(entity, fallback)?, pick: pick.clone(), first, change: change.clone(), confirmed }
+        .Replay { entity, pick, first, change, body, confirmed } => .Replay { entity: entity_or(entity, fallback)?, pick: pick.clone(), first, change: change.clone(), body: body.clone(), confirmed }
         .Purge { entity, sub_queue, seqs, confirmed } => .Purge { entity: entity_or(entity, fallback)?, sub_queue, seqs: seqs.clone(), confirmed }
         .Move { entity, sub_queue, target, confirmed } => .Move { entity: entity_or(entity, fallback)?, sub_queue, target: target.clone(), confirmed }
         .Import { entity, file, new_ids, confirmed } => .Import { entity: entity_or(entity, fallback)?, file: file.clone(), new_ids, confirmed }

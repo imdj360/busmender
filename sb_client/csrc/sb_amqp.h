@@ -179,7 +179,8 @@ enum {
 
 // Replays the dead letters `seqs` one after another. `new_ids` holds one line for each: the message
 // ID of its copy, or nothing to keep the original's. `props` is what to change about the properties
-// of every copy, as for sb_amqp_replay_dlq. Returns 0 when every message was tried;
+// of every copy, as for sb_amqp_replay_dlq. `bodies` holds the changed bodies one after another, and
+// `body_lens` the length of each message's part, or UINT64_MAX to keep its body. Returns 0 when every message was tried;
 // err_buf then says why the first refused one was refused. Otherwise err_buf says why it stopped.
 int32_t sb_amqp_replay_many(
     const char *host,
@@ -194,6 +195,10 @@ int32_t sb_amqp_replay_many(
     const char *new_ids,
     const char *props,
     size_t props_len,
+    const char *bodies,
+    size_t bodies_len,
+    const uint64_t *body_lens,
+    size_t body_lens_len,
     uint32_t timeout_ms,
     uint8_t *results,
     size_t results_cap,

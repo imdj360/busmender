@@ -32,6 +32,28 @@ pub struct GroupProp {
     error: str = ""
 }
 
+/// What the user does with the field that changes in every body of a group.
+pub enum GroupBodyAct {
+    Open
+    Close
+    Name { text: str }
+    Value { text: str }
+    NextKind
+}
+
+/// The field of the body that the dialog for a group shows.
+@derive(std.Default)
+pub struct GroupBody {
+    open: bool = false
+    /// The field and its new value.
+    typed: sb_core.DraftProp = sb_core.DraftProp {}
+    /// The user chose the type, which otherwise follows the messages.
+    kind_chosen: bool = false
+    /// What the change does to the messages, once there is a field.
+    plan: sb_core.BodyPlan = sb_core.BodyPlan {}
+    error: str = ""
+}
+
 /// Dead letters with one reason, replayed one after another.
 @derive(std.Default)
 pub struct GroupReplay {
@@ -44,6 +66,7 @@ pub struct GroupReplay {
     new_ids: bool = false
     items: Vec<sb_core.ReplayItem> = []
     typed: GroupProp = GroupProp {}
+    body: GroupBody = GroupBody {}
     /// What to change about every copy, once the user has confirmed.
     change: sb_core.PropChange = sb_core.PropChange {}
     /// The message ID that the copy of each item has.
@@ -143,6 +166,99 @@ priv fn AppState.look_at_group_prop(mut s: AppState) {
     s.group.typed.note = effect.note()
 }
 
+fn AppState.edit_group_body(mut s: AppState, move act: GroupBodyAct) {
+    match move act {
+        .Open => { s.group.body = GroupBody { open: true } }
+        .Close => { s.group.body = GroupBody {} }
+        .Name { text } => { s.group.body.typed.name = text }
+        .Value { text } => { s.group.body.typed.value = text }
+        .NextKind => {
+            s.group.body.kind_chosen = true
+            s.group.body.typed.kind = s.group.body.typed.kind.next()
+        }
+    }
+    s.look_at_group_body()
+}
+
+/// Tries the change on every message of the group, to tell what it does.
+priv fn AppState.look_at_group_body(mut s: AppState) {
+    s.group.body.error = ""
+    s.group.body.plan = sb_core.BodyPlan {}
+    if s.group.body.typed.name.trim().is_empty() { return }
+    // The type that the field has now decides how the value is read.
+    if !s.group.body.kind_chosen {
+        let look: Option<sb_core.BodyEdit> = try sb_core.body_edit(sb_core.DraftProp { name: s.group.body.typed.name.clone() })
+        if look is .Some(e) { s.group.body.typed.kind = s.try_on_group(e).common_kind() }
+    }
+    let edit = sb_core.body_edit(s.group.body.typed) catch {
+        e => {
+            // Said once the user has typed a value or wants to start.
+            if !s.group.body.typed.value.is_empty() { s.group.body.error = sb_core.error_text(e) }
+            return
+        }
+    }
+    s.group.body.plan = s.try_on_group(edit)
+}
+
+/// What `edit` does to the messages of the group.
+priv fn AppState.try_on_group(s: AppState, edit: sb_core.BodyEdit) -> sb_core.BodyPlan {
+    let wanted: Set<u64> = Set.new<u64>()
+    for item in s.group.items { let _ = wanted.insert(item.seq) }
+    let plan = sb_core.BodyPlan.start([edit.clone()])
+    for m in s.messages { if wanted.contains(m.sequence_number) { let _ = plan.take(m) } }
+    plan
+}
+
+/// How many messages of the group would be replayed.
+pub fn AppState.group_size(s: AppState) -> u64 {
+    if s.group.body.open && !s.group.body.plan.is_empty() { s.group.body.plan.changed } else { s.group.items.len() }
+}
+
+/// Gives every copy its new body, and takes out the messages whose body cannot be changed. Returns
+/// false, and says why, when nothing can be sent.
+priv fn AppState.change_group_bodies(mut s: AppState) -> bool {
+    let edit = sb_core.body_edit(s.group.body.typed) catch {
+        e => {
+            s.group.body.error = sb_core.error_text(e)
+            return false
+        }
+    }
+    let plan = sb_core.BodyPlan.start([edit])
+    let bodies: Map<u64, str> = Map.new<u64, str>()
+    let wanted: Set<u64> = Set.new<u64>()
+    for item in s.group.items { let _ = wanted.insert(item.seq) }
+    for m in s.messages {
+        if !wanted.contains(m.sequence_number) { continue }
+        if plan.take(m) is .Some(body) { let _ = bodies.insert(m.sequence_number, body.clone()) }
+    }
+    if plan.changed == 0 {
+        s.group.body.error = "None of these messages can be changed"
+        return false
+    }
+    let items: Vec<sb_core.ReplayItem> = []
+    let copy_ids: Vec<str> = []
+    for i in 0..s.group.items.len() {
+        let item = s.group.items[i].clone()
+        let body: Option<str> = try bodies.get(item.seq)
+        if body is .None { continue }
+        item.body = body
+        items.push(item)
+        copy_ids.push(s.group.copy_ids[i].clone())
+    }
+    s.group.items = items
+    s.group.copy_ids = copy_ids
+    s.group.body.plan = plan
+    true
+}
+
+/// What changes about every copy, for the user; empty for nothing.
+fn GroupReplay.change_text(g: GroupReplay) -> str {
+    let parts: Vec<str> = []
+    if !g.change.is_empty() { parts.push(g.change.text()) }
+    if g.body.open { parts.push(g.body.plan.text()) }
+    std.text.join(parts, ", ")
+}
+
 /// Replays up to `pause_at` messages of the group in the dialog, and then waits when there are more.
 fn AppState.confirm_group(mut s: AppState, pause_at: u64) {
     let typed = s.group.typed
@@ -154,6 +270,7 @@ fn AppState.confirm_group(mut s: AppState, pause_at: u64) {
             }
         }
     }
+    if s.group.body.open && !s.change_group_bodies() { return }
     s.modal = .None
     if s.read_only {
         s.status_text = READ_ONLY_NOTE
@@ -178,7 +295,7 @@ fn AppState.go_on_with_group(mut s: AppState) {
     for i in s.group.done..s.group.pause_at {
         let item = s.group.items[i].clone()
         let error = try {
-            let _ = s.mem_store.replay_dlq(s.group.source, s.group.target, item.seq, .Some(s.group.change.draft(item.new_id)))?
+            let _ = s.mem_store.replay_dlq(s.group.source, s.group.target, item.seq, .Some(s.group.change.draft_for(item)))?
             ""
         } catch { e => sb_core.error_text(e) }
         s.group.done += 1

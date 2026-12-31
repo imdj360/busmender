@@ -141,6 +141,7 @@ pub enum Msg {
     /// Replays the first few of the group, then waits.
     TryReplayGroup
     GroupProp { act: GroupPropAct }
+    GroupBody { act: GroupBodyAct }
     /// Looks again what became of the copies of a trial.
     CheckCopies
     /// Replays what a trial left.
@@ -1108,6 +1109,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .ReplayGroup { reason } => { s.prepare_group(reason) }
         .ConfirmReplayGroup => { s.confirm_group(s.group.items.len()) }
+        .GroupBody { act } => { s.edit_group_body(move act) }
         .GroupProp { act } => { s.edit_group_prop(move act) }
         .TryReplayGroup => { s.confirm_group(TRIAL_SIZE) }
         .CheckCopies => { s.check_copies() }

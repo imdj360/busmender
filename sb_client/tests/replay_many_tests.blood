@@ -244,3 +244,19 @@ test "after a lost connection every message is accounted for" {
         assert b.copies() + b.dlq_remaining() >= 30
     }
 }
+
+test "each copy of a batch gets its own body, and others keep theirs" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        for last in 1..4u64 {
+            let b = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+            defer b.stop()
+            let items: Vec<sb_core.ReplayItem> = []
+            for seq in 1..last + 1 { items.push(sb_core.ReplayItem { seq, body: if seq == 2 { .None } else { .Some(if seq == 1 { "{\"é\":1}" } else { "{\"e\":$seq$seq}" }) } }) }
+            let r = amqp_replay_many(broker_config(b), "orders", "orders", items, sb_core.PropChange {}, "", "", 2_000u32)?
+            b.wait_idle()
+            assert r.replayed.len() == last
+            assert b.copied_message().contains(["body_hex=7b22c3a9223a317d\n", "body={\"n\":2}\n", "body={\"e\":33}\n"][last - 1])
+            assert b.copied_message().contains("property:tenant=string:acme\n")
+        }
+    }
+}

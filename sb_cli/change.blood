@@ -24,6 +24,8 @@ struct ReplayPlan {
     /// What to change about every copy, and how many messages that concerns.
     change: sb_core.PropChange = sb_core.PropChange {}
     effects: Vec<sb_core.PropEffect> = []
+    /// What to change in every body, and what that does.
+    body: sb_core.BodyPlan = sb_core.BodyPlan {}
     /// The copies get new message IDs.
     new_ids: bool = false
     /// Wanted sequence numbers that are not within reach.
@@ -34,10 +36,13 @@ struct ReplayPlan {
     more: bool = false
 }
 
-fn plan_replay(entity: str, pick: Pick, first: u64, change: sb_core.PropChange) -> ReplayPlan needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+fn plan_replay(entity: str, pick: Pick, first: u64, change: sb_core.PropChange, body: Vec<sb_core.DraftProp>) -> ReplayPlan needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let target = sb_core.send_target(entity)
     let new_ids = may_drop_repeated_ids(target)
     let plan = ReplayPlan { source: entity.clone(), target, new_ids, change: change.clone(), effects: change.effects() }
+    let edits: Vec<sb_core.BodyEdit> = []
+    for f in body { edits.push(sb_core.body_edit(f)?) }
+    plan.body = sb_core.BodyPlan.start(edits)
     let found: Vec<u64> = []
     let looked: u64 = 0
     let from: u64 = 0
@@ -57,7 +62,13 @@ fn plan_replay(entity: str, pick: Pick, first: u64, change: sb_core.PropChange) 
                 continue
             }
             let new_id = if new_ids { sb_core.replay_message_id(entity, m, 0) } else { "" }
-            plan.items.push(sb_core.ReplayItem { seq: m.sequence_number, new_id })
+            let item = sb_core.ReplayItem { seq: m.sequence_number, new_id }
+            if !plan.body.is_empty() {
+                let changed = plan.body.take(m)
+                if changed is .None { continue }
+                if changed is .Some(text) && text != m.body { item.body = .Some(text.clone()) }
+            }
+            plan.items.push(item)
             for e in mut plan.effects { e.count(m) }
         }
         looked += msgs.len()
@@ -83,9 +94,13 @@ fn preview_replay(p: ReplayPlan, json: bool) -> Output {
     let changes: Vec<str> = []
     if !p.change.is_empty() { changes.push("Every copy would be sent ${printable(p.change.text())}.") }
     for e in p.effects { if !e.note().is_empty() { changes.push(printable(e.note())) } }
+    if !p.body.is_empty() && !p.items.is_empty() { changes.push("Every copy would be sent ${printable(p.body.text())}.") }
+    if !p.body.lines.is_empty() { changes.push("First, in #${p.body.first_seq}:") }
+    for (before, after) in p.body.lines { changes.push("  - ${printable(before)}\n  + ${printable(after)}") }
+    for n in p.body.notes() { changes.push(printable(n)) }
     if json && !p.items.is_empty() && !changes.is_empty() { note = "${lines(changes)}\n$note" }
     if json { return Output { text: result_json("wouldReplay", p.items.len(), p.missing, [], p.more || p.left > 0, ""), note } }
-    if p.items.is_empty() { return Output { text: no_match(p) } }
+    if p.items.is_empty() { return Output { text: if p.body.skipped.is_empty() { no_match(p) } else { lines(changes) } } }
     let count = if p.left == 0 { count_of(p.items.len(), .DeadLetter) } else { "the first ${p.items.len()} of ${count_of(p.items.len() + p.left, .DeadLetter)}" }
     let text = "Would replay $count from ${printable(p.source)} to ${printable(p.target)}."
     if !changes.is_empty() { text = "$text\n${lines(changes)}" }
@@ -304,7 +319,7 @@ pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
             sb_core.ServiceBusWrite.send(target, draft)?
             Output { text: if call.json { result_json("sent", 1, [], [], false, "") } else { "Sent 1 message to ${printable(target)}." }, tally: .Some(Tally { count: 1 }) }
         }
-        .Replay { entity, pick, first, change, confirmed: true } => replay_all(plan_replay(entity, pick, first, change)?, call.json)
+        .Replay { entity, pick, first, change, body, confirmed: true } => replay_all(plan_replay(entity, pick, first, change, body)?, call.json)
         .Purge { entity, sub_queue, seqs, confirmed: true } if !seqs.is_empty() => delete_chosen(entity, sub_queue, seqs, call.json)
         .Purge { entity, sub_queue: .DeadLetter, confirmed: true, .. } => {
             purge_all(entity, .DeadLetter, Limit { count: PURGE_MAX_BATCHES * PURGE_BATCH.to_u64(), more: true }, call.json)
@@ -337,7 +352,9 @@ priv fn replay_all(p: ReplayPlan, json: bool) -> Output needs { sb_core.ServiceB
         uncertain = uncertain || !r.uncertain.is_empty()
         stopped = if r.uncertain.is_empty() { r.stopped.clone() } else { "${if r.uncertain.len() == 1 { "message" } else { "messages" }} ${numbers(r.uncertain)}: ${r.stopped}" }
     }
-    let wanted = p.items.len() + p.missing.len()
+    for seq in p.body.skipped { skipped.push(seq) }
+    let wanted = p.items.len() + p.missing.len() + p.body.skipped.len()
+    if refusal.is_empty() && !p.body.skipped.is_empty() { refusal = p.body.reasons[0].clone() }
     let failed = replayed < wanted || wanted == 0
     let tally: Option<Tally> = if p.items.is_empty() {
         .None
@@ -359,7 +376,7 @@ priv fn replay_all(p: ReplayPlan, json: bool) -> Output needs { sb_core.ServiceB
         }
         return Output { text: result_json("replayed", replayed, p.missing, skipped, p.more || p.left > 0, error), failed, tally }
     }
-    if p.items.is_empty() { return Output { text: "", note: no_match(p), failed } }
+    if p.items.is_empty() { return Output { text: "", note: if p.body.skipped.is_empty() { no_match(p) } else { lines(p.body.notes().map({ n => printable(n) })) }, failed } }
     let notes: Vec<str> = []
     if !p.missing.is_empty() { notes.push(missing_text(p)) }
     if !skipped.is_empty() { notes.push("Skipped ${numbers(skipped)}: ${printable(refusal)}") }
@@ -367,6 +384,7 @@ priv fn replay_all(p: ReplayPlan, json: bool) -> Output needs { sb_core.ServiceB
     if p.left > 0 { notes.push("${p.left} more match. 'busmender reasons ${printable(p.source)}' shows whether any failed again.") }
     if p.more && !failed { notes.push("Only the first $REPLAY_REACH dead letters were looked at. Run it again for the rest.") }
     let changed = if p.change.is_empty() { "" } else { " ${printable(p.change.text())}" }
+    if !p.body.is_empty() { changed.push(" ${printable(p.body.text())}") }
     Output { text: "Replayed $replayed of ${count_of(wanted, .DeadLetter)} to ${printable(p.target)}$changed.", note: lines(notes), failed, tally }
 }
 

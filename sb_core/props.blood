@@ -26,9 +26,12 @@ pub struct DraftProp {
 }
 
 /// Reads `tenant=acme`, `amount:number=5` or `paid:bool=true`.
-pub fn parse_prop(text: str) -> DraftProp fails { SbError } {
+pub fn parse_prop(text: str) -> DraftProp fails { SbError } { checked(split_prop(text, "property")?)? }
+
+/// Like `parse_prop`, without a look at the value. `what` it is, for the user.
+fn split_prop(text: str, what: str) -> DraftProp fails { SbError } {
     let at = text.find("=") catch {
-        NotFound => fail SbError.InvalidProperty { reason: "a property looks like name=value, name:number=5 or name:bool=true" }
+        NotFound => fail SbError.InvalidProperty { reason: "a $what looks like name=value, name:number=5 or name:bool=true" }
     }
     let name = text[0..at].trim()
     let kind = PropKind.Text
@@ -38,7 +41,7 @@ pub fn parse_prop(text: str) -> DraftProp fails { SbError } {
         kind = k
         break
     }
-    checked(DraftProp { name, value: text[at + 1..].clone(), kind })?
+    DraftProp { name, value: text[at + 1..].clone(), kind }
 }
 
 /// `props` ready to send, or why they cannot be.
@@ -139,6 +142,16 @@ pub fn PropChange.text(c: PropChange) -> str {
 /// The change of one copy, whose message ID stays when `new_id` is empty.
 pub fn PropChange.draft(c: PropChange, new_id: str) -> MessageDraft {
     MessageDraft { message_id: new_id.clone(), content_type: "", keep_body: true, props: c.set.clone(), remove_props: c.remove.clone() }
+}
+
+/// The change of the copy of `item`.
+pub fn PropChange.draft_for(c: PropChange, item: ReplayItem) -> MessageDraft {
+    let d = c.draft(item.new_id)
+    if item.body is .Some(body) {
+        d.keep_body = false
+        d.body = body.clone()
+    }
+    d
 }
 
 /// How many of the messages that are replayed have a property that changes.

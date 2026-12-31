@@ -55,6 +55,24 @@ test "a replay sets a property on every copy" {
     }
 }
 
+test "a replay changes a field of every body, and leaves those without it" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 4 })
+        defer b.stop()
+        let store = store_with(4, .Off)
+        for q in mut store.buckets { for m in mut q.dlq { m.body = if m.sequence_number == 2 { "text" } else { "{\"n\":${m.sequence_number}, \"x\":1.10}" } } }
+        provide { sb_core.MemRead(store), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let asked = run_command(parse_args(["replay", "orders", "--all", "--body-field", "n:number=9"])?, true)?
+            assert asked.text.contains("Would replay 3 dead letters") && asked.text.contains("First, in #1:\n  - \"n\": 1\n  + \"n\": 9")
+            assert asked.text.contains("1 message stays where it is: #2 (its body is not JSON).")
+            let out = change("replay orders --all --body-field n:number=9 --yes")?
+            assert out.failed && out.text == "Replayed 3 of 4 dead letters to orders with n = 9 in the body."
+            assert out.note.contains("Skipped #2: its body is not JSON")
+            assert b.copied_message().contains("body={\"n\":9, \"x\":1.10}\n") && b.dlq_remaining() == 1
+        }
+    }
+}
+
 /// Cannot list the namespace, as with a key for one entity. `settings_known` is false when it may
 /// not see the settings either. Writes `False` where Azure writes `false`.
 layer PartialRead(store: sb_core.MemStore, settings_known: bool): sb_core.ServiceBusRead {
@@ -89,7 +107,7 @@ test "copies get a new ID unless the target is known to accept repeated ones" {
 
 test "one request tells whether the target accepts repeated IDs" {
     provide { PartialRead(store_with(1, .Off), true) } {
-        assert !plan_replay("orders", .All, 0, sb_core.PropChange {})?.new_ids
+        assert !plan_replay("orders", .All, 0, sb_core.PropChange {}, [])?.new_ids
     }
 }
 

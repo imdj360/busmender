@@ -251,6 +251,8 @@ pub struct ReplayItem {
     seq: u64
     /// Message ID of the copy; empty keeps the original's.
     new_id: str = ""
+    /// The whole body of the copy; nothing keeps the original's.
+    body: Option<str> = .None
 }
 
 /// How a batch of replays went. Items it does not name were not tried and are untouched.

@@ -1,0 +1,56 @@
+namespace sb_core
+
+fn json_msg(seq: u64, body: str) -> ServiceBusMessage { ServiceBusMessage { sequence_number: seq, body: body.clone() } }
+
+fn edit_of(text: str) -> BodyEdit fails { SbError } { body_edit(parse_body_field(text)?)? }
+
+/// The body after `edit`, or why it cannot be changed.
+fn after(body: str, edit: str) -> str fails { SbError } {
+    let c = change_body(json_msg(1, body), [edit_of(edit)?])
+    if c.why.is_empty() { c.body } else { c.why }
+}
+
+test "only the value changes, and every other character stays" {
+    let odd = "{ \"id\" : 12345678901234567890.10,\r\n\t\"status\":  \"Nw\" , \"note\":\"é \\u00e9 \\\"status\\\":1\",\"n\":1.0 }"
+    assert after(odd, "status=New")? == odd.replace("\"Nw\"", "\"New\"")
+    assert after(odd, "id:number=99999999999999999999")? == odd.replace("12345678901234567890.10", "99999999999999999999")
+    assert after("{\"a\":{\"status\":1,\"b\":[{\"c\":true},{\"c\":true}]},\"status\":2}", "a.b[1].c:bool=false")? == "{\"a\":{\"status\":1,\"b\":[{\"c\":true},{\"c\":false}]},\"status\":2}"
+    assert after("{\"a\":{\"status\":1},\"status\":2}", "status:number=3")? == "{\"a\":{\"status\":1},\"status\":3}"
+    assert after("[{\"x\":null}]", "[0].x=\"q\\")? == "[{\"x\":\"\\\"q\\\\\"}]"
+    assert after("{\"sta\\u0074us\":1}", "status:number=2")? == "{\"sta\\u0074us\":2}"
+    assert after("{\"a\":\"x\"}", "a=x")? == "{\"a\":\"x\"}"
+}
+
+test "a body that cannot be changed for sure is left alone, and says why" {
+    for (body, why) in [("{\"a\":1}", "it has no field status"), ("not json", "its body is not JSON"), ("{\"status\":1,\"status\":2}", "it has status twice"), ("{\"status\":{\"x\":1}}", "status holds more than one value"), ("{\"status\":[]}", "status holds more than one value"), ("", "its body is not JSON"), ("{\"Status\":1}", "it has no field status")] {
+        assert after(body, "status=New")? == why
+    }
+    let binary = ServiceBusMessage { sequence_number: 1, body: "e30=", body_format: .Binary }
+    assert change_body(binary, [edit_of("a=b")?]).why == "its body is not JSON"
+}
+
+test "a field to change is checked" {
+    for (typed, why) in [("a b..c=1", "is not a field"), ("n:number=007", "not a number"), ("n:number=x", "not a number"), ("b:bool=yes", "true or false"), ("=x", "no name")] {
+        let refused = match try edit_of(typed) {
+            .Err(e) => error_text(e)
+            .Ok(_) => ""
+        }
+        assert refused.contains(why)
+    }
+}
+
+test "several fields change in one body" {
+    let c = change_body(json_msg(1, "{\"a\":1,\"b\":\"x\"}"), [edit_of("b=yy")?, edit_of("a:number=22")?])
+    assert c.body == "{\"a\":22,\"b\":\"yy\"}" && c.lines == [("\"b\": \"x\"", "\"b\": \"yy\""), ("\"a\": 1", "\"a\": 22")]
+}
+
+test "a plan for a group says what is there now, and which messages stay" {
+    let msgs = [json_msg(1, "{\"s\":\"Nw\"}"), json_msg(2, "{\"s\":\"Nw\"}"), json_msg(3, "{\"s\":\"Open\"}"), json_msg(4, "{}"), json_msg(5, "text")]
+    let p = BodyPlan.start([edit_of("s=New")?])
+    for m in msgs { let _ = p.take(m) }
+    assert p.changed == 3 && p.skipped == [4, 5]
+    assert p.notes() == ["s is now \"Nw\" in 2, \"Open\" in 1.", "2 messages stay where they are: #4 (it has no field s), #5 (its body is not JSON)."]
+    assert p.first_seq == 1 && p.lines == [("\"s\": \"Nw\"", "\"s\": \"New\"")]
+    let same = BodyPlan.start([edit_of("s=New")?])
+    assert same.take(json_msg(1, "{\"s\":\"New\"}")) == .Some("{\"s\":\"New\"}") && same.lines.is_empty()
+}

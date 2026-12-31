@@ -38,6 +38,7 @@ struct ReplayArgs {
     first: Option<u64> = .None
     set_properties: Option<Vec<str>> = .None
     remove_properties: Option<Vec<str>> = .None
+    set_body_fields: Option<Vec<str>> = .None
     confirm: Option<bool> = .None
 }
 
@@ -201,6 +202,7 @@ priv fn change_tools(deletes: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
                 "first":{"type":"integer","minimum":1,"description":"With reason: replay only this many, to see whether they fail again before the rest"},
                 "set_properties":{"type":"array","items":{"type":"string"},"description":"Set custom properties on every copy, each as name=value for text, name:number=5 or name:bool=true"},
                 "remove_properties":{"type":"array","items":{"type":"string"},"description":"Leave these custom properties out of every copy"},
+                "set_body_fields":{"type":"array","items":{"type":"string"},"description":"Change fields that every JSON body already has, each as status=New, total:number=5 or customer.city=Gent. Messages without the field are left where they are"},
                 "confirm":{"type":"boolean","description":"Really do it (default false)"}
             },"additionalProperties":false}"#,
         )?,
@@ -318,7 +320,9 @@ priv fn change_of(call: mcp.Tool.Call, deletes: bool) -> Option<Command> fails {
                 for text in a.set_properties ?? [] { set.push(sb_core.parse_prop(text)?) }
                 sb_core.prop_change(set, a.remove_properties ?? [])?
             } catch { e => fail UsageError { detail: sb_core.error_text(e) } }
-            .Some(.Replay { entity: a.entity ?? "", pick, first: a.first ?? 0, change, confirmed: a.confirm ?? false })
+            let body: Vec<sb_core.DraftProp> = []
+            for text in a.set_body_fields ?? [] { body.push(body_field(text)?) }
+            .Some(.Replay { entity: a.entity ?? "", pick, first: a.first ?? 0, change, body, confirmed: a.confirm ?? false })
         }
         "send_message" => {
             let a = call.decode<SendArgs>() catch { e => fail bad_arguments(e) }
