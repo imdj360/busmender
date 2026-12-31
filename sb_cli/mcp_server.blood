@@ -382,7 +382,7 @@ priv fn read_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
         )?,
         read_tool(
             "peek_messages",
-            "Look at messages in a queue or subscription without locking or removing them. Bodies longer than $MCP_BODY_LIMIT bytes are cut, unless max is 1.",
+            "Look at messages in a queue or subscription without locking or removing them. Bodies longer than $MCP_BODY_LIMIT bytes are cut, unless max is 1. A MassTransit, NServiceBus or CloudEvents message also has 'framework': its type, source and, after a failure, the exception and stack trace.",
             r#"{"type":"object","properties":{
                 "entity":{"type":"string","description":"Path from list_entities, such as orders or my-topic/Subscriptions/my-sub"},
                 "dead_letter":{"type":"boolean","description":"Read dead letters instead of active messages (default false)"},

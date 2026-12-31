@@ -1,0 +1,196 @@
+namespace sb_core
+
+/// What a message of MassTransit, NServiceBus or CloudEvents says about itself. A field that the
+/// message does not give is empty.
+@derive(Eq)
+pub struct FrameworkFacts {
+    name: str
+    message_type: str = ""
+    source: str = ""
+    /// The queue where the message could not be handled.
+    failed_queue: str = ""
+    /// When it failed, or for a CloudEvent when it happened.
+    time: str = ""
+    /// Why MassTransit moved the message, when it was not an exception.
+    reason: str = ""
+    exception_type: str = ""
+    exception_message: str = ""
+    stack_trace: str = ""
+    /// It tells of a failure.
+    failed: bool = false
+}
+
+/// Longest body that is read for an envelope, as the window asks each time it draws.
+const ENVELOPE_LIMIT: u64 = 262_144
+
+/// `.None` for a message that shows no sign of these frameworks.
+pub fn ServiceBusMessage.framework_facts(m: ServiceBusMessage) -> Option<FrameworkFacts> {
+    let kind = std.text.ascii_lower_str(m.content_type.split(";")[0].trim())
+    let mt_envelope = kind == "application/vnd.masstransit+json"
+    let facts = if has_prefix(m, "mt-fault-") {
+        masstransit_facts(m, mt_envelope)
+    } else if has_prefix(m, "nservicebus.") {
+        nservicebus_facts(m)
+    } else if mt_envelope || property(m, "MT-Reason") is .Some(_) || property(m, "MT-MessageType") is .Some(_) {
+        masstransit_facts(m, mt_envelope)
+    } else if kind == "application/cloudevents+json" || !cloud_event(m, "specversion").is_empty() || !cloud_event(m, "type").is_empty() {
+        cloudevents_facts(m, kind == "application/cloudevents+json")
+    } else {
+        return .None
+    }
+    facts.failed = !facts.failed_queue.is_empty() || !facts.exception_type.is_empty() || !facts.exception_message.is_empty() || !facts.stack_trace.is_empty()
+    .Some(facts)
+}
+
+/// `prefix` is in lower case.
+priv fn has_prefix(m: ServiceBusMessage, prefix: str) -> bool {
+    m.props.any { p => std.text.ascii_lower_str(p.key).starts_with(prefix) }
+}
+
+priv fn header_value(m: ServiceBusMessage, name: str) -> str { property(m, name) ?? "" }
+
+priv fn lines_of(text: str) -> str { text.replace("\r\n", "\n") }
+
+priv fn masstransit_facts(m: ServiceBusMessage, envelope: bool) -> FrameworkFacts {
+    let f = FrameworkFacts {
+        name: "MassTransit"
+        failed_queue: address_path(header_value(m, "MT-Fault-InputAddress"))
+        time: utc_form(header_value(m, "MT-Fault-Timestamp"))
+        exception_type: header_value(m, "MT-Fault-ExceptionType")
+        exception_message: lines_of(header_value(m, "MT-Fault-Message"))
+        stack_trace: lines_of(header_value(m, "MT-Fault-StackTrace"))
+    }
+    let why = header_value(m, "MT-Reason")
+    if why != "fault" { f.reason = why }
+    if envelope { read_masstransit_envelope(m, mut f) }
+    if f.message_type.is_empty() {
+        let named = header_value(m, "MT-Fault-MessageType")
+        f.message_type = readable_type(if named.is_empty() { header_value(m, "MT-MessageType") } else { named })
+    }
+    if f.source.is_empty() { f.source = header_value(m, "MT-Source-Address") }
+    f
+}
+
+priv fn read_masstransit_envelope(m: ServiceBusMessage, mut f: FrameworkFacts) {
+    let doc = std.json.Doc.new()
+    if !parse_envelope(m, mut doc) { return }
+    let root = doc.root()
+    if root.get("messageType") is .Some(types) && types.is_array() && types.at(0) is .Some(first) {
+        f.message_type = readable_type(first.as_str() ?? "")
+    }
+    f.source = member_text(root, "sourceAddress")
+    // A `Fault<T>` event, which MassTransit publishes, holds the exception in its message.
+    let .Some(message) = root.get("message") else { return }
+    let .Some(list) = message.get("exceptions") else { return }
+    if !list.is_array() || !f.exception_type.is_empty() { return }
+    let .Some(first) = list.at(0) else { return }
+    f.exception_type = member_text(first, "exceptionType")
+    if f.exception_type.is_empty() { return }
+    f.exception_message = lines_of(member_text(first, "message"))
+    f.stack_trace = lines_of(member_text(first, "stackTrace"))
+    f.time = utc_form(member_text(message, "timestamp"))
+}
+
+priv fn nservicebus_facts(m: ServiceBusMessage) -> FrameworkFacts {
+    FrameworkFacts {
+        name: "NServiceBus"
+        message_type: readable_type(header_value(m, "NServiceBus.EnclosedMessageTypes"))
+        source: header_value(m, "NServiceBus.OriginatingEndpoint")
+        failed_queue: header_value(m, "NServiceBus.FailedQ")
+        time: utc_form(header_value(m, "NServiceBus.TimeOfFailure"))
+        exception_type: header_value(m, "NServiceBus.ExceptionInfo.ExceptionType")
+        exception_message: lines_of(header_value(m, "NServiceBus.ExceptionInfo.Message"))
+        stack_trace: lines_of(header_value(m, "NServiceBus.ExceptionInfo.StackTrace"))
+    }
+}
+
+/// The attribute as an application property, which the AMQP binding allows with either separator.
+priv fn cloud_event(m: ServiceBusMessage, attribute: str) -> str {
+    property(m, "cloudEvents_$attribute") ?? header_value(m, "cloudEvents:$attribute")
+}
+
+priv fn cloudevents_facts(m: ServiceBusMessage, envelope: bool) -> FrameworkFacts {
+    let f = FrameworkFacts {
+        name: "CloudEvents"
+        message_type: cloud_event(m, "type")
+        source: cloud_event(m, "source")
+        time: utc_form(cloud_event(m, "time"))
+    }
+    if !envelope { return f }
+    let doc = std.json.Doc.new()
+    if !parse_envelope(m, mut doc) { return f }
+    f.message_type = member_text(doc.root(), "type")
+    f.source = member_text(doc.root(), "source")
+    f.time = utc_form(member_text(doc.root(), "time"))
+    f
+}
+
+priv fn parse_envelope(m: ServiceBusMessage, mut doc: std.json.Doc) -> bool {
+    m.body.len() <= ENVELOPE_LIMIT && parse_body(m, mut doc)
+}
+
+priv fn member_text(node: std.json.DocNode, name: str) -> str {
+    let .Some(member) = node.get(name) else { return "" }
+    member.as_str() ?? ""
+}
+
+/// The first of the types, without the names of assemblies and without `urn:message:`.
+fn readable_type(types: str) -> str {
+    let first = types.split(";")[0].trim()
+    let urn = first.starts_with("urn:message:")
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    let in_assembly = false
+    let bytes = std.bytes.of_str(first.replace("urn:message:", ""))
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c == '[' || c == ']' {
+            in_assembly = false
+            if c == '[' { depth += 1 } else if depth > 0 { depth -= 1 }
+        } else if c == ',' && !in_assembly {
+            if depth == 0 { break }
+            // A comma before `[` parts two type arguments; any other one starts an assembly name.
+            if i + 1 == bytes.len() || bytes[i + 1] != '[' { in_assembly = true }
+        }
+        if !in_assembly { out.push_byte(if urn && c == ':' { '.' } else { c }) }
+    }
+    let name = out.to_str() catch { std.Malformed { .. } => first.clone() }
+    name.trim().clone()
+}
+
+/// `orders` of `sb://name.servicebus.windows.net/orders?prefetch=4`.
+priv fn address_path(address: str) -> str {
+    let parts = address.split("?")[0].split("://")
+    if parts.len() != 2 { return address.clone() }
+    let rest = parts[1].clone()
+    let slash = rest.find("/") catch { NotFound => return address.clone() }
+    let path = rest[slash + 1..rest.len()].trim()
+    if path.is_empty() { address.clone() } else { path.clone() }
+}
+
+/// Whether `time` starts like `2026-12-30T14:12:33` and is in UTC.
+pub fn is_utc_time(time: str) -> bool {
+    time.ends_with("Z") && has_shape(time, "0000-00-00T00:00:00")
+}
+
+/// Whether `text` starts like `shape`, where `0` stands for any digit.
+priv fn has_shape(text: str, shape: str) -> bool {
+    if text.len() < shape.len() { return false }
+    for i in 0..shape.len() {
+        let c = text.byte(i)
+        if shape.byte(i) == '0' {
+            if c < '0' || c > '9' { return false }
+        } else if c != shape.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// `2026-12-30T14:12:33Z` for the ways that the frameworks write a time in UTC; others stay.
+priv fn utc_form(time: str) -> str {
+    // NServiceBus writes `2026-12-30 14:12:33:123456 Z`.
+    if time.ends_with(" Z") && has_shape(time, "0000-00-00 00:00:00") { return "${time[0..10]}T${time[11..19]}Z" }
+    if time.ends_with("+00:00") && has_shape(time, "0000-00-00T00:00:00") { return time.replace("+00:00", "Z") }
+    time.clone()
+}

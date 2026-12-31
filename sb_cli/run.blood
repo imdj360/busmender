@@ -43,10 +43,10 @@ pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_co
         }
         .Peek { entity, sub_queue, from_seq, max, filter } => {
             let msgs = sb_core.peek_up_to(entity, sub_queue, from_seq, max)?
-            let shown = shorten_bodies(sb_core.filter_messages(msgs, filter), call.body_limit)
+            let shown = sb_core.filter_messages(msgs, filter)
             let next_seq: u64 = if msgs.len() < max.to_u64() { 0 } else { msgs[msgs.len() - 1].sequence_number + 1 }
             Output {
-                text: if json { sb_core.messages_to_json(shown) } else { message_table(shown, sub_queue) }
+                text: if json { sb_core.messages_to_json_cut(shown, call.body_limit) } else { message_table(shown, sub_queue) }
                 note: if next_seq == 0 { "" } else { "Stopped after ${msgs.len()} messages. Use --from $next_seq to continue." }
                 next_seq
             }
@@ -83,9 +83,8 @@ priv fn run_trace(call: Invocation, id: str, max: u32, counts_known: bool) -> Ou
     let note = ""
     for n in notes { note = if note.is_empty() { n.clone() } else { "$note\n$n" } }
     if call.json {
-        for h in mut hits { h.message = shorten_bodies([h.message.clone()], call.body_limit)[0].clone() }
     }
-    Output { text: if call.json { sb_core.hits_to_json(hits) } else { trace_table(hits) }, note, failed: !r.unread.is_empty() }
+    Output { text: if call.json { sb_core.hits_to_json_cut(hits, call.body_limit) } else { trace_table(hits) }, note, failed: !r.unread.is_empty() }
 }
 
 priv fn trace_table(hits: Vec<sb_core.TraceHit>) -> str {
@@ -97,17 +96,6 @@ priv fn trace_table(hits: Vec<sb_core.TraceHit>) -> str {
         rows.push([printable(sb_core.precise_time(m)), printable(h.place.entity), state, "${m.sequence_number}", printable(m.message_id), printable(if failed { m.dead_letter_reason } else { m.subject })])
     }
     table(rows)
-}
-
-priv fn shorten_bodies(msgs: Vec<sb_core.ServiceBusMessage>, limit: u64) -> Vec<sb_core.ServiceBusMessage> {
-    let out = msgs.clone()
-    if limit == 0 { return out }
-    for m in mut out {
-        if m.body.len() <= limit { continue }
-        let head: view str = m.body[0..m.body.floor_char_boundary(limit)]
-        m.body = "$head… [cut, ${m.body.len()} bytes in all]"
-    }
-    out
 }
 
 priv fn kind_name(kind: sb_core.EntityKind) -> str {

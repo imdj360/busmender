@@ -1,0 +1,36 @@
+namespace sb_cli
+
+fn framework_store() -> sb_core.MemStore {
+    let store = sb_core.MemStore.seeded()
+    let filler = "x"
+    for _ in 0..12u64 { filler = "$filler$filler" }
+    for b in mut store.buckets {
+        if b.entity.path != "orders" { continue }
+        for m in mut b.dlq {
+            m.content_type = "application/vnd.masstransit+json"
+            m.body = "{\"messageType\":[\"urn:message:Acme:OrderPlaced\"],\"message\":{\"exceptions\":[{\"exceptionType\":\"System.Exception\",\"stackTrace\":\"$filler\"}]}}"
+        }
+    }
+    store
+}
+
+fn peek_orders(store: sb_core.MemStore, json: bool, body_limit: u64) -> str fails { sb_core.SbError } {
+    provide { sb_core.MemRead(store) } {
+        run_command(Invocation { command: .Peek { entity: "orders", sub_queue: .DeadLetter, from_seq: 0, max: 50, filter: "" }, json, body_limit }, true)?.text.clone()
+    }
+}
+
+test "peek as JSON reads the envelope before it cuts a long body" {
+    let out = peek_orders(framework_store(), true, 100)?
+    assert out.contains("\"framework\": {")
+    assert out.contains("\"messageType\": \"Acme.OrderPlaced\"")
+    assert out.contains("\"exceptionType\": \"System.Exception\"")
+    assert out.contains("… [cut, 4096 bytes in all]\"")
+    assert !peek_orders(sb_core.MemStore.seeded(), true, 100)?.contains("\"framework\"")
+}
+
+test "the table of a peek does not change" {
+    let out = peek_orders(framework_store(), false, 0)?
+    assert !out.contains("MassTransit") && !out.contains("Acme.OrderPlaced")
+    assert out.split("\n")[0] == peek_orders(sb_core.MemStore.seeded(), false, 0)?.split("\n")[0]
+}

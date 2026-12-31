@@ -1,0 +1,74 @@
+namespace sb_app
+
+fn failed_order() -> sb_core.ServiceBusMessage {
+    sb_core.ServiceBusMessage {
+        sequence_number: 1
+        message_id: "msg-1"
+        body: "{}"
+        props: [
+            sb_core.MessageProp { key: "NServiceBus.EnclosedMessageTypes", value: "Acme.OrderPlaced, Acme" },
+            sb_core.MessageProp { key: "NServiceBus.FailedQ", value: "sales" },
+            sb_core.MessageProp { key: "NServiceBus.ExceptionInfo.ExceptionType", value: "System.TimeoutException" },
+            sb_core.MessageProp { key: "NServiceBus.ExceptionInfo.Message", value: "Too slow" },
+            sb_core.MessageProp { key: "NServiceBus.ExceptionInfo.StackTrace", value: "at A()\nat B()\nat C()\nat D()" },
+        ]
+    }
+}
+
+fn window_with(move m: sb_core.ServiceBusMessage, waiting: bool) -> AppState {
+    let s = demo_window()
+    if waiting { s.sub_queue = .Active }
+    s.selected_seq = m.sequence_number
+    s.messages = [m]
+    s
+}
+
+fn framework_id() -> ui.Id { inspector_id().child("insp_scroll").child("framework") }
+
+test "a failure that a framework wrote is shown between the reason and the body" {
+    let s = window_with(failed_order(), false)
+    let scene = demo_scene(s)
+    let scroll = inspector_id().child("insp_scroll")
+    let .Some(why) = scene.rect_of(scroll.child("failure")) else { assert false; return }
+    let .Some(block) = scene.rect_of(framework_id()) else { assert false; return }
+    let .Some(body) = scene.rect_of(scroll.child("body")) else { assert false; return }
+    assert block.y >= why.bottom() && body.y >= block.bottom()
+    let .Some(trace) = scene.rect_of(framework_id().child("fw_stack_box").child("fw_stack")) else { assert false; return }
+    let .Some(queue) = scene.rect_of(framework_id().child("fw_queue").child("fw_value")) else { assert false; return }
+    assert trace.h >= 3.0 * queue.h
+}
+
+test "a waiting message shows the block above its body, a failed one only on the Failure tab" {
+    let s = window_with(failed_order(), true)
+    assert s.shown_tab() == .Body
+    let scene = demo_scene(s)
+    let .Some(block) = scene.rect_of(framework_id()) else { assert false; return }
+    let .Some(body) = scene.rect_of(inspector_id().child("insp_scroll").child("body")) else { assert false; return }
+    assert body.y >= block.bottom()
+    let failed = window_with(failed_order(), false)
+    send_msg(mut failed, .SetInspectorTab { tab: .Body })
+    assert demo_scene(failed).rect_of(framework_id()) is .None
+    send_msg(mut s, .SetInspectorTab { tab: .Properties })
+    assert demo_scene(s).rect_of(framework_id()) is .None
+}
+
+test "an ordinary message has no framework block" {
+    assert demo_scene(demo_window()).rect_of(framework_id()) is .None
+}
+
+test "the exception and the stack trace can be copied, and the message stays as it is" {
+    let s = window_with(failed_order(), false)
+    assert s.copied(framework_id().child("fw_error").child("copy_exception")) == "System.TimeoutException\nToo slow"
+    assert s.copied(framework_id().child("fw_stack_box").child("copy_stack")) == "at A()\nat B()\nat C()\nat D()"
+    assert s.status_text == "Copied the stack trace"
+    assert s.messages[0] == failed_order()
+}
+
+test "a message that only says its type shows no exception or stack trace" {
+    let m = sb_core.ServiceBusMessage { sequence_number: 1, body: "{}", props: [sb_core.MessageProp { key: "cloudEvents:type", value: "com.acme.paid" }] }
+    let scene = demo_scene(window_with(m, true))
+    assert scene.rect_of(framework_id().child("fw_type")) is .Some(_)
+    assert scene.rect_of(framework_id().child("fw_error")) is .None
+    assert scene.rect_of(framework_id().child("fw_stack_box")) is .None
+    assert scene.rect_of(framework_id().child("fw_queue")) is .None
+}

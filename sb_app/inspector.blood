@@ -53,9 +53,14 @@ fn draw_inspector(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
             match tab {
                 .Failure => {
                     draw_failure(m, mut v)
+                    draw_framework(m, s.clock_secs, mut v)
                     draw_message_body(s, m, found, mut v)
                 }
-                .Body => draw_message_body(s, m, found, mut v)
+                .Body => {
+                    // A failed message has it on the Failure tab.
+                    if !s.sub_queue.is_dlq() { draw_framework(m, s.clock_secs, mut v) }
+                    draw_message_body(s, m, found, mut v)
+                }
                 .Properties => draw_properties(m, mut v)
             }
         }
@@ -99,6 +104,46 @@ priv fn draw_failure(m: sb_core.ServiceBusMessage, mut v: ui.View<Msg>) needs { 
             if !error.is_empty() { draw_copy(mut v, "copy_error", error, "the error") }
         }
         v.text("fail_text", if m.dead_letter_error_description.is_empty() { "There is no description either." } else { m.dead_letter_error_description }, text_style(mut v, col_text(), font_regular(12.5)))
+    }
+}
+
+/// What MassTransit, NServiceBus or CloudEvents wrote into the message.
+priv fn draw_framework(m: sb_core.ServiceBusMessage, now_secs: i64, mut v: ui.View<Msg>) needs { Look } {
+    let .Some(f) = m.framework_facts() else { return }
+    let card_st = v.style(ui.Style { bg: .Some(col_card()), border: .Some(col_border()), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(12.0) })
+    v.col("framework", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+        v.text("fw_name", f.name, text_style(mut v, col_text_secondary(), font_semibold(12.0)))
+        let time = if sb_core.is_utc_time(f.time) { friendly_time(f.time, now_secs) } else { f.time.clone() }
+        draw_fact(mut v, "fw_type", "Message type", f.message_type)
+        draw_fact(mut v, "fw_source", "Sent by", f.source)
+        draw_fact(mut v, "fw_queue", "Failed in", f.failed_queue)
+        draw_fact(mut v, "fw_time", if f.failed { "Failed at" } else { "Time" }, time)
+        draw_fact(mut v, "fw_reason", "Moved because", f.reason)
+        let error = "${f.exception_type}\n${f.exception_message}".trim()
+        if !error.is_empty() {
+            v.row("fw_error", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }) { mut v =>
+                v.col("fw_exception", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    if !f.exception_type.is_empty() { v.text_box("fw_exception_type", f.exception_type, .Fill, .Hug, text_style(mut v, col_alert(), font_semibold(13.0))) }
+                    if !f.exception_message.is_empty() { v.text_box("fw_exception_text", f.exception_message, .Fill, .Hug, text_style(mut v, col_text(), font_regular(12.5))) }
+                }
+                draw_copy(mut v, "copy_exception", error, "the exception")
+            }
+        }
+        if !f.stack_trace.is_empty() {
+            let code_st = v.style(ui.Style { bg: .Some(col_code_bg()), border: .Some(col_border()), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(10.0) })
+            v.row("fw_stack_box", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start, style: code_st }) { mut v =>
+                v.text_box("fw_stack", f.stack_trace, .Fill, .Hug, text_style(mut v, col_text(), font_mono(11.5)))
+                draw_copy(mut v, "copy_stack", f.stack_trace, "the stack trace")
+            }
+        }
+    }
+}
+
+priv fn draw_fact(mut v: ui.View<Msg>, key: str, label: str, value: str) needs { Look } {
+    if value.is_empty() { return }
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start }) { mut v =>
+        v.text_box("fw_label", label, ui.Sizing.fixed(96.0), .Hug, text_style(mut v, col_text_muted(), font_regular(12.0)))
+        v.text_box("fw_value", value, .Fill, .Hug, text_style(mut v, col_text(), font_regular(12.5)))
     }
 }
 

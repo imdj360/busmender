@@ -100,6 +100,14 @@ Common reasons:
 | `TTLExpiredException` | Nobody received the message before it expired. |
 | Anything else | The receiver put the message aside itself. The text below the reason is from that program. |
 
+### MassTransit, NServiceBus and CloudEvents
+
+These write facts about a message into its properties or body. BusMender shows them in a block: the message type, who sent it, the queue where it failed, the time, and the exception with its stack trace. Use the copy buttons to copy the exception or the stack trace. You only see what the message holds, and the **Properties** and **Body** tabs still show everything as it is.
+
+Both MassTransit and NServiceBus usually move a failed message to an ordinary queue, not to the dead letters. For MassTransit it is the queue name with `_error`, and for NServiceBus it is `error` unless you chose another name. Open that queue and click **Waiting**. The block is then above the body. For dead letters it is on the **Failure** tab.
+
+BusMender shows the queue where a message failed, but does not send the message back to it. An envelope in a body larger than 256 KB, or in a compressed body, is not read.
+
 A body that was compressed with gzip, zlib or deflate is shown unpacked, up to 1 MB. **Show raw** shows the original bytes as Base64. Replaying and saving always use those. The search does not look inside compressed bodies.
 
 BusMender loads 50 messages at a time. Click **Load more** at the end of the list for the next ones. The numbers next to the reasons only count what is loaded.

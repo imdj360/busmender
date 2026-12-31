@@ -1,0 +1,154 @@
+namespace sb_core
+
+fn with_props(content_type: str, body: str, pairs: Vec<(str, str)>) -> ServiceBusMessage {
+    let props: Vec<MessageProp> = []
+    for (key, value) in pairs { props.push(MessageProp { key: key.clone(), value: value.clone() }) }
+    ServiceBusMessage { sequence_number: 1, content_type: content_type.clone(), body: body.clone(), props }
+}
+
+const MT_JSON: str = "application/vnd.masstransit+json"
+const CE_JSON: str = "application/cloudevents+json; charset=utf-8"
+
+test "an ordinary message says nothing about a framework" {
+    assert ServiceBusMessage { sequence_number: 1, body: r#"{"type":"x","source":"y"}"# }.framework_facts() is .None
+    assert with_props("application/json", "{}", [("source", "checkout"), ("type", "a"), ("traceId", "1")]).framework_facts() is .None
+    for store in MemStore.seeded().buckets {
+        for m in store.active { assert m.framework_facts() is .None }
+        for m in store.dlq { assert m.framework_facts() is .None }
+    }
+}
+
+test "MassTransit fault headers give the exception and the queue" {
+    let m = with_props(MT_JSON, r#"{"messageType":["urn:message:Acme.Sales:OrderPlaced","urn:message:Acme:IEvent"],"sourceAddress":"sb://ns.servicebus.windows.net/web?autodelete=true","message":{}}"#, [
+        ("MT-Reason", "fault"),
+        ("mt-fault-exceptiontype", "System.InvalidOperationException"),
+        ("MT-Fault-Message", "No stock"),
+        ("MT-Fault-StackTrace", "   at Acme.Stock.Take()\r\n   at Acme.Orders.Consume()"),
+        ("MT-Fault-Timestamp", "2026-12-30T14:12:33.1234567+00:00"),
+        ("MT-Fault-InputAddress", "sb://ns.servicebus.windows.net/orders?prefetch=4"),
+    ])
+    let .Some(f) = m.framework_facts() else { assert false; return }
+    assert f.name == "MassTransit" && f.failed
+    assert f.message_type == "Acme.Sales.OrderPlaced"
+    assert f.source == "sb://ns.servicebus.windows.net/web?autodelete=true"
+    assert f.failed_queue == "orders"
+    assert f.time == "2026-12-30T14:12:33.1234567Z"
+    assert f.exception_type == "System.InvalidOperationException" && f.exception_message == "No stock"
+    assert f.stack_trace == "   at Acme.Stock.Take()\n   at Acme.Orders.Consume()"
+    assert f.reason == ""
+}
+
+test "a MassTransit envelope without a failure gives type and source only" {
+    let m = with_props("Application/Vnd.MassTransit+JSON; charset=utf-8", r#"{"messageType":["urn:message:MassTransit:Fault[[Acme.Sales:OrderPlaced]]"],"sourceAddress":"sb://ns/web"}"#, [])
+    let .Some(f) = m.framework_facts() else { assert false; return }
+    assert f.message_type == "MassTransit.Fault[[Acme.Sales.OrderPlaced]]" && f.source == "sb://ns/web"
+    assert !f.failed && f.exception_type == "" && f.time == ""
+}
+
+test "a MassTransit fault event holds the exception in its body" {
+    let m = with_props(MT_JSON, r#"{"messageType":["urn:message:MassTransit:Fault"],"message":{"timestamp":"2026-12-30T14:12:33Z","exceptions":[{"exceptionType":"System.TimeoutException","message":"too slow","stackTrace":"at A()"}]}}"#, [])
+    let .Some(f) = m.framework_facts() else { assert false; return }
+    assert f.failed && f.exception_type == "System.TimeoutException" && f.exception_message == "too slow"
+    assert f.stack_trace == "at A()" && f.time == "2026-12-30T14:12:33Z"
+}
+
+test "a message that MassTransit skipped says why it was moved" {
+    let .Some(f) = with_props("application/json", "{}", [("MT-Reason", "dead-letter")]).framework_facts() else { assert false; return }
+    assert f.name == "MassTransit" && f.reason == "dead-letter" && !f.failed
+}
+
+test "NServiceBus headers give the exception and the failed queue" {
+    let m = with_props("application/json", "{}", [
+        ("NServiceBus.EnclosedMessageTypes", "Acme.Sales.OrderPlaced, Acme.Messages, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null;Acme.Sales.IEvent, Acme.Messages"),
+        ("NServiceBus.OriginatingEndpoint", "Web"),
+        ("nservicebus.failedq", "sales"),
+        ("NServiceBus.TimeOfFailure", "2026-12-30 14:12:33:123456 Z"),
+        ("NServiceBus.ExceptionInfo.ExceptionType", "System.NullReferenceException"),
+        ("NServiceBus.ExceptionInfo.Message", "Object reference not set"),
+        ("NServiceBus.ExceptionInfo.StackTrace", "at Acme.Handler.Handle()"),
+        ("NServiceBus.ExceptionInfo.Source", "Acme.Handlers"),
+    ])
+    let .Some(f) = m.framework_facts() else { assert false; return }
+    assert f.name == "NServiceBus" && f.failed
+    assert f.message_type == "Acme.Sales.OrderPlaced" && f.source == "Web" && f.failed_queue == "sales"
+    assert f.time == "2026-12-30T14:12:33Z"
+    assert f.exception_type == "System.NullReferenceException" && f.exception_message == "Object reference not set"
+    assert f.stack_trace == "at Acme.Handler.Handle()"
+}
+
+test "a generic type name loses its assembly names at every depth" {
+    assert readable_type("Ns.Wrapper`1[[Ns.Inner, Asm, Version=1.0.0.0]], Asm, Version=2.0.0.0") == "Ns.Wrapper`1[[Ns.Inner]]"
+    assert readable_type("Ns.Pair`2[[Ns.A, X],[Ns.B, Y]], Z") == "Ns.Pair`2[[Ns.A],[Ns.B]]"
+    assert readable_type("urn:message:Acme:Outer+Inner") == "Acme.Outer+Inner"
+    assert readable_type("urn:acme:thing") == "urn:acme:thing"
+}
+
+test "CloudEvents properties are read with either separator" {
+    for mark in ["_", ":"] {
+        let m = with_props("application/json", "{}", [("cloudEvents${mark}specversion", "1.0"), ("CLOUDEVENTS${mark}type", "com.acme.order.placed"), ("cloudEvents${mark}source", "/shop"), ("cloudEvents${mark}time", "2026-12-30T14:12:33+02:00")])
+        let .Some(f) = m.framework_facts() else { assert false; return }
+        assert f.name == "CloudEvents" && !f.failed
+        assert f.message_type == "com.acme.order.placed" && f.source == "/shop" && f.time == "2026-12-30T14:12:33+02:00"
+    }
+    assert with_props("application/json", "{}", [("ce_type", "x"), ("ce_specversion", "1.0")]).framework_facts() is .None
+}
+
+test "a structured CloudEvent is read from its body" {
+    let .Some(f) = with_props(CE_JSON, r#"{"specversion":"1.0","type":"com.acme.paid","source":"/billing","id":"1","time":"2026-12-30T10:00:00Z","data":{}}"#, []).framework_facts() else { assert false; return }
+    assert f.name == "CloudEvents" && f.message_type == "com.acme.paid" && f.source == "/billing" && f.time == "2026-12-30T10:00:00Z"
+}
+
+test "broken and odd values never stop the reading" {
+    let deep = "["
+    for _ in 0..17u64 { deep = "$deep$deep" }
+    let odd = ["", "{", "[1,2]", "null", "7", r#""text""#, r#"{"messageType":7,"message":[1],"sourceAddress":{}}"#, r#"{"messageType":[],"message":{"exceptions":{}}}"#, r#"{"messageType":[null],"message":{"exceptions":[7]},"type":[1]}"#, deep]
+    for body in odd {
+        for content_type in [MT_JSON, CE_JSON] {
+            let .Some(f) = with_props(content_type, body, []).framework_facts() else { assert false; return }
+            assert f.message_type == "" && f.exception_type == ""
+        }
+    }
+    let m = with_props(MT_JSON, "{}", [
+        ("MT-Fault-Message", ""),
+        ("MT-Fault-Timestamp", "123456789é123456789é"),
+        ("MT-Fault-InputAddress", "://"),
+        ("MT-MessageType", ";;, ]]][[,"),
+    ])
+    assert m.framework_facts() is .Some(_)
+    let times = ["2026-12-30 14:12:3é Z", "soon Z", "é", "2026-12-30 14:12:33:123456é Z"]
+    for t in times {
+        let .Some(f) = with_props("application/json", "{}", [("NServiceBus.TimeOfFailure", t.clone())]).framework_facts() else { assert false; return }
+        assert !is_utc_time(f.time) || f.time == "2026-12-30T14:12:33Z"
+    }
+}
+
+test "a body that is too large or not text is not read" {
+    let filler = "x"
+    for _ in 0..19u64 { filler = "$filler$filler" }
+    let large = with_props(CE_JSON, "{\"type\":\"t\",\"pad\":\"$filler\"}", [])
+    let .Some(f) = large.framework_facts() else { assert false; return }
+    assert f.message_type == ""
+    let binary = with_props(CE_JSON, r#"{"type":"t"}"#, [])
+    binary.body_format = .Binary
+    let .Some(g) = binary.framework_facts() else { assert false; return }
+    assert g.message_type == ""
+}
+
+test "the facts are in the JSON only when there are any, and cut like the body" {
+    let plain = messages_to_json([ServiceBusMessage { sequence_number: 1 }])
+    assert !plain.contains("\"framework\"")
+    let m = with_props(MT_JSON, "{\"messageType\":[\"urn:message:A:B\"],\"pad\":\"................................\"}", [("MT-Fault-StackTrace", "0123456789012345678901234567890123456789"), ("MT-Fault-Message", "short")])
+    let full = messages_to_json([m.clone()])
+    assert full.contains("\"framework\": {") && full.contains("\"messageType\": \"A.B\"") && !full.contains("\"source\"")
+    let cut = messages_to_json_cut([m], 20)
+    assert cut.contains("\"messageType\": \"A.B\"")
+    assert cut.contains("\"stackTrace\": \"01234567890123456789… [cut, 40 bytes in all]\"")
+    assert cut.contains("\"exceptionMessage\": \"short\"")
+    assert cut.contains("\"MT-Fault-StackTrace\": \"0123456789012345678901234567890123456789\"")
+}
+
+test "a saved file with the facts can be read back" {
+    let m = with_props(MT_JSON, "{}", [("MT-Fault-Message", "no")])
+    let plan = messages_from_json(messages_to_json([m]))?
+    assert plan.drafts.len() == 1 && plan.drafts[0].body == "{}"
+}

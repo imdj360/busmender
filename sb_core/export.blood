@@ -3,11 +3,17 @@ namespace sb_core
 /// `msgs` as a JSON array, one object per message. A body stays a string, exactly as it was
 /// sent, even when it is JSON itself: parsing it here could change large or precise numbers.
 pub fn messages_to_json(msgs: Vec<ServiceBusMessage>) -> str {
+    messages_to_json_cut(msgs, 0)
+}
+
+/// Like `messages_to_json`, with each body and stack trace cut after `limit` bytes, or whole when
+/// `limit` is 0.
+pub fn messages_to_json_cut(msgs: Vec<ServiceBusMessage>, limit: u64) -> str {
     let w = std.json.Writer.new()
     w.begin_array()
     for m in msgs {
         w.begin_object()
-        write_fields(mut w, m)
+        write_fields(mut w, m, limit)
         w.end_object()
     }
     w.end_array()
@@ -16,7 +22,7 @@ pub fn messages_to_json(msgs: Vec<ServiceBusMessage>) -> str {
 }
 
 /// Writes `m` into the object that `w` is in.
-fn write_fields(mut w: std.json.Writer, m: ServiceBusMessage) {
+fn write_fields(mut w: std.json.Writer, m: ServiceBusMessage, limit: u64) {
     w.field_u64("sequenceNumber", m.sequence_number)
     w.field_str("messageId", m.message_id)
     w.field_str("correlationId", m.correlation_id)
@@ -34,7 +40,8 @@ fn write_fields(mut w: std.json.Writer, m: ServiceBusMessage) {
         .Binary => "base64"
         .AmqpValue => "amqp-value"
     })
-    w.field_str("body", m.body)
+    w.field_str("body", cut_after(m.body, limit))
+    if m.framework_facts() is .Some(facts) { write_facts(mut w, facts, limit) }
     w.key("properties")
     w.begin_object()
     for p in m.props { w.field_str(p.key, p.value) }
@@ -66,4 +73,30 @@ pub fn export_name(entity_path: str, sub_queue: SubQueue, stamp: str) -> str {
     }
     let kind = if sub_queue.is_dlq() { "dead-letter" } else { "active" }
     "$name-$kind-$stamp"
+}
+
+priv fn cut_after(text: str, limit: u64) -> str {
+    if limit == 0 || text.len() <= limit { return text.clone() }
+    let head: view str = text[0..text.floor_char_boundary(limit)]
+    "$head… [cut, ${text.len()} bytes in all]"
+}
+
+/// An extra that is read from the message, so reading a file back leaves it out.
+priv fn write_facts(mut w: std.json.Writer, f: FrameworkFacts, limit: u64) {
+    w.key("framework")
+    w.begin_object()
+    w.field_str("name", f.name)
+    for (key, value) in [
+        ("messageType", f.message_type.clone()),
+        ("source", f.source.clone()),
+        ("failedQueue", f.failed_queue.clone()),
+        ("time", f.time.clone()),
+        ("reason", f.reason.clone()),
+        ("exceptionType", f.exception_type.clone()),
+        ("exceptionMessage", f.exception_message.clone()),
+        ("stackTrace", f.stack_trace.clone()),
+    ] {
+        if !value.is_empty() { w.field_str(key, cut_after(value, limit)) }
+    }
+    w.end_object()
 }

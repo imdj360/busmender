@@ -165,6 +165,7 @@ Replaying, moving, deleting and cancelling first tell what they would do, and th
 - **Browse** queues, topics and subscriptions, with message counts from Azure.
 - **Open several namespaces** side by side in one list, and search them all at once. Each has its own Read-Only lock, and dialogs that change something name the namespace. A replay or purge goes on in its own namespace while you look at another.
 - **Peek** at active and dead-lettered messages without locking them, 50 at a time, and search them for text or for conditions such as `tenant=acme total>100`, on fields, properties and the JSON body.
+- **MassTransit, NServiceBus and CloudEvents**: the message type, who sent it, the queue where it failed, and the exception with its stack trace are shown in a clear block, for waiting and failed messages. Also in the JSON of the command line and MCP.
 - **Read compressed bodies**: gzip, zlib and deflate are shown unpacked, up to 1 MB. Replay and export keep the original bytes.
 - **Trace** a correlation ID or message ID through all queues and subscriptions of a namespace, waiting and failed, oldest first. It searches the first 500 messages of each list, says where there are more, and can search further. Messages that a receiver finished are gone, so it cannot show those.
 - **Watch** a queue: new messages appear within seconds, without locking any.

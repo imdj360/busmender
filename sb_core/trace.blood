@@ -113,13 +113,18 @@ pub fn trace_everywhere(id: str, max: u32, counts_known: bool) -> TraceReport ne
 
 /// Like `messages_to_json`, with the queue or subscription that holds each message.
 pub fn hits_to_json(hits: Vec<TraceHit>) -> str {
+    hits_to_json_cut(hits, 0)
+}
+
+/// Like `messages_to_json_cut`, with the queue or subscription that holds each message.
+pub fn hits_to_json_cut(hits: Vec<TraceHit>, limit: u64) -> str {
     let w = std.json.Writer.new()
     w.begin_array()
     for h in hits {
         w.begin_object()
         w.field_str("entity", h.place.entity)
         w.field_bool("deadLetter", h.place.sub_queue.is_dlq())
-        write_fields(mut w, h.message)
+        write_fields(mut w, h.message, limit)
         w.end_object()
     }
     w.end_array()
