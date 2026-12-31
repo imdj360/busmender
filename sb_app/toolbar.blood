@@ -92,6 +92,28 @@ fn draw_queue_bar(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
     }
 }
 
+const MENU_W: f32 = 230.0
+/// What the padding of the menu and of its items leaves for text.
+const MENU_TEXT_W: f32 = MENU_W - 30.0
+
+/// Pins the open entity. A topic cannot be opened, so it is pinned from one of its subscriptions.
+priv fn draw_pin_items(s: AppState, e: sb_core.EntityInfo, mut v: ui.View<Msg>) needs { Look } {
+    let pinned = s.pinned_paths(s.config)
+    draw_pin_item(mut v, "ent_pin", e, pinned)
+    if e.kind != .Subscription { return }
+    for t in s.entities {
+        if t.kind == .Topic && t.name == e.parent_topic { draw_pin_item(mut v, "ent_pin_topic", t, pinned) }
+    }
+}
+
+priv fn draw_pin_item(mut v: ui.View<Msg>, key: str, e: sb_core.EntityInfo, pinned: Vec<str>) needs { Look } {
+    let what = if e.kind == .Topic { "topic " } else { "" }
+    let verb = if is_pinned(pinned, e.path) { "Unpin $what" } else { "Pin $what" }
+    let font = font_regular(12.5)
+    let room = MENU_TEXT_W - v.measure_text(verb, font)
+    draw_menu_item(mut v, key, "$verb${fit_text(mut v, e.name, font, room)}", col_text(), .TogglePin { path: e.path.clone() })
+}
+
 /// Opens below the “···” button.
 fn draw_menu(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     let backdrop_st = v.style(ui.Style {
@@ -113,10 +135,11 @@ fn draw_menu(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     v.col("menu_backdrop", ui.Box { w: .Fill, h: .Fill, align: .End, style: backdrop_st }) { mut v =>
         close_on_escape(mut v)
         v.on_click(.CloseModal)
-        v.col("menu_card", ui.Box { w: ui.Sizing.fixed(230.0), h: .Hug, gap: 1.0, style: card_st }) { mut v =>
+        v.col("menu_card", ui.Box { w: ui.Sizing.fixed(MENU_W), h: .Hug, gap: 1.0, style: card_st }) { mut v =>
             if s.selected_entity_info() is .Some(e) {
                 if e.kind == .Subscription { draw_menu_item(mut v, "ent_rules", "Filters…", col_text(), .OpenRules { path: e.path.clone() }) }
                 draw_menu_item(mut v, "ent_settings", "Settings…", col_text(), .EditEntity { path: e.path.clone() })
+                draw_pin_items(s, e, mut v)
                 if e.requires_session && e.kind != .Topic { draw_menu_item(mut v, "ent_sessions", "Sessions…", col_text(), .Session { act: .Open }) }
                 draw_menu_item(mut v, "btn_import", "Import Messages…", if s.can_write() { col_text() } else { col_text_muted() }, .Import { act: .Ask })
                 draw_divider_h(mut v, "menu_div")

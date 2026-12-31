@@ -1,7 +1,26 @@
 namespace sb_app
 
+const PANE_PAD: f32 = 12.0
+/// What the star of a pinned row takes, with the gap before it.
+const STAR_W: f32 = 26.0
+/// A pinned name keeps at least this much, also when the counts beside it are long.
+const NAME_MIN_W: f32 = 48.0
+
 /// A longer name would wrap onto a second line.
 const NAMESPACE_NAME_MAX: u64 = 18
+
+/// Where a row of an entity is.
+@derive(Copy, Eq)
+enum RowKind {
+    Queue
+    Subscription
+    PinnedQueue
+    /// On its own, so it names its topic.
+    PinnedSubscription
+    PinnedUnderTopic
+    /// Shown with its pinned topic, but not pinned itself.
+    PinnedTopicMember
+}
 
 /// What one namespace shows in the list.
 struct Section {
@@ -14,14 +33,17 @@ struct Section {
     /// Whether its entities were read at least once.
     listed: bool
     error: str
+    /// The width of its rows.
+    row_w: f32
 }
 
 fn draw_sidebar(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
     let pane_st = v.style(ui.Style {
         bg: .Some(col_pane())
-        pad: ui.Insets.all(12.0)
+        pad: ui.Insets.all(PANE_PAD)
     })
     let search_st = input_style(mut v, s.entity_filter)
+    let row_w = width - 2.0 * PANE_PAD
 
     v.col("sidebar", ui.Box { w: ui.Sizing.fixed(width), h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
         v.row("entity_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -49,6 +71,7 @@ fn draw_sidebar(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
             closed_topics: s.closed_topics.clone()
             listed: s.last_listing_id > 0 || s.config.mode == .Demo
             error: s.listing_error.clone()
+            row_w
         }
         v.scroll("entity_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
             if !s.has_several_namespaces() {
@@ -69,6 +92,7 @@ fn draw_sidebar(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
                         closed_topics: n.closed_topics.clone()
                         listed: n.last_listing_id > 0 || n.config.mode == .Demo
                         error: n.error.clone()
+                        row_w
                     }
                     draw_namespace(s, there, n.entities, mut v)
                 }
@@ -113,12 +137,14 @@ priv fn draw_namespace(s: AppState, n: Section, entities: Vec<sb_core.EntityInfo
 
 priv fn draw_entities(s: AppState, n: Section, entities: Vec<sb_core.EntityInfo>, mut v: ui.View<Msg>) needs { Look } {
     let alone = !s.has_several_namespaces()
+    let pinned = s.pinned_paths(n.config)
+    draw_pinned(s, n, entities, pinned, mut v)
     v.col("queues_sec", ui.Box { w: .Fill, h: .Hug }) { mut v =>
         draw_section_header(mut v, "queues_hdr", "Queues", if alone { "Each message goes to one receiver." } else { "" })
         for i in 0..entities.len() {
             let e = entities[i]
             if e.kind == .Queue && sb_core.entity_matches(e, s.entity_filter) {
-                draw_entity_row(s, n, e, mut v, i, false)
+                draw_entity_row(s, n, e, mut v, i, .Queue)
             }
         }
     }
@@ -128,27 +154,76 @@ priv fn draw_entities(s: AppState, n: Section, entities: Vec<sb_core.EntityInfo>
         for i in 0..entities.len() {
             let e = entities[i]
             if e.kind != .Topic || !matches_with_subscriptions(e, entities, s.entity_filter) { continue }
-            let t_name = e.name.clone()
-            let topic_st = text_style(mut v, col_text_secondary(), font_medium(12.0))
-            let open = shows_subscriptions_of(t_name, n.closed_topics, s.entity_filter)
-            let toggle_st = v.style(ui.Style { hover_bg: .Some(col_card()), radius: 6.0, pad: ui.Insets.xy(8.0, 9.0) })
-            v.row_ix(1000 + i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                v.row("t_toggle", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: toggle_st }) { mut v =>
-                    v.on_click(.InNamespace { id: n.id, act: .ToggleTopic { name: t_name.clone() } })
-                    v.text("t_arrow", if open { "▾" } else { "▸" }, topic_st)
-                    v.text("t_lbl", t_name, topic_st)
-                    draw_status_mark(mut v, "t_mark", e.status)
-                }
-                v.button_styled("t_settings", "Settings", quiet_button_style(mut v, true), .InNamespace { id: n.id, act: .Settings { path: e.path.clone() } })
-            }
-            if !open { continue }
-            for j in 0..entities.len() {
-                let sub = entities[j]
-                if sub.kind == .Subscription && sub.parent_topic == t_name && sb_core.entity_matches(sub, s.entity_filter) {
-                    draw_entity_row(s, n, sub, mut v, 2000 + j, true)
-                }
+            draw_topic(s, n, entities, mut v, i, pinned, false)
+        }
+    }
+}
+
+/// The pinned entities of a namespace, above the complete list.
+priv fn draw_pinned(s: AppState, n: Section, entities: Vec<sb_core.EntityInfo>, pinned: Vec<str>, mut v: ui.View<Msg>) needs { Look } {
+    let heads = pinned_heads(entities, pinned, s.entity_filter)
+    if heads.is_empty() { return }
+    v.col("pinned_sec", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        draw_section_header(mut v, "pinned_hdr", "Pinned", "")
+        for i in heads {
+            let e = entities[i]
+            match e.kind {
+                .Queue => draw_entity_row(s, n, e, mut v, i, .PinnedQueue)
+                .Topic => draw_topic(s, n, entities, mut v, i, pinned, true)
+                .Subscription => draw_entity_row(s, n, e, mut v, 2000 + i, .PinnedSubscription)
             }
         }
+    }
+}
+
+/// A topic and, unless it is closed, its subscriptions. In the pinned part they have a star when
+/// they are pinned.
+priv fn draw_topic(
+    s: AppState,
+    n: Section,
+    entities: Vec<sb_core.EntityInfo>,
+    mut v: ui.View<Msg>,
+    i: u64,
+    pinned: Vec<str>,
+    in_pinned: bool,
+) needs { Look } {
+    let e = entities[i]
+    let t_name = e.name.clone()
+    let topic_st = text_style(mut v, col_text_secondary(), font_medium(12.0))
+    let open = shows_subscriptions_of(t_name, n.closed_topics, s.entity_filter)
+    let toggle_st = v.style(ui.Style { hover_bg: .Some(col_card()), radius: 6.0, pad: ui.Insets.xy(8.0, 9.0) })
+    v.row_ix(1000 + i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.row("t_toggle", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: toggle_st }) { mut v =>
+            v.on_click(.InNamespace { id: n.id, act: .ToggleTopic { name: t_name.clone() } })
+            v.text("t_arrow", if open { "▾" } else { "▸" }, topic_st)
+            let label = if in_pinned {
+                // The arrow, the Settings button and the star take the rest.
+                fit_text(mut v, t_name, font_medium(12.0), n.row_w - 130.0 - mark_width(mut v, e))
+            } else {
+                t_name.clone()
+            }
+            v.text("t_lbl", label, topic_st)
+            draw_status_mark(mut v, "t_mark", e.status)
+        }
+        v.button_styled("t_settings", "Settings", quiet_button_style(mut v, true), .InNamespace { id: n.id, act: .Settings { path: e.path.clone() } })
+        if in_pinned { draw_unpin(mut v, n.id, e) }
+    }
+    if !open { return }
+    for j in 0..entities.len() {
+        let sub = entities[j]
+        if sub.kind == .Subscription && sub.parent_topic == t_name && sb_core.entity_matches(sub, s.entity_filter) {
+            let kind: RowKind = if !in_pinned { .Subscription } else if is_pinned(pinned, sub.path) { .PinnedUnderTopic } else { .PinnedTopicMember }
+            draw_entity_row(s, n, sub, mut v, 2000 + j, kind)
+        }
+    }
+}
+
+priv fn draw_unpin(mut v: ui.View<Msg>, id: u64, e: sb_core.EntityInfo) needs { Look } {
+    let st = v.style(ui.Style { bg: .Some(col_clear()), hover_bg: .Some(col_card_hover()), radius: 5.0, pad: ui.Insets.all(4.0) })
+    v.row("e_unpin", ui.Box { w: .Hug, h: .Hug, style: st }) { mut v =>
+        v.on_click(.InNamespace { id, act: .Unpin { path: e.path.clone() } })
+        v.describe_label("Unpin ${e.name}")
+        v.system_symbol("star", "star.fill", 12.0, 11.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: col_text_secondary() })
     }
 }
 
@@ -179,8 +254,11 @@ priv fn draw_entity_row(
     e: sb_core.EntityInfo,
     mut v: ui.View<Msg>,
     ix: u64,
-    indented: bool,
+    kind: RowKind,
 ) needs { Look } {
+    let indented = kind == .Subscription || kind == .PinnedUnderTopic || kind == .PinnedTopicMember
+    let in_pinned = kind != .Queue && kind != .Subscription
+    let starred = kind == .PinnedQueue || kind == .PinnedSubscription || kind == .PinnedUnderTopic
     let selected = n.in_use && s.selected_entity == e.path
     let left_pad = if indented { 28.0 } else { 8.0 }
     let row_st = if selected {
@@ -205,11 +283,24 @@ priv fn draw_entity_row(
     )
     let sess_st = text_style(mut v, col_alert(), font_medium(9.5))
     let path = e.path.clone()
+    // Pinned names stay on one line, so that the counts and the star keep their place.
+    let room = n.row_w - left_pad - 8.0 - marks_width(mut v, e) - if starred { STAR_W } else { 0.0 }
+    let name_font = if selected { font_semibold(12.5) } else { font_regular(12.5) }
+    let name = if in_pinned { fit_text(mut v, e.name, name_font, std.num.max(room, NAME_MIN_W)) } else { e.name.clone() }
 
     v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: row_st }) { mut v =>
         // First, as a click belongs to whatever was drawn last.
         v.on_click(.InNamespace { id: n.id, act: .Select { path } })
-        v.text("e_name", e.name, name_st)
+        if kind == .PinnedSubscription {
+            let topic_st = text_style(mut v, col_text_muted(), font_regular(10.5))
+            let topic = fit_text(mut v, "in ${e.parent_topic}", font_regular(10.5), room)
+            v.col("e_names", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("e_name", name, name_st)
+                v.text("e_topic", topic, topic_st)
+            }
+        } else {
+            v.text("e_name", name, name_st)
+        }
         if e.requires_session {
             v.text("e_sess", "S", sess_st)
         }
@@ -221,5 +312,23 @@ priv fn draw_entity_row(
         if e.dlq_count > 0 {
             draw_count(mut v, "e_dlq", "${e.dlq_count}", true)
         }
+        if starred { draw_unpin(mut v, n.id, e) }
     }
+}
+
+priv fn mark_width(mut v: ui.View<Msg>, e: sb_core.EntityInfo) -> f32 {
+    let mark = sb_core.status_mark(e.status)
+    if mark.is_empty() { 0.0 } else { v.measure_text(mark, font_medium(10.5)) + 8.0 }
+}
+
+/// What the marks and counts of a row take besides the name, with the gaps between them.
+priv fn marks_width(mut v: ui.View<Msg>, e: sb_core.EntityInfo) -> f32 {
+    // The gap before and after the space that pushes the counts to the right.
+    let w = 12.0 + mark_width(mut v, e)
+    if e.requires_session { w += v.measure_text("S", font_medium(9.5)) + 6.0 }
+    for count in [e.active_count, e.dlq_count] {
+        // As `draw_count` pads and frames it.
+        if count > 0 { w += v.measure_text("$count", font_tabular(10.5)) + 18.0 }
+    }
+    w
 }

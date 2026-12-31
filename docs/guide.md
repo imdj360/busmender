@@ -57,6 +57,16 @@ To give a column more room, drag the line next to it. Click ◐ at the top right
 
 The small ⧉ buttons on the right copy the message ID, the error, the body or a property.
 
+## Pin the queues you work with
+
+In a long list, pin the few queues you need. Open a queue or subscription, click **···** at the top right, then **Pin** and its name. It now also appears under **Pinned**, at the top of the list on the left. The list below stays complete.
+
+A pinned row works like any other. A subscription shows the name of its topic below its own. To pin a whole topic, open one of its subscriptions, click **···**, then **Pin topic**. The pinned topic shows all its subscriptions.
+
+To unpin, click the ★ on the row, or choose **Unpin** in the same menu. The search box applies to the pinned rows too.
+
+BusMender remembers pins for each namespace, however you sign in to it. When a pinned queue is gone, its row is hidden, and it comes back if a queue with that name is made again. Deleting it in BusMender removes the pin. Pins in the sample data are forgotten when you quit.
+
 ## Connect to Azure
 
 Click **Connect** at the top right. There are two ways:

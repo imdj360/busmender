@@ -21,6 +21,17 @@ pub struct Settings {
     open: Vec<Place> = []
     /// Which of `open` was in use.
     in_use: u64 = 0
+    pins: Vec<EntityPin> = []
+}
+
+/// Read when the whole file cannot be, so that damaged pins do not cost the rest.
+@derive(std.Json, std.Default)
+struct SettingsWithoutPins {
+    light: bool = false
+    sidebar: u64 = 0
+    list: u64 = 0
+    open: Vec<Place> = []
+    in_use: u64 = 0
 }
 
 /// The settings in the file at `path`, or the usual ones when it cannot be read.
@@ -28,7 +39,10 @@ pub fn load_settings(path: str) -> Settings needs { std.sys.Fs } {
     let text: Option<str> = try std.sys.Fs.read_text(path)
     let bytes = std.bytes.of_str(text ?? "")
     let read: Option<Settings> = try std.json.Cursor.new(bytes.view_of()).decode<Settings>()
-    read ?? Settings {}
+    if read is .Some(t) { return t.clone() }
+    let rest: Option<SettingsWithoutPins> = try std.json.Cursor.new(bytes.view_of()).decode<SettingsWithoutPins>()
+    let .Some(r) = rest else { return Settings {} }
+    Settings { light: r.light, sidebar: r.sidebar, list: r.list, open: r.open.clone(), in_use: r.in_use }
 }
 
 /// Uses `t`, and opens its namespaces again. They start read-only.
@@ -53,6 +67,7 @@ pub fn AppState.restore_look(mut s: AppState, t: Settings) {
 
 priv fn AppState.use_look(mut s: AppState, t: Settings) {
     s.light = t.light
+    s.pins = usable_pins(t.pins)
     if t.sidebar > 0 { s.side_w = std.num.min(t.sidebar, MAX_WIDTH).to_f32() }
     if t.list > 0 { s.list_w = std.num.min(t.list, MAX_WIDTH).to_f32() }
 }
@@ -125,6 +140,7 @@ priv fn place_of_namespace(label: str, cfg: sb_core.ConnectionConfig) -> Option<
 
 priv fn AppState.current_settings(s: AppState) -> Settings {
     let t = Settings { light: s.light, sidebar: whole_points(s.side_w), list: whole_points(s.list_w) }
+    for p in s.pins { if !is_sample_host(p.host) { t.pins.push(p.clone()) } }
     if s.other_places is .Some(kept) {
         t.open = kept.open.clone()
         t.in_use = kept.in_use

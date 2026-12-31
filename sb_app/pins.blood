@@ -1,0 +1,95 @@
+namespace sb_app
+
+/// A queue, topic or subscription that stays at the top of the list on the left.
+@derive(Eq, std.Json, std.Default)
+pub struct EntityPin {
+    /// The host name of its namespace, so that it does not matter how one signs in.
+    host: str = ""
+    path: str = ""
+}
+
+/// Sample data keeps its pins only while the app runs.
+fn is_sample_host(host: str) -> bool { std.text.eq_ignore_ascii_case(host, sb_core.ConnectionConfig.demo().endpoint_host) }
+
+/// The pins of a settings file that make sense. The file could have been edited, and nothing but
+/// names may be written back to it.
+fn usable_pins(pins: Vec<EntityPin>) -> Vec<EntityPin> {
+    let out: Vec<EntityPin> = []
+    for p in pins {
+        let host = std.text.ascii_lower_str(p.host)
+        if !is_host_name(host) || is_sample_host(host) || !sb_core.is_entity_path(p.path) { continue }
+        if !out.any({ q => is_pin_of(q, host, p.path) }) { out.push(EntityPin { host, path: p.path.clone() }) }
+    }
+    out
+}
+
+priv fn is_host_name(host: str) -> bool {
+    !host.is_empty() && !host.contains(" ") && !host.contains("/") && !host.contains(";") && !host.contains("=")
+}
+
+priv fn is_pin_of(p: EntityPin, host: str, path: str) -> bool {
+    std.text.eq_ignore_ascii_case(p.host, host) && std.text.eq_ignore_ascii_case(p.path, path)
+}
+
+/// The pinned entity paths of the namespace of `cfg`, in lower case.
+pub fn AppState.pinned_paths(s: AppState, cfg: sb_core.ConnectionConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in s.pins {
+        if std.text.eq_ignore_ascii_case(p.host, cfg.endpoint_host) { out.push(std.text.ascii_lower_str(p.path)) }
+    }
+    out
+}
+
+fn is_pinned(pinned: Vec<str>, path: str) -> bool { pinned.contains(std.text.ascii_lower_str(path)) }
+
+/// Where in `entities` the pinned part has its rows, in the order of the ordinary list. A pinned
+/// topic brings its subscriptions, so those are not listed on their own.
+pub fn pinned_heads(entities: Vec<sb_core.EntityInfo>, pinned: Vec<str>, filter: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if pinned.is_empty() { return out }
+    for i in 0..entities.len() {
+        let e = entities[i]
+        if e.kind == .Queue && is_pinned(pinned, e.path) && sb_core.entity_matches(e, filter) { out.push(i) }
+    }
+    for i in 0..entities.len() {
+        let e = entities[i]
+        if e.kind != .Topic { continue }
+        if is_pinned(pinned, e.path) {
+            if matches_with_subscriptions(e, entities, filter) { out.push(i) }
+            continue
+        }
+        for j in 0..entities.len() {
+            let sub = entities[j]
+            if sub.kind == .Subscription && sub.parent_topic == e.name && is_pinned(pinned, sub.path) && sb_core.entity_matches(sub, filter) {
+                out.push(j)
+            }
+        }
+    }
+    out
+}
+
+/// Pins `path` of the namespace in use, or unpins it.
+fn AppState.toggle_pin(mut s: AppState, path: str) {
+    if is_pinned(s.pinned_paths(s.config), path) {
+        s.unpin(s.config.endpoint_host.clone(), path)
+    } else {
+        s.pins.push(EntityPin { host: std.text.ascii_lower_str(s.config.endpoint_host), path: path.clone() })
+    }
+}
+
+fn AppState.unpin(mut s: AppState, host: str, path: str) {
+    let kept: Vec<EntityPin> = []
+    for p in s.pins { if !is_pin_of(p, host, path) { kept.push(p.clone()) } }
+    s.pins = kept
+}
+
+/// Drops the pins of a deleted entity, and of the subscriptions that went with a topic.
+fn AppState.forget_pins_of(mut s: AppState, cfg: sb_core.ConnectionConfig, path: str) {
+    let under = "${std.text.ascii_lower_str(path)}/subscriptions/"
+    let kept: Vec<EntityPin> = []
+    for p in s.pins {
+        let gone = std.text.eq_ignore_ascii_case(p.host, cfg.endpoint_host) && (std.text.eq_ignore_ascii_case(p.path, path) || std.text.ascii_lower_str(p.path).starts_with(under))
+        if !gone { kept.push(p.clone()) }
+    }
+    s.pins = kept
+}

@@ -20,6 +20,7 @@ pub struct Namespace {
 pub enum NamespaceAct {
     Select { path: str }
     Settings { path: str }
+    Unpin { path: str }
     ToggleTopic { name: str }
     Fold
     Close
@@ -194,6 +195,13 @@ fn AppState.act_in(mut s: AppState, id: u64, move act: NamespaceAct) {
         .Settings { path } => {
             if id != s.namespace_id { s.switch_to(id) }
             if id == s.namespace_id { s.edit_entity(path) }
+        }
+        .Unpin { path } => {
+            if id == s.namespace_id {
+                s.unpin(s.config.endpoint_host.clone(), path)
+            } else if s.parked_with(id) is .Some(n) {
+                s.unpin(n.config.endpoint_host, path)
+            }
         }
         .ToggleTopic { name } => {
             if id == s.namespace_id {

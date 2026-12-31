@@ -104,6 +104,8 @@ pub enum Msg {
     ResizeSidebar { width: f32 }
     ResizeList { width: f32 }
     OpenMenu
+    /// Pins an entity of the namespace in use, or unpins it.
+    TogglePin { path: str }
     ClickTitleBar
     Refresh
     OpenConnectModal
@@ -385,6 +387,8 @@ pub struct AppState {
     listing_error: str = ""
     /// The other open namespaces, in the order they were opened.
     parked: Vec<Namespace> = []
+    /// Of all namespaces, also those that are not open.
+    pins: Vec<EntityPin> = []
     /// IDs of the namespaces whose entities are hidden in the list.
     folded: Vec<u64> = []
     /// IDs of the parked namespaces to list again.
@@ -871,6 +875,10 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ResizeSidebar { width } => { s.side_w = width }
         .ResizeList { width } => { s.list_w = width }
         .OpenMenu => { s.modal = .Menu }
+        .TogglePin { path } => {
+            s.toggle_pin(path)
+            s.modal = .None
+        }
         .ToggleReadOnly => {
             s.read_only = !s.read_only
             if s.read_only {

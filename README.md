@@ -164,6 +164,7 @@ Replaying, moving, deleting and cancelling first tell what they would do, and th
 
 - **Browse** queues, topics and subscriptions, with message counts from Azure.
 - **Open several namespaces** side by side in one list, and search them all at once. Each has its own Read-Only lock, and dialogs that change something name the namespace. A replay or purge goes on in its own namespace while you look at another.
+- **Pin** the queues, topics and subscriptions you work with, so that they stay at the top of the list.
 - **Peek** at active and dead-lettered messages without locking them, 50 at a time, and search them for text or for conditions such as `tenant=acme total>100`, on fields, properties and the JSON body.
 - **MassTransit, NServiceBus and CloudEvents**: the message type, who sent it, the queue where it failed, and the exception with its stack trace are shown in a clear block, for waiting and failed messages. Also in the JSON of the command line and MCP.
 - **Read compressed bodies**: gzip, zlib and deflate are shown unpacked, up to 1 MB. Replay and export keep the original bytes.
@@ -174,7 +175,7 @@ Replaying, moving, deleting and cancelling first tell what they would do, and th
 - **Overview** of a whole namespace as a web page: every queue, topic and subscription with its settings, filters and forwards, with a drawing of where messages go. No messages and no keys.
 - **Export for Microsoft's emulator**: a `Config.json` with the same queues, topics, subscriptions, filters and forwards as the real namespace, and a list of what differs there.
 - **Check** a namespace for mistakes: forwards to a missing or paused queue, circles, more than 4 forwards in a row, filters without effect, and topics that nobody listens to. In the overview, on the command line, and for AI assistants.
-- **Light or dark**, with columns that you can drag wider. The app remembers both, and opens the namespaces of last time again, read-only. `~/Library/Application Support/BusMender/settings.json` holds their names and addresses, never a key.
+- **Light or dark**, with columns that you can drag wider. The app remembers both, and opens the namespaces of last time again, read-only. `~/Library/Application Support/BusMender/settings.json` holds their names, addresses and what you pinned, never a key.
 - **Copy** a message ID, error, body or property with one click.
 - **Use the keyboard**: ↑ and ↓ move through the messages, ⌘F searches them, ⌘R refreshes, and Escape closes a dialog.
 - **Group** dead letters by reason, most common first. Click a reason to hide or show its messages. The counts cover the messages that are loaded, not the whole queue.

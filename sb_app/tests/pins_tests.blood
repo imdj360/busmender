@@ -1,0 +1,219 @@
+namespace sb_app
+
+const PINNED_SETTINGS: str = "/home/BusMender/settings.json"
+const BILLING: str = "order-events/Subscriptions/billing-sub"
+const SHIPPING: str = "order-events/Subscriptions/shipping-sub"
+
+/// The names of the rows that start a part of the pinned list of the namespace in use.
+fn pinned_in_use(s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in pinned_heads(s.entities, s.pinned_paths(s.config), s.entity_filter) { out.push(s.entities[i].name.clone()) }
+    out
+}
+
+fn AppState.pin_all(mut s: AppState, paths: Vec<str>) {
+    for p in paths { send_msg(mut s, .TogglePin { path: p.clone() }) }
+}
+
+fn pinned_row(s: AppState, path: str) -> ui.Id {
+    let ix = 0u64
+    while ix < s.entities.len() && s.entities[ix].path != path { ix += 1 }
+    let base = if s.entities[ix].kind == .Subscription { 2000u64 } else if s.entities[ix].kind == .Topic { 1000u64 } else { 0u64 }
+    sidebar_list().child("pinned_sec").index(base + ix)
+}
+
+test "an entity is pinned and unpinned from the menu" {
+    let s = demo_window()
+    assert pinned_in_use(s) == []
+    s.modal = .Menu
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, ui.Id.root().child("root").child("menu_backdrop").child("menu_card").child("ent_pin"))
+    assert s.modal == .None && pinned_in_use(s) == ["orders"]
+    send_msg(mut s, .TogglePin { path: "orders" })
+    assert pinned_in_use(s) == []
+}
+
+test "the menu can pin the topic of the open subscription" {
+    let s = demo_window()
+    send_msg(mut s, .SelectEntity { path: BILLING })
+    s.modal = .Menu
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, ui.Id.root().child("root").child("menu_backdrop").child("menu_card").child("ent_pin_topic"))
+    assert s.modal == .None && pinned_in_use(s) == ["order-events"]
+}
+
+test "pins keep the order of the list, not the order of pinning" {
+    let s = demo_window()
+    s.pin_all([BILLING, "payments", "orders"])
+    assert pinned_in_use(s) == ["orders", "payments", "billing-sub"]
+    s.pin_all(["order-events"])
+    assert pinned_in_use(s) == ["orders", "payments", "order-events"]
+}
+
+test "the search applies to the pinned part" {
+    let s = demo_window()
+    s.pin_all(["orders", BILLING])
+    send_msg(mut s, .SetEntityFilter { text: "billing" })
+    assert pinned_in_use(s) == ["billing-sub"]
+    send_msg(mut s, .SetEntityFilter { text: "nothing-like-this" })
+    assert pinned_in_use(s) == []
+    s.pin_all(["order-events"])
+    send_msg(mut s, .SetEntityFilter { text: "shipping" })
+    assert pinned_in_use(s) == ["order-events"]
+}
+
+test "a pin belongs to a host name and a path, whatever their case" {
+    let s = two_namespaces()
+    s.pin_all(["ORDERS"])
+    assert pinned_in_use(s) == ["orders"]
+    assert s.pinned_paths(s.parked[0].config).is_empty()
+    s.pins = [EntityPin { host: "PROD.servicebus.windows.net", path: "Only-Prod" }]
+    assert pinned_heads(s.parked[0].entities, s.pinned_paths(s.parked[0].config), "") == [1]
+    s.connect("prod.servicebus.windows.net")
+    assert pinned_in_use(s) == []
+    s.pin_all(["orders"])
+    assert s.pins.len() == 2
+}
+
+test "a pinned entity that is gone is not shown but stays remembered" {
+    let s = demo_window()
+    s.pin_all(["later"])
+    assert pinned_in_use(s) == [] && s.pins.len() == 1
+    s.entities.push(sb_core.EntityInfo { kind: .Queue, name: "later", path: "later" })
+    assert pinned_in_use(s) == ["later"]
+}
+
+test "deleting a queue drops its pin" {
+    let s = demo_window()
+    send_msg(mut s, .ToggleReadOnly)
+    s.pin_all(["orders", "payments"])
+    send_msg(mut s, .AskDeleteEntity { path: "payments" })
+    send_msg(mut s, .SetDeleteName { text: "payments" })
+    send_msg(mut s, .ConfirmDelete)
+    assert s.pins.len() == 1 && pinned_in_use(s) == ["orders"]
+}
+
+test "deleting a topic drops the pins of its subscriptions, also in another namespace" {
+    let s = two_namespaces()
+    let prod = s.parked[0].config.clone()
+    s.pins = [
+        EntityPin { host: "prod.servicebus.windows.net", path: "events" }
+        EntityPin { host: "prod.servicebus.windows.net", path: "Events/Subscriptions/a" }
+        EntityPin { host: "prod.servicebus.windows.net", path: "events-old" }
+        EntityPin { host: "dev.servicebus.windows.net", path: "events" }
+    ]
+    s.apply_change(sb_client.EntityChange { config: prod, path: "events", action: .Delete }, "")
+    assert s.pins == [EntityPin { host: "prod.servicebus.windows.net", path: "events-old" }, EntityPin { host: "dev.servicebus.windows.net", path: "events" }]
+    s.apply_change(sb_client.EntityChange { config: s.config.clone(), path: "events", action: .Delete }, "refused")
+    assert s.pins.len() == 2
+}
+
+test "pins are saved and come back, without keys or sample data" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/home")?
+        let s = fresh()
+        s.restore(.{ open: [] })
+        s.pin_all(["orders"])
+        s.save_settings(PINNED_SETTINGS)
+        assert !std.sys.Fs.exists(PINNED_SETTINGS)?
+        s.connect_with_text(WITH_KEY)
+        s.pin_all(["orders"])
+        assert s.has_unsaved_settings()
+        s.save_settings(PINNED_SETTINGS)
+        assert load_settings(PINNED_SETTINGS).pins == [EntityPin { host: "ns.servicebus.windows.net", path: "orders" }]
+        let text = std.sys.Fs.read_text(PINNED_SETTINGS)?
+        assert !text.contains("k3y") && !text.contains("SharedAccess") && !text.contains("demo")
+
+        let next = fresh()
+        next.restore(load_settings(PINNED_SETTINGS))
+        send_msg(mut next, .ToggleLook)
+        next.save_settings(PINNED_SETTINGS)
+        assert load_settings(PINNED_SETTINGS).pins.len() == 1
+
+        let other = AppState.initial(sb_core.parse_connection_string("one-off.servicebus.windows.net")?, true, "test")
+        other.restore_look(load_settings(PINNED_SETTINGS))
+        other.pin_all(["q"])
+        other.save_settings(PINNED_SETTINGS)
+        assert load_settings(PINNED_SETTINGS).pins.len() == 2
+    }
+}
+
+test "damaged pins cost neither the other settings nor the app" {
+    provide { std.sys.MemFs } {
+        for pins in ["5", "null", "[1]", "{}", "[{\"host\":7}]"] {
+            std.sys.write_text("/settings.json", "{\"light\":true,\"sidebar\":300,\"pins\":$pins}")?
+            let t = load_settings("/settings.json")
+            assert t.light && t.sidebar == 300 && t.pins.is_empty()
+        }
+    }
+    let s = fresh()
+    s.restore(.{ pins: [
+        .{}
+        .{ host: "a.servicebus.windows.net" }
+        .{ path: "q" }
+        .{ host: "A.servicebus.windows.net", path: "Q" }
+        .{ host: "a.servicebus.windows.net", path: "q" }
+        .{ host: "demo.servicebus.local", path: "orders" }
+        .{ host: WITH_KEY, path: "q" }
+        .{ host: "a.servicebus.windows.net", path: WITH_KEY }
+    ] })
+    assert s.pins == [EntityPin { host: "a.servicebus.windows.net", path: "Q" }]
+}
+
+test "a pinned row opens its entity and is marked, and its star unpins it" {
+    let s = demo_window()
+    s.pin_all(["payments", BILLING])
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, pinned_row(s, BILLING))
+    assert s.selected_entity == BILLING
+    let again = demo_scene(s)
+    click_corner(mut again, mut s, pinned_row(s, "payments").child("e_unpin"))
+    assert pinned_in_use(s) == ["billing-sub"] && s.selected_entity == BILLING
+}
+
+test "a long name does not push the star out of the list" {
+    let s = demo_window()
+    let name = "a-queue-with-a-name-that-is-much-too-long-for-the-list-on-the-left-of-the-window"
+    s.entities.push(sb_core.EntityInfo { kind: .Queue, name: name.clone(), path: name.clone(), active_count: 12345, dlq_count: 6789, requires_session: true, status: "Disabled" })
+    s.pin_all([name.clone()])
+    let scene = demo_scene(s)
+    let .Some(list) = scene.rect_of(sidebar_list()) else { assert false; return }
+    let .Some(star) = scene.rect_of(pinned_row(s, name).child("e_unpin")) else { assert false; return }
+    assert star.w > 0.0 && star.x >= list.x && star.right() <= list.right()
+    let .Some(row) = scene.rect_of(pinned_row(s, name)) else { assert false; return }
+    assert row.h < 45.0
+}
+
+test "a pinned topic shows its subscriptions and can be closed" {
+    let s = demo_window()
+    s.pin_all(["order-events", BILLING])
+    let scene = demo_scene(s)
+    assert scene.rect_of(pinned_row(s, SHIPPING)) is .Some(_)
+    click_corner(mut scene, mut s, pinned_row(s, "order-events").child("t_toggle"))
+    assert !s.shows_subscriptions("order-events")
+    let again = demo_scene(s)
+    assert again.rect_of(pinned_row(s, SHIPPING)) is .None
+    click_corner(mut again, mut s, pinned_row(s, "order-events").child("e_unpin"))
+    assert pinned_in_use(s) == ["billing-sub"]
+}
+
+test "without pins the list has no pinned part, and a folded namespace hides it" {
+    let s = demo_window()
+    assert demo_scene(s).rect_of(sidebar_list().child("pinned_sec")) is .None
+    s.pin_all(["orders"])
+    assert demo_scene(s).rect_of(sidebar_list().child("pinned_sec")) is .Some(_)
+}
+
+test "each open namespace has its own pinned part" {
+    let s = two_namespaces()
+    let prod = s.prod_id()
+    s.pins = [EntityPin { host: "prod.servicebus.windows.net", path: "only-prod" }, EntityPin { host: "dev.servicebus.windows.net", path: "only-dev" }]
+    let part = sidebar_list().child("ns_${prod}").child("pinned_sec")
+    let scene = demo_scene(s)
+    assert scene.rect_of(part) is .Some(_)
+    assert scene.rect_of(sidebar_list().child("ns_${s.namespace_id}").child("pinned_sec")) is .Some(_)
+    click_corner(mut scene, mut s, part.index(1).child("e_unpin"))
+    assert s.namespace_id != prod && s.pins == [EntityPin { host: "dev.servicebus.windows.net", path: "only-dev" }]
+    send_msg(mut s, .InNamespace { id: prod, act: .Fold })
+    assert demo_scene(s).rect_of(part) is .None
+}

@@ -244,6 +244,7 @@ fn AppState.finish_delete(mut s: AppState, c: sb_client.EntityChange, error: str
     if shown { s.modal = .None }
     s.status_text = "Deleted ${c.path}"
     s.status_is_error = false
+    s.forget_pins_of(c.config, c.path)
     if c.config != s.config { return }
     let left: Vec<sb_core.EntityInfo> = []
     let gone = false
