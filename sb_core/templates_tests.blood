@@ -1,0 +1,88 @@
+namespace sb_core
+
+const TEMPLATES_DIR: str = "/data"
+const TEMPLATES_PATH: str = "/data/templates.json"
+
+fn order_draft() -> MessageDraft {
+    MessageDraft {
+        message_id: "{{guid}}"
+        correlation_id: "c-1"
+        session_id: "s-1"
+        content_type: "application/json"
+        subject: "order"
+        body: "{\"id\":\"{{guid}}\",\"at\":\"{{now}}\",\"keep\":\"{{other}}\",\"n\":12345678901234567890}"
+        props: [DraftProp { name: "tenant", value: "acme" }, DraftProp { name: "total", value: "5", kind: .Number }, DraftProp { name: "paid", value: "true", kind: .Bool }]
+    }
+}
+
+test "templates keep every field and the types of the properties" {
+    provide { std.sys.MemFs } {
+        assert load_templates(TEMPLATES_PATH)? == []
+        save_templates(TEMPLATES_PATH, [Template { name: "Order", draft: order_draft() }, Template { name: "Empty", draft: MessageDraft { content_type: "" } }])?
+        let back = load_templates(TEMPLATES_PATH)?
+        assert back == [Template { name: "Order", draft: order_draft() }, Template { name: "Empty", draft: MessageDraft { content_type: "" } }]
+        let text = std.sys.Fs.read_text(TEMPLATES_PATH)?
+        assert text.contains("\"version\": 1") && text.contains("\"messageId\": \"{{guid}}\"") && text.contains("\"propertyTypes\"")
+    }
+}
+
+test "a damaged file of templates says so" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir(TEMPLATES_DIR)?
+        for text in ["{", "[]", "{\"version\":2,\"templates\":[]}", "{\"version\":1}", "{\"version\":1,\"templates\":[{\"message\":{\"body\":\"x\"}}]}", "{\"version\":1,\"templates\":[{\"name\":\"a\",\"message\":{}}]}", "{\"version\":1,\"templates\":[{\"name\":\"a\",\"message\":{\"body\":\"l\",\"bodyFormat\":\"amqp-value\"}}]}"] {
+            std.sys.write_text(TEMPLATES_PATH, text)?
+            assert (try load_templates(TEMPLATES_PATH)) is .Err(_)
+        }
+    }
+}
+
+test "at most 200 templates and 5 MB are saved or read" {
+    provide { std.sys.MemFs } {
+        let many: Vec<Template> = []
+        for i in 0..201u64 { many.push(Template { name: "t$i", draft: MessageDraft {} }) }
+        assert (try save_templates(TEMPLATES_PATH, many)) is .Err(_)
+        assert (try save_templates(TEMPLATES_PATH, [Template { name: "big", draft: MessageDraft { body: "x".repeat(5_000_000) } }])) is .Err(_)
+        assert !std.sys.Fs.exists(TEMPLATES_PATH)?
+        std.sys.Fs.create_dir(TEMPLATES_DIR)?
+        std.sys.Fs.write(TEMPLATES_PATH, Vec.filled(5_000_001, 32u8))?
+        assert (try load_templates(TEMPLATES_PATH)) is .Err(_)
+    }
+}
+
+test "a name of a template has 1 to 60 characters and no control characters" {
+    assert template_name_problem("a") == "" && template_name_problem("é".repeat(60)) == ""
+    for bad in ["", "é".repeat(61), "a\nb", "a\tb", "a\u{7F}", "a\u{85}"] { assert !template_name_problem(bad).is_empty() }
+}
+
+test "templates are found and replaced without regard to case" {
+    let list: Vec<Template> = [Template { name: "Été", draft: MessageDraft {} }]
+    assert find_template(list, "éTÉ") == .Some(0) && find_template(list, "other") == .None
+    let added = with_template(list, Template { name: "été", draft: order_draft() })
+    assert added.len() == 1 && added[0].name == "été" && added[0].draft == order_draft()
+    assert with_template(added, Template { name: "b", draft: MessageDraft {} }).len() == 2
+    assert without_template(added, "ÉTÉ").is_empty()
+}
+
+test "placeholders are filled in, the same guid everywhere in one message" {
+    let random: Vec<u8> = []
+    for i in 0..16u8 { random.push(i) }
+    let filled = fill_placeholders(order_draft(), random, 1_785_542_400)
+    let guid = "00010203-0405-4607-8809-0a0b0c0d0e0f"
+    assert filled.message_id == guid
+    assert filled.body == "{\"id\":\"$guid\",\"at\":\"2026-08-01T00:00:00Z\",\"keep\":\"{{other}}\",\"n\":12345678901234567890}"
+    assert filled.correlation_id == "c-1" && filled.props == order_draft().props
+    assert has_placeholder("x {{now}}") && has_placeholder("{{guid}}") && !has_placeholder("{{other}} {guid}")
+}
+
+test "what is given explicitly wins over a template, and is never filled in" {
+    let random: Vec<u8> = Vec.filled(16, 0u8)
+    let explicit = MessageDraft { body: "{{now}}", subject: "mine", props: [DraftProp { name: "tenant", value: "other" }] }
+    let out = draft_from_template(order_draft(), explicit, ["--body", "--subject", "--property"], random, 0)
+    assert out.body == "{{now}}" && out.subject == "mine" && out.correlation_id == "c-1" && out.session_id == "s-1"
+    assert out.message_id == "00000000-0000-4000-8000-000000000000"
+    assert out.props.len() == 3 && out.props[0].value == "other"
+    let plain = draft_from_template(order_draft(), MessageDraft {}, [], random, 0)
+    assert plain.content_type == "application/json" && plain.subject == "order" && !plain.body.contains("{{now}}")
+    let typed = draft_from_template(order_draft(), MessageDraft { message_id: "{{guid}}", content_type: "text/plain" }, ["--id", "--content-type"], random, 0)
+    assert typed.message_id == "{{guid}}" && typed.content_type == "text/plain"
+}

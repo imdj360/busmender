@@ -123,3 +123,11 @@ test "unclear settings commands are refused" {
         assert usage_error(line).contains(reason)
     }
 }
+
+test "changed settings and new queues are counted for the log" {
+    provide { sb_core.MemRead(settings_store()?), NotedSettings } {
+        assert act("change-settings orders --lock 2m --yes")?.tally == .Some(Tally { count: 1 })
+        assert act("change-settings orders --status paused --yes")?.tally is .None
+        assert act("create orders-2 --like orders")?.tally == .Some(Tally { count: 1 })
+    }
+}

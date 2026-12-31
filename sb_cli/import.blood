@@ -95,6 +95,11 @@ fn send_import(call: Invocation, plan: sb_core.ImportPlan) -> Output needs { sb_
     let refused: Vec<u64> = []
     for i in r.refused { refused.push(plan.places[i]) }
     let uncertain: u64 = if r.uncertain { plan.places[r.sent + r.refused.len()] } else { 0 }
+    let tally: Option<Tally> = if total == 0 {
+        .None
+    } else {
+        .Some(Tally { count: r.sent, error: if r.stopped.is_empty() { r.refusal.clone() } else { r.stopped.clone() }, uncertain: r.uncertain })
+    }
     if call.json {
         let w = std.json.Writer.new()
         w.begin_object()
@@ -109,7 +114,7 @@ fn send_import(call: Invocation, plan: sb_core.ImportPlan) -> Output needs { sb_
         w.field_bool("newIds", to.new_ids)
         w.field_str("error", if r.stopped.is_empty() { r.refusal.clone() } else { r.stopped.clone() })
         w.end_object()
-        return Output { text: pretty(w.finish()), failed }
+        return Output { text: pretty(w.finish()), failed, tally }
     }
     let notes: Vec<str> = []
     if !refused.is_empty() {
@@ -128,5 +133,5 @@ fn send_import(call: Invocation, plan: sb_core.ImportPlan) -> Output needs { sb_
     } else {
         "Sent ${r.sent} of ${counted_messages(total)} to ${printable(to.target)}."
     }
-    Output { text, note: lines(notes), failed }
+    Output { text, note: lines(notes), failed, tally }
 }

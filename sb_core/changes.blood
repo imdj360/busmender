@@ -1,0 +1,138 @@
+namespace sb_core
+
+/// The log is set aside when it passes this.
+pub const CHANGE_LOG_MAX_BYTES: u64 = 2_000_000
+const CHANGE_LOG_READ_BYTES: u64 = 8_000_000
+const DETAIL_MAX_BYTES: u64 = 500
+
+/// One change that was made to a namespace. Never holds message bodies, property values or keys.
+@derive(Eq, std.Json, std.Default)
+pub struct Change {
+    time: str = ""
+    /// window, command line or assistant.
+    from: str = ""
+    r#namespace: str = ""
+    entity: str = ""
+    change: str = ""
+    count: u64 = 0
+    target: str = ""
+    /// done, failed, unclear or stopped.
+    outcome: str = ""
+    detail: str = ""
+}
+
+/// Where the app keeps its files.
+pub fn data_folder(home: str) -> str { "$home/Library/Application Support/BusMender" }
+
+pub fn change_log_path(home: str) -> str { "${data_folder(home)}/changes.jsonl" }
+
+pub fn templates_path(home: str) -> str { "${data_folder(home)}/templates.json" }
+
+priv fn old_log_path(path: str) -> str {
+    if path.ends_with(".jsonl") { "${path[0..path.len() - 6]}.old.jsonl" } else { "$path.old" }
+}
+
+/// Adds `c` to the log in one write, so that the window and the command line can both add lines.
+pub fn append_change(path: str, c: Change) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path[0..path.rfind("/") ?? 0].clone())?
+    if std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.len >= CHANGE_LOG_MAX_BYTES { std.sys.Fs.rename(path, old_log_path(path))? }
+    let line = std.bytes.of_str("${std.json.encode(c)}\n")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 384)?
+    let written = try std.sys.Fs.write_all(fd, line.view_of())
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail e.clone() }
+}
+
+/// The newest `max` changes, newest first. Lines that cannot be read are left out.
+pub fn read_changes(path: str, max: u64) -> Vec<Change> needs { std.sys.Fs } {
+    let out: Vec<Change> = []
+    for file in [path.clone(), old_log_path(path)] {
+        if out.len() >= max { break }
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(file, CHANGE_LOG_READ_BYTES) else { continue }
+        let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+        let lines = text.split("\n")
+        let i = lines.len()
+        while i > 0 && out.len() < max {
+            i -= 1
+            let line = std.bytes.of_str(lines[i])
+            let read: Option<Change> = try std.json.Cursor.new(line.view_of()).decode<Change>()
+            if read is .Some(c) { out.push(c.clone()) }
+        }
+    }
+    out
+}
+
+/// `text` on one line, without control characters or keys, and not too long.
+pub fn clean_detail(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let size: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        if c == '\n' || c == '\r' || c == '\t' {
+            out.push(" ")
+        } else if c < 0x20 || c == 0x7F || (c == 0xC2 && text.byte(i + 1) < 0xA0) {
+            out.push("?")
+        } else {
+            out.push(text[i..i + size])
+        }
+        i += size
+    }
+    for name in ["SharedAccessKey=", "sig="] { out = without_value(out, name) }
+    if out.len() <= DETAIL_MAX_BYTES { return out }
+    "${out[0..out.floor_char_boundary(DETAIL_MAX_BYTES)]}…"
+}
+
+/// `text` with what follows each `name`, up to the next separator, replaced.
+priv fn without_value(text: str, name: str) -> str {
+    let parts = text.split(name)
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let part = parts[i].clone()
+        let end: u64 = 0
+        while end < part.len() && part.byte(end) != ';' && part.byte(end) != '&' && part.byte(end) != ' ' { end += 1 }
+        out = "$out$name***${part[end..part.len()]}"
+    }
+    out
+}
+
+/// The outcome of a change that ran to its end. `error` is empty when nothing went wrong, and
+/// `uncertain` says that the broker did not tell what became of a message.
+pub fn change_outcome(error: str, uncertain: bool) -> str {
+    let may_have_happened = error.contains("may have ") || error.contains("may still ") || error.contains("may or may not ") || error.contains("timed out") || error.contains("did not confirm") || error.contains("management request failed")
+    if uncertain || may_have_happened { "unclear" } else if error.is_empty() { "done" } else { "failed" }
+}
+
+/// What the change did, in words. A new kind of change only needs a line here.
+pub fn Change.sentence(c: Change) -> str {
+    let n = c.count
+    let messages = if n == 1 { "1 message" } else { "$n messages" }
+    let entity = c.entity
+    let target = c.target
+    let done = match c.change {
+        "replay" => "Replayed $messages from $entity to $target"
+        "send" => "Sent $messages to $target"
+        "schedule" => "Scheduled $messages on $target"
+        "cancel" => "Cancelled $n scheduled ${if n == 1 { "message" } else { "messages" }} on $entity"
+        "resend" => "Sent $n ${if n == 1 { "copy" } else { "copies" }} from $entity to $target"
+        "delete" => "Deleted $messages from $entity"
+        "purge" => "Purged $messages from $entity"
+        "move" => "Moved $messages from $entity to $target"
+        "copy" => "Copied $messages from $entity to $target"
+        "import" => "Imported $messages into $target"
+        "create" => "Created $entity"
+        "update" => "Changed the settings of $entity"
+        "delete entity" => "Deleted $entity"
+        "add filter" => "Added the filter $target to $entity"
+        "change filter" => "Changed the filter $target of $entity"
+        "delete filter" => "Deleted the filter $target from $entity"
+        _ => "${c.change}: $n on $entity"
+    }
+    let how = match c.outcome {
+        "failed" => "Failed"
+        "unclear" => "Outcome unclear"
+        "stopped" => "Stopped early"
+        _ => return done
+    }
+    if c.detail.is_empty() { "$done. $how" } else { "$done. $how: ${c.detail}" }
+}

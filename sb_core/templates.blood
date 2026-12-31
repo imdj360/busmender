@@ -1,0 +1,185 @@
+namespace sb_core
+
+pub const TEMPLATE_MAX_COUNT: u64 = 200
+pub const TEMPLATE_MAX_BYTES: u64 = 5_000_000
+const TEMPLATE_NAME_MAX: u64 = 60
+
+/// A message that was saved to be sent again, under a name.
+@derive(Eq)
+pub struct Template {
+    name: str
+    draft: MessageDraft
+}
+
+/// Why the templates cannot be read or saved.
+@derive(Eq, Show)
+pub struct TemplateError {
+    detail: str
+}
+
+/// The templates of the file at `path`, or none when there is no file. A file that holds anything
+/// else than templates fails, so that it is never overwritten.
+pub fn load_templates(path: str) -> Vec<Template> needs { std.sys.Fs } fails { TemplateError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, TEMPLATE_MAX_BYTES) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return [] }
+            fail TemplateError { detail: if kind == .Invalid { "The templates file is larger than 5 MB, or is not a file." } else { "Could not read the templates: $kind" } }
+        }
+    }
+    templates_of(bytes.view_of()) catch {
+        std.json.Bad { .. } | ImportError { .. } => fail damaged()
+        _ => ?
+    }
+}
+
+priv fn damaged() -> TemplateError { TemplateError { detail: "The templates file could not be read." } }
+
+priv fn templates_of(json: [u8]) -> Vec<Template> fails { TemplateError, ImportError, std.json.Bad } {
+    let all = std.json.Cursor.new(json)
+    let .Some(doc) = all.next_doc()? else { fail damaged() }
+    if doc.field("version")?.as_u64()? != 1 { fail damaged() }
+    let list = doc.field("templates")?
+    if !(list.kind()? is .Array) { fail damaged() }
+    let out: Vec<Template> = []
+    while list.next_elem()? is .Some(t) {
+        let name = t.field("name")?.as_str()?
+        let plan = ImportPlan {}
+        add_message(mut plan, t.field("message")?, out.len() + 1)?
+        if plan.drafts.len() != 1 || !template_name_problem(name).is_empty() || out.len() == TEMPLATE_MAX_COUNT { fail damaged() }
+        out.push(Template { name, draft: plan.drafts[0].clone() })
+    }
+    out
+}
+
+/// Writes all of `list` through a temporary file, readable only by the user when the file is new.
+pub fn save_templates(path: str, list: Vec<Template>) needs { std.sys.Fs } fails { TemplateError } {
+    if list.len() > TEMPLATE_MAX_COUNT { fail TemplateError { detail: "There can be at most $TEMPLATE_MAX_COUNT templates. Delete one first." } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.key("templates")
+    w.begin_array()
+    for t in list {
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.key("message")
+        write_draft(mut w, t.draft)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let compact = w.finish()
+    let text = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact.clone() }
+    if text.len() > TEMPLATE_MAX_BYTES { fail TemplateError { detail: "The templates would be larger than 5 MB." } }
+    try {
+        std.sys.Fs.make_dir_all(path[0..path.rfind("/") ?? 0].clone())?
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail TemplateError { detail: "Could not save the templates: $kind" }
+    }
+}
+
+/// `d` as an exported message, without what the broker assigns.
+priv fn write_draft(mut w: std.json.Writer, d: MessageDraft) {
+    w.begin_object()
+    w.field_str("messageId", d.message_id)
+    w.field_str("correlationId", d.correlation_id)
+    w.field_str("sessionId", d.session_id)
+    w.field_str("contentType", d.content_type)
+    w.field_str("subject", d.subject)
+    w.field_str("bodyFormat", if d.binary_body { "base64" } else { "text" })
+    w.field_str("body", d.body)
+    w.key("properties")
+    w.begin_object()
+    for p in d.props { w.field_str(p.name, p.value) }
+    w.end_object()
+    if d.props.any({ p => p.kind != .Text }) {
+        w.key("propertyTypes")
+        w.begin_object()
+        for p in d.props {
+            if p.kind == .Text { continue }
+            w.field_str(p.name, if p.kind == .Number { "number" } else { "bool" })
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+/// Why `name` cannot name a template, or nothing.
+pub fn template_name_problem(name: str) -> str {
+    let chars: u64 = 0
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 0x20 || c == 0x7F || (c == 0xC2 && name.byte(i + 1) < 0xA0) { return "The name has a character that cannot be used." }
+        if c < 0x80 || c >= 0xC0 { chars += 1 }
+    }
+    if chars == 0 || chars > TEMPLATE_NAME_MAX { return "Give a name of 1 to $TEMPLATE_NAME_MAX characters." }
+    ""
+}
+
+/// Where the template called `name` is, whatever its case.
+pub fn find_template(list: Vec<Template>, name: str) -> Option<u64> {
+    for i in 0..list.len() { if std.text.eq_fold(list[i].name, name) { return .Some(i) } }
+    .None
+}
+
+/// `list` with `t`, in place of the one with its name.
+pub fn with_template(list: Vec<Template>, t: Template) -> Vec<Template> {
+    let out = list.clone()
+    if find_template(list, t.name) is .Some(i) { out[i] = t.clone() } else { out.push(t.clone()) }
+    out
+}
+
+pub fn without_template(list: Vec<Template>, name: str) -> Vec<Template> {
+    let out: Vec<Template> = []
+    for t in list { if !std.text.eq_fold(t.name, name) { out.push(t.clone()) } }
+    out
+}
+
+pub fn has_placeholder(text: str) -> bool { text.contains("{{guid}}") || text.contains("{{now}}") }
+
+/// `d` with `{{guid}}` and `{{now}}` of its body and message ID filled in. `random` has to hold at
+/// least 16 bytes, and `now_secs` is in seconds since 1970.
+pub fn fill_placeholders(d: MessageDraft, random: Vec<u8>, now_secs: i64) -> MessageDraft {
+    let out = d.clone()
+    let guid = guid_text(random)
+    let now = utc_text((now_secs * 1000).to_u64())
+    out.message_id = d.message_id.replace("{{guid}}", guid).replace("{{now}}", now)
+    if !d.binary_body { out.body = d.body.replace("{{guid}}", guid).replace("{{now}}", now) }
+    out
+}
+
+/// A random (version 4) UUID.
+priv fn guid_text(random: Vec<u8>) -> str {
+    let b: Vec<u8> = []
+    for i in 0..16u64 { b.push(random[i]) }
+    b[6] = (b[6] & 0x0F) | 0x40
+    b[8] = (b[8] & 0x3F) | 0x80
+    let hex = std.enc.hex_str(b.view_of())
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+/// The message to send from `template`, where the options in `given`, as the command line names
+/// them, take their value from `explicit` instead. Only what comes from the template is filled in.
+pub fn draft_from_template(template: MessageDraft, explicit: MessageDraft, given: Vec<str>, random: Vec<u8>, now_secs: i64) -> MessageDraft {
+    let out = fill_placeholders(template, random, now_secs)
+    if given.contains("--id") { out.message_id = explicit.message_id.clone() }
+    if given.contains("--correlation-id") { out.correlation_id = explicit.correlation_id.clone() }
+    if given.contains("--session") { out.session_id = explicit.session_id.clone() }
+    if given.contains("--content-type") { out.content_type = explicit.content_type.clone() }
+    if given.contains("--subject") { out.subject = explicit.subject.clone() }
+    if given.contains("--body") {
+        out.body = explicit.body.clone()
+        out.binary_body = false
+    }
+    for p in explicit.props {
+        let replaced = false
+        for o in mut out.props {
+            if o.name != p.name { continue }
+            o = p.clone()
+            replaced = true
+        }
+        if !replaced { out.props.push(p.clone()) }
+    }
+    out
+}

@@ -101,9 +101,9 @@ test "a bad call is answered, and the server goes on" {
 
 /// Like `served`, with a server that may change things. The entity `orders` is the default.
 fn served_with_changes(lines: Vec<str>) -> str needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite, std.sys.Clock } fails { mcp.Error, mcp.stdio.Error, std.Malformed } {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
         for l in lines { std.sys.Stdio.Capture.feed_text("$l\n") }
-        serve_mcp_with_changes("orders", true)?
+        serve_mcp_with_changes("orders", true, ChangeLog { path: "", from: "assistant", r#namespace: "" })?
         std.sys.Stdio.Capture.stdout_text()?
     }
 }
@@ -201,9 +201,9 @@ test "a trace that could not search everything is an error to an assistant" {
 
 /// Like `served_with_changes`, with a server that may also delete.
 fn served_with_deletes(lines: Vec<str>) -> str needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite, std.sys.Clock } fails { mcp.Error, mcp.stdio.Error, std.Malformed } {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
         for l in lines { std.sys.Stdio.Capture.feed_text("$l\n") }
-        serve_mcp_with_deletes("orders", true)?
+        serve_mcp_with_deletes("orders", true, ChangeLog { path: "", from: "assistant", r#namespace: "" })?
         std.sys.Stdio.Capture.stdout_text()?
     }
 }

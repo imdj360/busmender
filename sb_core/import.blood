@@ -76,7 +76,7 @@ priv fn not_json(json: [u8], at: u64) -> ImportError {
 
 /// Adds the message `m`, the one at `place` in the file, to `plan`. Fields that the broker
 /// assigned, and ones that BusMender does not know, are left out.
-priv fn add_message(mut plan: ImportPlan, m: std.json.Cursor, place: u64) fails { ImportError, std.json.Bad } {
+fn add_message(mut plan: ImportPlan, m: std.json.Cursor, place: u64) fails { ImportError, std.json.Bad } {
     let who = "message $place"
     if !(m.kind()? is .Object) { fail wrong(who, "it is not a JSON object") }
     if m.opt_field("messageId")? is .Some(id) && id.kind()? is .Str {

@@ -168,7 +168,7 @@ fn preview_settings_change(entity: str, changes: Vec<sb_core.EntitySetting>, jso
 fn change_entity_settings(entity: str, changes: Vec<sb_core.EntitySetting>, json: bool) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusAdmin } fails { sb_core.SbError } {
     let (needed, told) = differences(entity, changes)?
     if !needed.is_empty() { sb_core.ServiceBusAdmin.update_entity(entity, needed)? }
-    Output { text: told_change(entity, told, true, json) }
+    Output { text: told_change(entity, told, true, json), tally: if needed.is_empty() { .None } else { .Some(Tally { count: 1 }) } }
 }
 
 fn create_like(path: str, like: str, json: bool) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusAdmin } fails { sb_core.SbError } {
@@ -191,7 +191,7 @@ fn create_like(path: str, like: str, json: bool) -> Output needs { sb_core.Servi
         w.field_str("created", path)
         w.field_str("like", like)
         w.end_object()
-        return Output { text: pretty(w.finish()), note }
+        return Output { text: pretty(w.finish()), note, tally: .Some(Tally { count: 1 }) }
     }
-    Output { text: "Created ${printable(path)} with the settings of ${printable(like)}.", note }
+    Output { text: "Created ${printable(path)} with the settings of ${printable(like)}.", note, tally: .Some(Tally { count: 1 }) }
 }

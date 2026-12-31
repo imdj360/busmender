@@ -8,6 +8,8 @@ pub struct Output {
     next_seq: u64 = 0
     /// Whether the command could not do all it was asked to.
     failed: bool = false
+    /// What it changed, for the log.
+    tally: Option<Tally> = .None
 }
 
 /// Runs a command that reads a namespace. Holds `ServiceBusRead` only, so no command can send or
@@ -15,7 +17,7 @@ pub struct Output {
 pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let json = call.json
     match call.command {
-        .Help | .Saved | .Mcp { .. } | .Send { .. } | .Import { .. } | .AddFilter { .. } | .ChangeFilter { .. } | .CopyAcross { .. } | .Create { .. } => Output { text: "" }
+        .Help | .Saved | .Templates | .Log { .. } | .Mcp { .. } | .Send { .. } | .Import { .. } | .AddFilter { .. } | .ChangeFilter { .. } | .CopyAcross { .. } | .Create { .. } => Output { text: "" }
         .Replay { entity, pick, first, .. } => preview_replay(plan_replay(entity, pick, first)?, json)
         .Purge { entity, sub_queue, seqs, .. } if !seqs.is_empty() => preview_chosen(entity, sub_queue, seqs, json)?
         .Purge { entity, sub_queue: .DeadLetter, .. } => preview_purge(entity, json)?

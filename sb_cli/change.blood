@@ -140,12 +140,14 @@ priv fn delete_chosen(entity: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>, 
         e => sb_core.DeleteReport { stopped: sb_core.error_text(e) }
     }
     let failed = r.deleted.len() < seqs.len()
+    let error = if r.stopped.is_empty() && failed { r.refusal.clone() } else { r.stopped.clone() }
+    let tally = Tally { count: r.deleted.len(), error, uncertain: r.uncertain != 0 }
     let stopped = if r.uncertain == 0 { r.stopped.clone() } else { "message ${r.uncertain}: ${r.stopped}" }
-    if json { return Output { text: result_json("deleted", r.deleted.len(), r.missing, [], false, if stopped.is_empty() { r.refusal } else { stopped }), failed } }
+    if json { return Output { text: result_json("deleted", r.deleted.len(), r.missing, [], false, if stopped.is_empty() { r.refusal } else { stopped }), failed, tally: .Some(tally) } }
     let notes: Vec<str> = []
     if !r.missing.is_empty() { notes.push("Not deleted: ${numbers(r.missing)} (${printable(r.refusal)})") }
     if !stopped.is_empty() { notes.push("Stopped early: ${printable(stopped)}") }
-    Output { text: "Deleted ${r.deleted.len()} of ${count_of(seqs.len(), sub_queue)} from ${printable(entity)}.", note: lines(notes), failed }
+    Output { text: "Deleted ${r.deleted.len()} of ${count_of(seqs.len(), sub_queue)} from ${printable(entity)}.", note: lines(notes), failed, tally: .Some(tally) }
 }
 
 /// How many messages a purge may delete, or a move may take.
@@ -214,9 +216,10 @@ priv fn move_all(entity: str, sub_queue: sb_core.SubQueue, target: str, limit: L
     let failed = !last.stopped.is_empty()
     let unclear = uncertain_text(last, entity)
     let why = if unclear.is_empty() { last.stopped.clone() } else { "${last.stopped}. $unclear" }
-    if json { return Output { text: result_json("moved", moved, [], [], limit.more || failed, why), failed } }
+    let tally = Tally { count: moved, error: last.stopped.clone(), uncertain: last.uncertain != 0 }
+    if json { return Output { text: result_json("moved", moved, [], [], limit.more || failed, why), failed, tally: .Some(tally) } }
     let note = if failed { "Stopped early: ${printable(why)}" } else if limit.more { "There may be more. Run it again for the rest." } else { "" }
-    Output { text: "Moved ${count_of(moved, sub_queue)} from ${printable(entity)} to ${printable(target)}.", note, failed }
+    Output { text: "Moved ${count_of(moved, sub_queue)} from ${printable(entity)} to ${printable(target)}.", note, failed, tally: .Some(tally) }
 }
 
 fn preview_empty(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
@@ -257,11 +260,18 @@ priv fn cancelled(target: str, wanted: u64, r: sb_core.CancelReport, json: bool)
     let n = r.cancelled.len()
     let failed = n < wanted
     let stopped = if r.uncertain == 0 { r.stopped.clone() } else { "message #${r.uncertain} may or may not be cancelled: ${r.stopped}" }
-    if json { return Output { text: result_json("cancelled", n, [], r.refused, false, if stopped.is_empty() { r.refusal.clone() } else { stopped }), failed } }
+    let error = if stopped.is_empty() && failed { r.refusal.clone() } else { stopped.clone() }
+    let tally = Tally { count: n, error, uncertain: r.uncertain != 0 }
+    if json { return Output { text: result_json("cancelled", n, [], r.refused, false, if stopped.is_empty() { r.refusal.clone() } else { stopped }), failed, tally: .Some(tally) } }
     let notes: Vec<str> = []
     if !r.refused.is_empty() { notes.push("Not scheduled, or already sent or cancelled: ${numbers(r.refused)} (${printable(r.refusal)})") }
     if !stopped.is_empty() { notes.push("Stopped early: ${printable(stopped)}") }
-    Output { text: "Cancelled $n of ${scheduled_count(wanted)} on ${printable(target)}.", note: lines(notes), failed }
+    Output { text: "Cancelled $n of ${scheduled_count(wanted)} on ${printable(target)}.", note: lines(notes), failed, tally: .Some(tally) }
+}
+
+fn counted(move out: Output, move tally: Tally) -> Output {
+    out.tally = .Some(tally)
+    out
 }
 
 fn scheduled_count(n: u64) -> str { if n == 1 { "1 scheduled message" } else { "$n scheduled messages" } }
@@ -272,7 +282,7 @@ pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
         .Send { entity, draft, at: .Some(at) } => {
             let due_ms = sb_core.parse_send_time(at, std.time.wall_ns() / 1_000_000_000)?
             let target = sb_core.send_target(entity)
-            scheduled(target, sb_core.ServiceBusWrite.schedule(target, draft, due_ms)?, sb_core.utc_text(due_ms), call.json)
+            counted(scheduled(target, sb_core.ServiceBusWrite.schedule(target, draft, due_ms)?, sb_core.utc_text(due_ms), call.json), Tally { count: 1 })
         }
         .Cancel { entity, seqs, confirmed: true } => {
             let target = sb_core.send_target(entity)
@@ -282,7 +292,7 @@ pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
         .Send { entity, draft, .. } => {
             let target = sb_core.send_target(entity)
             sb_core.ServiceBusWrite.send(target, draft)?
-            Output { text: if call.json { result_json("sent", 1, [], [], false, "") } else { "Sent 1 message to ${printable(target)}." } }
+            Output { text: if call.json { result_json("sent", 1, [], [], false, "") } else { "Sent 1 message to ${printable(target)}." }, tally: .Some(Tally { count: 1 }) }
         }
         .Replay { entity, pick, first, confirmed: true } => replay_all(plan_replay(entity, pick, first)?, call.json)
         .Purge { entity, sub_queue, seqs, confirmed: true } if !seqs.is_empty() => {
@@ -305,6 +315,7 @@ priv fn replay_all(p: ReplayPlan, json: bool) -> Output needs { sb_core.ServiceB
     let skipped: Vec<u64> = []
     let refusal = ""
     let stopped = ""
+    let uncertain = false
     let first: u64 = 0
     while first < p.items.len() && stopped.is_empty() {
         let batch: Vec<sb_core.ReplayItem> = []
@@ -316,10 +327,17 @@ priv fn replay_all(p: ReplayPlan, json: bool) -> Output needs { sb_core.ServiceB
         replayed += r.replayed.len()
         if refusal.is_empty() { refusal = r.refusal.clone() }
         for seq in r.refused { skipped.push(seq) }
+        uncertain = uncertain || r.uncertain != 0
         stopped = if r.uncertain == 0 { r.stopped.clone() } else { "message ${r.uncertain}: ${r.stopped}" }
     }
     let wanted = p.items.len() + p.missing.len()
     let failed = replayed < wanted || wanted == 0
+    let tally: Option<Tally> = if p.items.is_empty() {
+        .None
+    } else {
+        let error = if !stopped.is_empty() { stopped.clone() } else if !refusal.is_empty() { refusal.clone() } else if !p.missing.is_empty() { missing_text(p) } else { "" }
+        .Some(Tally { count: replayed, error, uncertain })
+    }
     if json {
         let error = if !stopped.is_empty() {
             stopped
@@ -332,7 +350,7 @@ priv fn replay_all(p: ReplayPlan, json: bool) -> Output needs { sb_core.ServiceB
         } else {
             ""
         }
-        return Output { text: result_json("replayed", replayed, p.missing, skipped, p.more || p.left > 0, error), failed }
+        return Output { text: result_json("replayed", replayed, p.missing, skipped, p.more || p.left > 0, error), failed, tally }
     }
     if p.items.is_empty() { return Output { text: "", note: no_match(p), failed } }
     let notes: Vec<str> = []
@@ -341,12 +359,14 @@ priv fn replay_all(p: ReplayPlan, json: bool) -> Output needs { sb_core.ServiceB
     if !stopped.is_empty() { notes.push("Stopped early: ${printable(stopped)}") }
     if p.left > 0 { notes.push("${p.left} more match. 'busmender reasons ${printable(p.source)}' shows whether any failed again.") }
     if p.more && !failed { notes.push("Only the first $REPLAY_REACH dead letters were looked at. Run it again for the rest.") }
-    Output { text: "Replayed $replayed of ${count_of(wanted, .DeadLetter)} to ${printable(p.target)}.", note: lines(notes), failed }
+    Output { text: "Replayed $replayed of ${count_of(wanted, .DeadLetter)} to ${printable(p.target)}.", note: lines(notes), failed, tally }
 }
 
 fn purge_all(entity: str, sub_queue: sb_core.SubQueue, limit: Limit, json: bool) -> Output needs { sb_core.ServiceBusWrite } {
     let removed: u64 = 0
     let stopped = if limit.more { "there may be more. Run it again for the rest" } else { "" }
+    let error = ""
+    let cut = limit.more
     while removed < limit.count {
         let left = limit.count - removed
         let batch = if left < PURGE_BATCH.to_u64() { left.to_u32() } else { PURGE_BATCH }
@@ -356,15 +376,19 @@ fn purge_all(entity: str, sub_queue: sb_core.SubQueue, limit: Limit, json: bool)
         removed += r.removed.to_u64()
         if !r.stopped.is_empty() || r.removed < batch {
             stopped = r.stopped.clone()
+            error = r.stopped.clone()
+            cut = false
             break
         }
     }
     let failed = !stopped.is_empty()
-    if json { return Output { text: result_json("deleted", removed, [], [], failed, stopped), failed } }
+    let tally = Tally { count: removed, error, stopped: cut }
+    if json { return Output { text: result_json("deleted", removed, [], [], failed, stopped), failed, tally: .Some(tally) } }
     Output {
         text: "Deleted ${count_of(removed, sub_queue)} from ${printable(entity)}."
         note: if failed { "Stopped early: ${printable(stopped)}" } else { "" }
         failed
+        tally: .Some(tally)
     }
 }
 

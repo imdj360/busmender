@@ -1,0 +1,280 @@
+namespace sb_app
+
+/// What the user does with templates in the send dialog.
+pub enum TemplateAct {
+    /// Shows the list of saved templates, or hides it.
+    Pick
+    Choose { name: str }
+    /// Asks whether to delete a template; an empty name withdraws the question.
+    AskDelete { name: str }
+    Delete { name: str }
+    /// Asks for the name to save the message under.
+    Name
+    SetName { text: str }
+    Save
+    Replace
+    /// Leaves the name field.
+    Back
+}
+
+/// What has yet to be written to the file.
+pub enum TemplateWrite {
+    Save { template: sb_core.Template, replace: bool }
+    Delete { name: str }
+}
+
+/// The templates as the send dialog shows them.
+@derive(std.Default)
+pub struct TemplateBook {
+    list: Vec<sb_core.Template> = []
+    wants_read: bool = false
+    /// The file cannot be read, so nothing is saved.
+    unreadable: bool = false
+    /// What went wrong.
+    problem: str = ""
+    picking: bool = false
+    deleting: str = ""
+    naming: bool = false
+    name: str = ""
+    /// The name is taken, and the user decides whether to replace that one.
+    replacing: bool = false
+    pending: Option<TemplateWrite> = .None
+    /// Random bytes for the next `{{guid}}`.
+    random: Vec<u8> = []
+}
+
+fn AppState.open_templates(mut s: AppState) {
+    s.templates = TemplateBook { wants_read: true }
+}
+
+fn AppState.on_template(mut s: AppState, move act: TemplateAct) {
+    match move act {
+        .Pick => {
+            s.templates.picking = !s.templates.picking
+            s.templates.deleting = ""
+        }
+        .Choose { name } => { s.choose_template(name) }
+        .AskDelete { name } => { s.templates.deleting = name }
+        .Delete { name } => {
+            s.templates.deleting = ""
+            if !s.templates.unreadable { s.templates.pending = .Some(.Delete { name }) }
+        }
+        .Name => {
+            if s.templates.unreadable { return }
+            s.templates.naming = true
+            s.templates.name = ""
+            s.templates.replacing = false
+            s.templates.problem = ""
+        }
+        .SetName { text } => {
+            if text == s.templates.name { return }
+            s.templates.name = text
+            s.templates.replacing = false
+            s.templates.problem = ""
+        }
+        .Save => { s.save_template(false) }
+        .Replace => { s.save_template(true) }
+        .Back => {
+            s.templates.naming = false
+            s.templates.problem = ""
+        }
+    }
+}
+
+/// Everything but the target and the time of delivery.
+priv fn AppState.choose_template(mut s: AppState, name: str) {
+    s.templates.picking = false
+    let .Some(i) = sb_core.find_template(s.templates.list, name) else { return }
+    let d = s.templates.list[i].draft.clone()
+    if d.binary_body {
+        s.send_error = "The body of this template is not text, so only the command line can send it."
+        return
+    }
+    s.send_msg_id = d.message_id.clone()
+    s.send_corr_id = d.correlation_id.clone()
+    s.send_session_id = d.session_id.clone()
+    s.send_content_type = d.content_type.clone()
+    s.send_subject = d.subject.clone()
+    s.send_body = TextBox.of(d.body.clone())
+    s.send_props = d.props.clone()
+    s.send_error = ""
+}
+
+priv fn AppState.save_template(mut s: AppState, replace: bool) {
+    if !s.templates.naming || s.templates.unreadable { return }
+    let name = s.templates.name.trim()
+    s.templates.problem = sb_core.template_name_problem(name)
+    if !s.templates.problem.is_empty() { return }
+    if !s.props_are_ready() {
+        s.templates.naming = false
+        return
+    }
+    let template = sb_core.Template { name, draft: s.edited_draft() }
+    s.templates.pending = .Some(.Save { template, replace })
+}
+
+/// Reads and writes the templates as the dialog asked for. Returns whether anything on screen may
+/// have changed.
+pub fn AppState.pump_templates(mut s: AppState, path: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if s.modal != .Send { return false }
+    if s.templates.random.is_empty() {
+        if (try std.sys.Random.bytes(16)) is .Ok(bytes) { s.templates.random = bytes.clone() }
+    }
+    let changed = false
+    if s.templates.wants_read {
+        s.templates.wants_read = false
+        changed = true
+        try {
+            s.templates.list = sb_core.load_templates(path)?
+        } catch {
+            sb_core.TemplateError { detail } => { s.refuse_templates(detail) }
+        }
+    }
+    let pending = std.mem.take(mut s.templates.pending)
+    if pending is .Some(write) {
+        changed = true
+        s.write_templates(path, write)
+    }
+    changed
+}
+
+priv fn AppState.refuse_templates(mut s: AppState, why: str) {
+    s.templates.unreadable = true
+    s.templates.naming = false
+    s.templates.problem = why.clone()
+}
+
+/// Reads the file again first, so that what another window saved is kept.
+priv fn AppState.write_templates(mut s: AppState, path: str, write: TemplateWrite) needs { std.sys.Fs } {
+    let now: Vec<sb_core.Template> = []
+    try {
+        now = sb_core.load_templates(path)?
+    } catch {
+        sb_core.TemplateError { detail } => {
+            s.refuse_templates(detail)
+            return
+        }
+    }
+    let next = match write {
+        .Save { template, replace } => {
+            if !replace && sb_core.find_template(now, template.name) is .Some(_) {
+                s.templates.list = now
+                s.templates.replacing = true
+                return
+            }
+            sb_core.with_template(now, template)
+        }
+        .Delete { name } => sb_core.without_template(now, name)
+    }
+    try {
+        sb_core.save_templates(path, next)?
+        s.templates.list = next
+        s.templates.problem = ""
+        if write is .Save { .. } { s.templates.naming = false }
+    } catch {
+        sb_core.TemplateError { detail } => { s.templates.problem = detail.clone() }
+    }
+}
+
+priv fn AppState.has_typed_placeholder(s: AppState) -> bool {
+    s.send_mode == .New && (sb_core.has_placeholder(s.send_body.text) || sb_core.has_placeholder(s.send_msg_id))
+}
+
+/// What is sent: a new message has its placeholders filled in.
+fn AppState.outgoing_draft(s: AppState) -> sb_core.MessageDraft {
+    let d = s.edited_draft()
+    if !s.has_typed_placeholder() { return d }
+    let random = s.templates.random.clone()
+    if random.len() < 16 {
+        let input = std.bytes.of_str("${std.perf.now_ns()} ${s.clock_secs}")
+        let key = std.bytes.of_str("placeholder-guid")
+        let digest = std.crypto.hmac_sha256(key.view_of(), input.view_of())
+        random = []
+        for i in 0..16u64 { random.push(digest[i]) }
+    }
+    sb_core.fill_placeholders(d, random, s.clock_secs)
+}
+
+/// The top row of the send dialog: its title, and what can be done with templates.
+fn draw_template_bar(s: AppState, title: str, mut v: ui.View<Msg>) needs { Look } {
+    let t = s.templates
+    let title_st = text_style(mut v, col_text(), font_bold(15.0))
+    let red_st = text_style(mut v, col_red(), font_regular(12.0))
+    v.row("tp_bar", ui.Box { w: .Fill, h: ui.Sizing.fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+        if s.send_mode != .New {
+            v.text("sm_title", title, title_st)
+            return
+        }
+        if t.naming {
+            v.key(.Enter, ui.Mods {}, .Template { act: if t.replacing { .Replace } else { .Save } })
+            v.text("tp_name_l", "Save as template", title_st)
+            v.field("tp_name", "Name", t.name, ui.FieldSpec { w: ui.Sizing.fixed(280.0), h: ui.Sizing.fixed(32.0), style: input_style(mut v, t.name) }, { move text => Msg.Template { act: .SetName { text } } })
+            if t.replacing {
+                v.button_styled("tp_replace", "Replace", btn_primary_style(mut v, true), .Template { act: .Replace })
+            } else {
+                v.button_styled("tp_save", "Save", btn_primary_style(mut v, true), .Template { act: .Save })
+            }
+            v.button_styled("tp_back", "Cancel", btn_secondary_style(mut v), .Template { act: .Back })
+            let note = if t.replacing { "A template with this name exists." } else { t.problem.clone() }
+            if !note.is_empty() { v.text("tp_problem", note, red_st) }
+            return
+        }
+        v.text("sm_title", title, title_st)
+        v.spacer("tp_sp", .Fill, .Hug)
+        if !t.problem.is_empty() { v.text("tp_problem", fit_text(mut v, t.problem, font_regular(12.0), 430.0), red_st) }
+        v.button_styled("tp_pick", "Template ▾", btn_secondary_style(mut v), .Template { act: .Pick })
+        v.button_styled("tp_new", "Save as Template…", if t.unreadable { btn_primary_style(mut v, false) } else { btn_secondary_style(mut v) }, .Template { act: .Name })
+    }
+}
+
+fn draw_template_note(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    if s.send_mode == .New { v.text("tp_saved_here", "Templates are saved on this Mac, with the message body.", text_style(mut v, col_text_muted(), font_regular(11.0))) }
+}
+
+fn draw_placeholder_note(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    if s.has_typed_placeholder() { v.text("tp_holds", "{{guid}} and {{now}} are filled in when the message is sent.", text_style(mut v, col_text_muted(), font_regular(11.0))) }
+}
+
+const TEMPLATE_ROW_H: f32 = 34.0
+/// Rows of the list of templates that are visible at once.
+const TEMPLATE_ROWS: u64 = 9
+
+/// The list of saved templates, above the send dialog.
+fn draw_template_list(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let t = s.templates
+    if !t.picking { return }
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
+    let rows = std.num.max(std.num.min(t.list.len(), TEMPLATE_ROWS), 1)
+    v.col("tp_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Template { act: .Pick })
+        v.col("tp_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.text("tp_title", "Saved templates", text_style(mut v, col_text(), font_bold(15.0)))
+            if !t.problem.is_empty() { v.text("tp_list_problem", t.problem, text_style(mut v, col_red(), font_regular(12.0))) }
+            v.scroll("tp_list", ui.Box { w: .Fill, h: ui.Sizing.fixed(rows.to_f32() * TEMPLATE_ROW_H) }) { mut v =>
+                for i in 0..t.list.len() { draw_template_row(t.list[i].name, t.deleting == t.list[i].name, i, mut v) }
+                if t.list.is_empty() && !t.unreadable { v.text("tp_none", "No templates saved yet.", sub_st) }
+            }
+            v.row("tp_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("tp_btn_sp", .Fill, .Hug)
+                v.button_styled("tp_close", "Back", btn_secondary_style(mut v), .Template { act: .Pick })
+            }
+        }
+    }
+}
+
+priv fn draw_template_row(name: str, asked: bool, ix: u64, mut v: ui.View<Msg>) needs { Look } {
+    let st = v.style(ui.Style { bg: .Some(col_clear()), hover_bg: .Some(col_card_hover()), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row_ix(ix, ui.Box { w: .Fill, h: ui.Sizing.fixed(TEMPLATE_ROW_H), gap: 8.0, align: .Center }) { mut v =>
+        v.row("tp_choose", ui.Box { w: .Fill, h: ui.Sizing.fixed(TEMPLATE_ROW_H - 2.0), align: .Center, style: st }) { mut v =>
+            v.on_click(.Template { act: .Choose { name: name.clone() } })
+            v.text("name", fit_text(mut v, name, font_medium(12.5), 320.0), text_style(mut v, col_text(), font_medium(12.5)))
+        }
+        if asked {
+            v.button_styled("tp_yes", "Delete", btn_danger_style(mut v, true), .Template { act: .Delete { name: name.clone() } })
+            v.button_styled("tp_no", "Keep", small_button_style(mut v, true), .Template { act: .AskDelete { name: "" } })
+        } else {
+            v.button_styled("tp_del", "✕", small_button_style(mut v, true), .Template { act: .AskDelete { name: name.clone() } })
+        }
+    }
+}

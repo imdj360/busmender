@@ -79,7 +79,7 @@ pub fn run_manage(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
     match call.command {
         .AddFilter { entity, name, filter, action } => {
             sb_core.ServiceBusAdmin.put_rule(entity, sb_core.SubscriptionRule { name: name.clone(), filter: filter.clone(), action: action.clone() }, false)?
-            managed("added", name, entity, call.json)
+            counted(managed("added", name, entity, call.json), Tally { count: 1 })
         }
         .ChangeFilter { entity, name, filter, action } => {
             let before = rule_named(entity, name)?
@@ -87,18 +87,18 @@ pub fn run_manage(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
             if filter is .Some(f) { rule.filter = f.clone() }
             if action is .Some(a) { rule.action = a.clone() }
             sb_core.ServiceBusAdmin.put_rule(entity, rule, true)?
-            let out = managed("changed", name, entity, call.json)
+            let out = counted(managed("changed", name, entity, call.json), Tally { count: 1 })
             let old = "It was: ${printable(before.filter.text())}${if before.action.is_empty() { "" } else { "; action: ${printable(before.action)}" }}"
             out.note = if out.note.is_empty() { old } else { "$old\n${out.note}" }
             out
         }
         .DeleteFilter { entity, name, confirmed: true } => {
             sb_core.ServiceBusAdmin.delete_rule(entity, name)?
-            managed("deleted", name, entity, call.json)
+            counted(managed("deleted", name, entity, call.json), Tally { count: 1 })
         }
         .Delete { entity, confirmed: true } => {
             sb_core.ServiceBusAdmin.delete_entity(entity)?
-            Output { text: if call.json { managed_json("deleted", entity, "") } else { "Deleted ${printable(entity)}." } }
+            Output { text: if call.json { managed_json("deleted", entity, "") } else { "Deleted ${printable(entity)}." }, tally: .Some(Tally { count: 1 }) }
         }
         .ChangeSettings { entity, changes, confirmed: true } => change_entity_settings(entity, changes, call.json)?
         .Create { path, like } => create_like(path, like, call.json)?

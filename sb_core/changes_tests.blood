@@ -1,0 +1,107 @@
+namespace sb_core
+
+const LOG_PATH: str = "/home/BusMender/changes.jsonl"
+const OLD_LOG_PATH: str = "/home/BusMender/changes.old.jsonl"
+
+fn replayed(n: u64) -> Change {
+    Change { time: "2026-12-31T08:00:00Z", from: "window", r#namespace: "ns.example", entity: "orders", change: "replay", count: n, target: "orders", outcome: "done" }
+}
+
+test "each change is one line of JSON, appended" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/home")?
+        append_change(LOG_PATH, replayed(1))?
+        append_change(LOG_PATH, replayed(2))?
+        let lines = std.sys.Fs.read_text(LOG_PATH)?.trim().split("\n")
+        assert lines.len() == 2
+        assert lines[0] == "{\"time\":\"2026-12-31T08:00:00Z\",\"from\":\"window\",\"namespace\":\"ns.example\",\"entity\":\"orders\",\"change\":\"replay\",\"count\":1,\"target\":\"orders\",\"outcome\":\"done\",\"detail\":\"\"}"
+        assert read_changes(LOG_PATH, 10) == [replayed(2), replayed(1)]
+        assert read_changes(LOG_PATH, 1) == [replayed(2)]
+        assert read_changes("/nowhere/changes.jsonl", 10) == []
+    }
+}
+
+test "a log over 2 MB is set aside, and still read" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/BusMender")?
+        std.sys.Fs.write(OLD_LOG_PATH, std.bytes.of_str("older\n"))?
+        let long = replayed(7)
+        long.detail = "x".repeat(400)
+        let line = std.json.encode(long)
+        let full = std.bytes.Bytes.new()
+        while full.len() < CHANGE_LOG_MAX_BYTES {
+            full.push_str(line)
+            full.push_str("\n")
+        }
+        std.sys.Fs.write_atomic(LOG_PATH, full.view_of())?
+        append_change(LOG_PATH, replayed(9))?
+        assert std.sys.Fs.read_text(LOG_PATH)?.trim().split("\n").len() == 1
+        assert std.sys.Fs.read_text(OLD_LOG_PATH)?.starts_with(line)
+        let newest = read_changes(LOG_PATH, 3)
+        assert newest.len() == 3 && newest[0] == replayed(9) && newest[1] == long
+    }
+}
+
+test "lines that cannot be read are skipped" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/BusMender")?
+        std.sys.Fs.write(LOG_PATH, std.bytes.of_str("not json\n{\"change\":\"send\",\"count\":3}\n{\"trunc"))?
+        let found = read_changes(LOG_PATH, 10)
+        assert found.len() == 1 && found[0].change == "send" && found[0].count == 3
+    }
+}
+
+test "details are one line without keys, and not too long" {
+    assert clean_detail("a\nb\tc\u{1B}d") == "a b c?d"
+    let key = clean_detail("failed for Endpoint=sb://x/;SharedAccessKeyName=n;SharedAccessKey=s3cr3t=;EntityPath=q and SharedAccessSignature sr=a&sig=abc%3D&se=1")
+    assert !key.contains("s3cr3t") && !key.contains("abc%3D") && key.contains("EntityPath=q")
+    let long = clean_detail("é".repeat(1000))
+    assert long.len() <= 600 && long.ends_with("…")
+}
+
+test "an outcome is unclear when the change may have happened" {
+    for text in ["connection failed: AMQP operation timed out", "no answer; the message may have been scheduled", "the broker did not confirm the deletion of 3 more"] {
+        assert change_outcome(text, false) == "unclear"
+    }
+    assert change_outcome("Service Bus refused: no", false) == "failed"
+    assert change_outcome("message #7 not found among 3 available active messages; it may be locked by another receiver", false) == "failed"
+    assert change_outcome("connection lost; the message may have been scheduled", false) == "unclear"
+    assert change_outcome("", false) == "done"
+    assert change_outcome("", true) == "unclear"
+}
+
+test "changes read as sentences" {
+    assert replayed(12).sentence() == "Replayed 12 messages from orders to orders"
+    let c = replayed(1)
+    c.target = "billing"
+    for (kind, want) in [
+        ("send", "Sent 1 message to billing"),
+        ("schedule", "Scheduled 1 message on billing"),
+        ("cancel", "Cancelled 1 scheduled message on orders"),
+        ("resend", "Sent 1 copy from orders to billing"),
+        ("delete", "Deleted 1 message from orders"),
+        ("purge", "Purged 1 message from orders"),
+        ("move", "Moved 1 message from orders to billing"),
+        ("copy", "Copied 1 message from orders to billing"),
+        ("import", "Imported 1 message into billing"),
+        ("create", "Created orders"),
+        ("update", "Changed the settings of orders"),
+        ("delete entity", "Deleted orders"),
+        ("add filter", "Added the filter billing to orders"),
+        ("change filter", "Changed the filter billing of orders"),
+        ("delete filter", "Deleted the filter billing from orders"),
+        ("something new", "something new: 1 on orders"),
+    ] {
+        c.change = kind.clone()
+        assert c.sentence() == want
+    }
+    c.change = "send"
+    c.outcome = "failed"
+    c.detail = "no"
+    assert c.sentence() == "Sent 1 message to billing. Failed: no"
+    c.outcome = "unclear"
+    assert c.sentence() == "Sent 1 message to billing. Outcome unclear: no"
+    c.outcome = "stopped"
+    c.detail = ""
+    assert c.sentence() == "Sent 1 message to billing. Stopped early"
+}

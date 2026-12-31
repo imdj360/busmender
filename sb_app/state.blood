@@ -34,6 +34,8 @@ pub enum ModalKind {
     Import
     CopyAcross
     CancelAll
+    /// The log of changes.
+    Log
 }
 
 /// What the send dialog does when submitted.
@@ -175,6 +177,8 @@ pub enum Msg {
     InNamespace { id: u64, act: NamespaceAct }
     Import { act: ImportAct }
     CancelAll { act: CancelAllAct }
+    Template { act: TemplateAct }
+    Log { act: LogAct }
     Quit
 }
 
@@ -302,6 +306,8 @@ pub struct AppState {
     last_scan_id: u64 = 0
     /// Searches for scheduled messages without an answer, also those of earlier dialogs.
     scans_running: u32 = 0
+    templates: TemplateBook = TemplateBook {}
+    journal: Journal = Journal {}
     pending_settings: Option<sb_client.SettingsRequest> = .None
     pending_rules: Option<sb_client.SettingsRequest> = .None
     reads_running: u32 = 0
@@ -689,11 +695,11 @@ fn AppState.set_replay_source(mut s: AppState, m: sb_core.ServiceBusMessage) {
 }
 
 fn AppState.send_in_demo(mut s: AppState, due_ms: u64) -> u64 fails { sb_core.SbError } {
-    if due_ms > 0 { return s.mem_store.schedule(s.send_entity, s.edited_draft(), due_ms)? }
+    if due_ms > 0 { return s.mem_store.schedule(s.send_entity, s.outgoing_draft(), due_ms)? }
     if s.send_mode == .ResendCopy {
         return s.mem_store.resend(s.replay_source_entity, s.send_entity, s.replay_source_seq, s.edited_draft())?
     }
-    s.mem_store.send(s.send_entity, s.edited_draft())?
+    s.mem_store.send(s.send_entity, s.outgoing_draft())?
 }
 
 fn AppState.write_is_busy(s: AppState) -> bool {
@@ -896,6 +902,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.send_props = []
             s.send_error = ""
             s.replay_source_seq = 0
+            s.open_templates()
             s.modal = .Send
         }
         .OpenEditResend => {
@@ -997,7 +1004,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.reload_demo_messages()
             } else {
                 s.modal = .None
-                s.start_live_write(if s.send_mode == .ResendCopy { .Resend } else { .Send }, .Some(s.edited_draft()), due_ms)
+                s.start_live_write(if s.send_mode == .ResendCopy { .Resend } else { .Send }, .Some(s.outgoing_draft()), due_ms)
                 s.status_text = if due_ms > 0 { "Scheduling via AMQP 1.0..." } else { "Sending via AMQP 1.0..." }
             }
         }
@@ -1089,6 +1096,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ConfirmDelete => { s.confirm_delete() }
         .Import { act } => { s.on_import(move act) }
         .CancelAll { act } => { s.on_cancel_all(move act) }
+        .Template { act } => { s.on_template(move act) }
+        .Log { act } => { s.on_log(move act) }
         .Quit => {
             cmds.quit()
         }

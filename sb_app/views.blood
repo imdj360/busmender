@@ -45,7 +45,10 @@ priv fn draw_window(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             .Welcome => draw_welcome_modal(mut v)
             .SignIn => draw_sign_in_modal(s, mut v)
             .Connect => draw_connect_modal(s, mut v)
-            .Send => draw_send_modal(s, mut v)
+            .Send => {
+                draw_send_modal(s, mut v)
+                draw_template_list(s, mut v)
+            }
             .ReplayNewId => draw_replay_id_modal(s, mut v)
             .ReplayGroup => draw_replay_group_modal(s, mut v)
             .Purge => draw_purge_modal(s, mut v)
@@ -60,6 +63,7 @@ priv fn draw_window(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             .Import => draw_import_modal(s, mut v)
             .CopyAcross => draw_copy_across_modal(s, mut v)
             .CancelAll => draw_cancel_all_modal(s, mut v)
+            .Log => draw_log_modal(s, mut v)
             .None => ()
         }
     }
@@ -447,7 +451,6 @@ priv fn draw_entity_option(mut v: ui.View<Msg>, key: str, label: str, on: bool, 
 
 priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     let (backdrop_st, card_st) = dialog_styles(mut v)
-    let title_st = text_style(mut v, col_text(), font_bold(15.0))
     let lbl_st = text_style(mut v, col_text_secondary(), font_medium(11.5))
     let title = match s.send_mode {
         .New => "Send Message"
@@ -464,7 +467,7 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     v.col("send_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
         close_on_escape(mut v)
         v.col("send_card", ui.Box { w: ui.Sizing.fixed(900.0), h: .Hug, gap: 10.0, style: card_st }) { mut v =>
-            v.text("sm_title", title, title_st)
+            draw_template_bar(s, title, mut v)
             draw_where(s, mut v)
 
             if s.edit_repeats_id() {
@@ -524,11 +527,13 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
                     } else {
                         draw_body_box(mut v, "sm_body", s.send_body, "Text or JSON")
                     }
+                    draw_placeholder_note(s, mut v)
                 }
             }
 
             if !s.send_error.is_empty() { v.text("sm_error", s.send_error, text_style(mut v, col_red(), font_regular(12.0))) }
             v.row("sm_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                draw_template_note(s, mut v)
                 v.spacer("sm_sp", .Fill, .Hug)
                 v.button_styled("sm_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
                 v.button_styled("sm_submit", submit_label, btn_primary_style(mut v, s.can_write()), .SubmitSend)

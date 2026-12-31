@@ -28,6 +28,7 @@ fn cancel_all(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRead,
     let cancelled: u64 = 0
     let delivered: Vec<u64> = []
     let stopped = ""
+    let uncertain = false
     let first: u64 = 0
     while first < total && stopped.is_empty() {
         let end = std.num.min(first + sb_core.CANCEL_BATCH, total)
@@ -37,14 +38,16 @@ fn cancel_all(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRead,
         first = end
         cancelled += r.cancelled.len()
         for seq in r.refused { delivered.push(seq) }
+        uncertain = r.uncertain != 0
         stopped = if r.uncertain == 0 { r.stopped.clone() } else { "message #${r.uncertain} may or may not be cancelled: ${r.stopped}" }
     }
     let failed = !stopped.is_empty()
-    if json { return Output { text: result_json("cancelled", cancelled, [], delivered, found.more, stopped), failed } }
+    let tally = Tally { count: cancelled, error: stopped.clone(), uncertain, stopped: found.more }
+    if json { return Output { text: result_json("cancelled", cancelled, [], delivered, found.more, stopped), failed, tally: if total == 0 { .None } else { .Some(tally) } } }
     if total == 0 { return Output { text: "${printable(entity)} has no scheduled messages." } }
     let notes: Vec<str> = []
     if !delivered.is_empty() { notes.push("${delivered.len()} had already been delivered.") }
     if failed { notes.push("Stopped early: ${printable(stopped)}") }
     if found.more && !failed { notes.push("More are scheduled. Run it again for the rest.") }
-    Output { text: "Cancelled $cancelled of ${scheduled_count(total)} on ${printable(entity)}.", note: lines(notes), failed }
+    Output { text: "Cancelled $cancelled of ${scheduled_count(total)} on ${printable(entity)}.", note: lines(notes), failed, tally: .Some(tally) }
 }

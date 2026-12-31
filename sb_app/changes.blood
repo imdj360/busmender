@@ -1,0 +1,222 @@
+namespace sb_app
+
+/// Changes that the dialog shows.
+const LOG_SHOWN: u64 = 200
+const LOG_ROWS_H: f32 = 380.0
+
+/// What the user does with the log of changes.
+@derive(Copy)
+pub enum LogAct {
+    Open
+}
+
+/// A change that has not ended yet, which a batched one adds to batch by batch.
+pub struct OpenChange {
+    change: sb_core.Change
+    /// The broker did not tell what became of a message.
+    uncertain: bool
+    /// Nothing was left to do after the last answer.
+    finished: bool
+}
+
+/// The log of changes: what has yet to be written, and what the dialog shows.
+@derive(std.Default)
+pub struct Journal {
+    open: Option<OpenChange> = .None
+    outbox: Vec<sb_core.Change> = []
+    wants_read: bool = false
+    entries: Vec<sb_core.Change> = []
+    path: str = ""
+    /// That the log cannot be written was said.
+    warned: bool = false
+}
+
+fn AppState.on_log(mut s: AppState, move act: LogAct) {
+    match move act {
+        .Open => {
+            s.journal.entries = []
+            s.journal.wants_read = true
+            s.modal = .Log
+        }
+    }
+}
+
+/// `.None` for the sample data.
+priv fn noted(
+    config: sb_core.ConnectionConfig,
+    change: str,
+    entity: str,
+    target: str,
+    count: u64,
+    error: str,
+    uncertain: bool,
+    finished: bool,
+) -> Option<OpenChange> {
+    if config.mode == .Demo { return .None }
+    let c = sb_core.Change { from: "window", r#namespace: config.endpoint_host.clone(), entity: entity.clone(), change: change.clone(), count, target: target.clone(), detail: error.clone() }
+    .Some(OpenChange { change: c, uncertain, finished })
+}
+
+priv fn first_of(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+/// What `result` changed, read before it is applied, as that forgets how far a batched change got.
+/// Every change in a real namespace comes through here; a new kind only needs its lines.
+priv fn AppState.change_in(s: AppState, result: sb_client.LiveResult) -> Option<OpenChange> {
+    match result {
+        .Write { write: w, error, report: r } => {
+            if !w.items.is_empty() {
+                let tried = r.replayed.len() + r.refused.len() + if r.uncertain == 0 { 0 } else { 1 }
+                return noted(w.config, "replay", w.source, w.target, r.replayed.len(), first_of(error, first_of(r.stopped, r.refusal)), r.uncertain != 0, s.group.done + tried >= s.group.items.len())
+            }
+            let (change, entity) = match w.kind {
+                .Send => (if w.due_ms > 0 { "schedule" } else { "send" }, w.target.clone())
+                .Resend => ("resend", w.source.clone())
+                .Replay => ("replay", w.source.clone())
+                .Cancel => ("cancel", w.target.clone())
+            }
+            noted(w.config, change, entity, w.target, if error.is_empty() { 1 } else { 0 }, error, false, true)
+        }
+        .Move { batch: b, report: r } => {
+            let finished = r.moved < b.max || s.moving.moved + r.moved.to_u64() >= s.moving.limit
+            noted(b.config, "move", b.entity, b.target, r.moved.to_u64(), r.stopped, r.uncertain != 0, finished)
+        }
+        .Purge { batch: b, report: r } => {
+            let finished = r.removed < b.max || s.purge.limit == .Some(s.purge.removed + r.removed.to_u64())
+            noted(b.config, "purge", b.entity, "", r.removed.to_u64(), r.stopped, false, finished)
+        }
+        .Delete { batch: b, report: r } => {
+            let tried = r.deleted.len() + r.missing.len() + if r.uncertain == 0 { 0 } else { 1 }
+            let error = first_of(r.stopped, if r.missing.is_empty() { "" } else { r.refusal })
+            noted(b.config, "delete", b.entity, "", r.deleted.len(), error, r.uncertain != 0, s.chosen.done + tried >= s.chosen.seqs.len())
+        }
+        .Import { batch: b, report: r } => {
+            let tried = r.sent + r.refused.len() + if r.uncertain { 1 } else { 0 }
+            let error = first_of(r.stopped, if r.refused.is_empty() { "" } else { r.refusal })
+            noted(b.config, "import", b.target, b.target, r.sent, error, r.uncertain, s.importing.done + tried >= s.import_count())
+        }
+        .CopyAcross { batch: b, report: r } => {
+            // The copies are made in the other namespace, which may be the only real one.
+            let config = if b.source.mode == .Demo || b.target.mode == .Demo { b.target.clone() } else { b.source.clone() }
+            let error = first_of(r.stopped, first_of(r.refusal, if r.gone.is_empty() && r.refused.is_empty() { "" } else { "some messages were not copied" }))
+            noted(config, "copy", b.entity, "${b.target.endpoint_host}/${b.target_path}", r.copied.len(), error, r.uncertain != 0, s.across.done + b.seqs.len() >= s.across.seqs.len())
+        }
+        .Manage { change: c, error } => {
+            let (change, target) = match c.action {
+                .Create { .. } => ("create", "")
+                .Update { .. } => ("update", "")
+                .Delete => ("delete entity", "")
+                .PutRule { rule, replace } => (if replace { "change filter" } else { "add filter" }, rule.name.clone())
+                .DeleteRule { name } => ("delete filter", name.clone())
+            }
+            noted(c.config, change, c.path, target, if error.is_empty() { 1 } else { 0 }, error, false, true)
+        }
+        .CancelScheduled { batch: b, report: r } => {
+            noted(b.config, "cancel", b.entity, "", r.cancelled.len(), r.stopped, r.uncertain != 0, s.cancel_all.done + b.seqs.len() >= s.cancel_all.found.seqs.len())
+        }
+        .FindScheduled { .. } | .FollowCopies { .. } | .Read { .. } | .ReadRules { .. } | .ReadSettings { .. } | .Trace { .. } | .TracePlaces { .. } => .None
+    }
+}
+
+/// Takes note of what `result` changed, before it is applied.
+fn AppState.note_change(mut s: AppState, result: sb_client.LiveResult) {
+    let .Some(next) = s.change_in(result) else { return }
+    if s.journal.open is .Some(open) {
+        let a = open.change.clone()
+        let b = next.change.clone()
+        if a.change == b.change && a.entity == b.entity && a.target == b.target && a.r#namespace == b.r#namespace {
+            let sum = b.clone()
+            sum.count = a.count + b.count
+            sum.detail = first_of(a.detail, b.detail)
+            s.journal.open = .Some(OpenChange { change: sum, uncertain: open.uncertain || next.uncertain, finished: next.finished })
+            return
+        }
+        s.end_change()
+    }
+    s.journal.open = .Some(next.clone())
+}
+
+priv fn AppState.change_is_running(s: AppState) -> bool {
+    s.write_is_busy() || s.group.running || s.purge.running || s.moving.running || s.chosen.running || s.importing.running || s.across.running || s.cancel_all.running
+}
+
+priv fn AppState.end_change(mut s: AppState) {
+    let .Some(open) = std.mem.take(mut s.journal.open) else { return }
+    let c = open.change.clone()
+    c.time = sb_core.utc_text((s.clock_secs * 1000).to_u64())
+    c.outcome = sb_core.change_outcome(c.detail, open.uncertain)
+    if c.outcome == "done" && !open.finished { c.outcome = "stopped" }
+    c.detail = sb_core.clean_detail(c.detail)
+    s.journal.outbox.push(c)
+}
+
+priv fn AppState.write_changes(mut s: AppState, path: str) -> bool needs { std.sys.Fs } {
+    let lines = std.mem.take(mut s.journal.outbox)
+    for c in lines {
+        try {
+            sb_core.append_change(path, c)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if s.journal.warned { continue }
+                s.journal.warned = true
+                s.status_text = "${s.status_text}. Could not write the log of changes: $kind"
+                s.status_is_error = true
+            }
+        }
+    }
+    !lines.is_empty()
+}
+
+/// Writes the changes that ended, and reads the log when its dialog asked for it. Returns whether
+/// anything on screen may have changed.
+pub fn AppState.pump_changes(mut s: AppState, path: str) -> bool needs { std.sys.Fs } {
+    if !s.change_is_running() { s.end_change() }
+    let changed = s.write_changes(path)
+    if !s.journal.wants_read { return changed }
+    s.journal.wants_read = false
+    s.journal.path = path.clone()
+    s.journal.entries = sb_core.read_changes(path, LOG_SHOWN)
+    true
+}
+
+/// Writes what was changed so far, also by a change that is cut short, as the app is closing.
+pub fn AppState.finish_changes(mut s: AppState, path: str) needs { std.sys.Fs } {
+    s.end_change()
+    let _ = s.write_changes(path)
+}
+
+fn draw_log_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
+    let time_st = text_style(mut v, col_text_muted(), font_mono(11.0))
+    let text_st = text_style(mut v, col_text(), font_regular(12.0))
+    let bad_st = text_style(mut v, col_alert(), font_regular(12.0))
+    let entries = s.journal.entries
+
+    v.col("lg_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
+        v.col("lg_card", ui.Box { w: ui.Sizing.fixed(820.0), h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.text("lg_title", "Log of Changes", text_style(mut v, col_text(), font_bold(15.0)))
+            v.text("lg_sub", "What BusMender changed, newest first, with times in UTC. Changes to sample data are not listed.", sub_st)
+            v.scroll("lg_list", ui.Box { w: .Fill, h: ui.Sizing.fixed(LOG_ROWS_H), gap: 6.0 }) { mut v =>
+                if entries.is_empty() && !s.journal.wants_read { v.text("lg_none", "Nothing has been changed yet.", sub_st) }
+                for i in 0..entries.len() {
+                    let c = entries[i]
+                    let bad = c.outcome == "failed" || c.outcome == "unclear"
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                        v.col("when", ui.Box { w: ui.Sizing.fixed(130.0), h: .Hug }) { mut v => v.text("time", friendly_time(c.time, s.clock_secs), time_st) }
+                        v.col("what", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                            v.text_box("line", c.sentence(), .Fill, .Hug, if bad { bad_st } else { text_st })
+                            v.text("by", "${c.r#namespace}, from the ${c.from}", time_st)
+                        }
+                    }
+                }
+            }
+            v.row("lg_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("lg_path", fit_text(mut v, s.journal.path, font_mono(11.0), 560.0), time_st)
+                v.button_styled("lg_copy", "Copy Path", small_button_style(mut v, true), .Copy { text: s.journal.path.clone(), what: "the path" })
+                v.spacer("lg_sp", .Fill, .Hug)
+                v.button_styled("lg_close", "Close", btn_secondary_style(mut v), .CloseModal)
+            }
+        }
+    }
+}

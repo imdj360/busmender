@@ -125,6 +125,8 @@ fn draw_menu(s: AppState, mut v: ui.View<Msg>) needs { Look } {
                 let some = s.can_write() && !s.has_nothing_scheduled()
                 draw_menu_item(mut v, "btn_cancel_all", "Cancel All Scheduled…", if some { col_red() } else { col_text_muted() }, .CancelAll { act: .Ask })
             }
+            draw_divider_h(mut v, "log_div")
+            draw_menu_item(mut v, "btn_log", "Log of Changes…", col_text(), .Log { act: .Open })
         }
     }
 }

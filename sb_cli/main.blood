@@ -27,6 +27,8 @@ const HELP: str = """
                            Pause it, forward its messages, or change how long it keeps them
       create <path>        A new queue, topic or subscription with the settings of another one
       saved                Names of the connections saved by the app
+      templates            Names of the message templates saved by the app
+      log                  What BusMender changed, newest first (--max, default 50; --json)
       mcp                  Let an AI assistant use list, peek, reasons and trace (MCP over standard input)
                            --allow-changes also lets it replay dead letters, send and move
                            --allow-deletes also lets it delete chosen messages and cancel
@@ -90,6 +92,8 @@ const HELP: str = """
 
     send does not ask:
       --body <text>        The message; '--body -' reads it from standard input
+      --template <name>    Start from a saved template; options given here win. {{guid}} and
+                           {{now}} in the template are filled in
       --at <time>          Deliver it later: 30m, 2h, 1d or 2026-12-31T08:00:00Z
       --id, --correlation-id, --session, --content-type, --subject <text>
       --property <name=value>  A custom property; repeat it to add more. Write name:number=5 or
@@ -114,6 +118,8 @@ pub fn main() -> u8 {
             let call = parse_args(std.os.args())?
             let out = match call.command {
                 .Help => Output { text: HELP }
+                .Templates => templates_output(sb_core.load_templates(sb_core.templates_path(home()))?, call.json)
+                .Log { max } => log_output(sb_core.read_changes(sb_core.change_log_path(home()), max.to_u64()), call.json)
                 .Saved => provide { sb_vault.Keychain(sb_vault.KEYCHAIN_SERVICE) } { saved_names(call.json)? }
                 _ => {
                     let cfg = match call.source {
@@ -132,10 +138,19 @@ pub fn main() -> u8 {
                         }
                     }
                     let read = Invocation { command: with_entity(call.command, cfg.entity_path)?, json: call.json }
+                    let log = ChangeLog {
+                        path: if cfg.mode == .Demo { "" } else { sb_core.change_log_path(home()) }
+                        from: "command line"
+                        r#namespace: cfg.endpoint_host.clone()
+                    }
                     if call.command is .Import { file, confirmed, .. } {
                         let plan = load_plan(file)?
                         if confirmed {
-                            provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } { send_import(read, plan) }
+                            provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } {
+                                let out = send_import(read, plan)
+                                warn_if(record_change(log, read.command, .Ok(out.clone())))
+                                out
+                            }
                         } else if cfg.mode == .Demo {
                             provide { sb_core.MemRead(sb_core.MemStore.seeded()) } { preview_import(read, plan) }
                         } else {
@@ -148,23 +163,52 @@ pub fn main() -> u8 {
                         }
                         let target = sb_core.parse_connection_string(conn) catch { e => fail failed(e) }
                         if name.is_empty() { name = target.display_target() }
-                        provide { sb_client.BrokerRead(target.clone()) } { run_copy_across(read, cfg, target, name) catch { e => fail failed(e) } }
+                        provide { sb_client.BrokerRead(target.clone()) } {
+                            let ran = try run_copy_across(read, cfg, target, name)
+                            warn_if(record_change(log, read.command, ran))
+                            match ran {
+                                .Ok(out) => out.clone()
+                                .Err(e) => fail failed(e)
+                            }
+                        }
                     } else if call.command.changes() {
+                        let asked = call.command.clone()
                         if call.command is .Send { entity, draft, at } && draft.body == "-" {
                             let sent = draft.clone()
                             sent.body = read_input(MAX_INPUT)?
-                            read.command = with_entity(.Send { entity: entity.clone(), draft: sent, at: at.clone() }, cfg.entity_path)?
+                            asked = .Send { entity: entity.clone(), draft: sent, at: at.clone() }
                         }
-                        provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } { run_change(read) catch { e => fail failed(e) } }
+                        if !call.template.is_empty() {
+                            let templates = sb_core.load_templates(sb_core.templates_path(home()))?
+                            let random = std.sys.Random.bytes(16) catch { _ => fail UsageError { detail: "could not make random numbers" } }
+                            let typed = Invocation { command: asked.clone(), source: call.source.clone(), template: call.template.clone(), typed: call.typed.clone() }
+                            asked = from_template(typed, templates, random, std.time.wall_ns() / 1_000_000_000)?.command.clone()
+                        }
+                        read.command = with_entity(asked, cfg.entity_path)?
+                        provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } {
+                            let ran = try run_change(read)
+                            warn_if(record_change(log, read.command, ran))
+                            match ran {
+                                .Ok(out) => out.clone()
+                                .Err(e) => fail failed(e)
+                            }
+                        }
                     } else if call.command.manages() {
-                        provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerAdmin(cfg.clone()) } { run_manage(read) catch { e => fail failed(e) } }
+                        provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerAdmin(cfg.clone()) } {
+                            let ran = try run_manage(read)
+                            warn_if(record_change(log, read.command, ran))
+                            match ran {
+                                .Ok(out) => out.clone()
+                                .Err(e) => fail failed(e)
+                            }
+                        }
                     } else if call.command is .Mcp { allow_changes, allow_deletes } {
                         if cfg.mode == .Demo {
                             provide { sb_core.MemRead(sb_core.MemStore.seeded()) } { serve_mcp(cfg.entity_path, true)? }
                         } else if allow_deletes {
-                            provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } { serve_mcp_with_deletes(cfg.entity_path, cfg.mode == .AzureCloud)? }
+                            provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } { serve_mcp_with_deletes(cfg.entity_path, cfg.mode == .AzureCloud, assistant_log(log))? }
                         } else if allow_changes {
-                            provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } { serve_mcp_with_changes(cfg.entity_path, cfg.mode == .AzureCloud)? }
+                            provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } { serve_mcp_with_changes(cfg.entity_path, cfg.mode == .AzureCloud, assistant_log(log))? }
                         } else {
                             provide { sb_client.BrokerRead(cfg.clone()) } { serve_mcp(cfg.entity_path, cfg.mode == .AzureCloud)? }
                         }
@@ -199,6 +243,10 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("busmender: Keychain: ${printable(detail)}")
                 1u8
             }
+            sb_core.TemplateError { detail } => {
+                std.sys.Stdio.eprintln("busmender: ${printable(detail)}")
+                1u8
+            }
             mcp.Error { message, .. } => {
                 std.sys.Stdio.eprintln("busmender: MCP: ${printable(message)}")
                 1u8
@@ -214,6 +262,14 @@ pub fn main() -> u8 {
         }
     }
 }
+
+priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "." }
+
+priv fn warn_if(warning: str) needs { std.sys.Stdio } {
+    if !warning.is_empty() { std.sys.Stdio.eprintln(warning) }
+}
+
+priv fn assistant_log(log: ChangeLog) -> ChangeLog { ChangeLog { path: log.path.clone(), from: "assistant", r#namespace: log.r#namespace.clone() } }
 
 /// More than the largest message Service Bus accepts, which is 100 MB on the Premium tier.
 const MAX_INPUT: u64 = 105_000_000

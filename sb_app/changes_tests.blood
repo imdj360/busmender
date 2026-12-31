@@ -1,0 +1,190 @@
+namespace sb_app
+
+const CHANGES_PATH: str = "/home/BusMender/changes.jsonl"
+
+fn AppState.written(mut s: AppState) -> Vec<sb_core.Change> needs { std.sys.Fs } {
+    let _ = s.pump_changes(CHANGES_PATH)
+    let out = sb_core.read_changes(CHANGES_PATH, 100)
+    out
+}
+
+fn logged_state() -> AppState {
+    let s = live_state(1u16, "orders")
+    s.clock_secs = 1_785_542_400
+    s
+}
+
+test "a sent message is logged once, without its body" {
+    provide { std.sys.MemFs } {
+        let s = logged_state()
+        send_msg(mut s, .OpenSendModal)
+        s.send_body = TextBox.of("top secret")
+        send_msg(mut s, .SubmitSend)
+        assert s.written().is_empty()
+        let w = s.take_write()
+        s.apply_live_result(.Write { write: w, error: "", report: sb_core.ReplayReport {} })
+        assert s.written() == [sb_core.Change { time: "2026-08-01T00:00:00Z", from: "window", r#namespace: "127.0.0.1", entity: "orders", change: "send", count: 1, target: "orders", outcome: "done" }]
+        assert s.written().len() == 1
+        assert !std.sys.Fs.read_text(CHANGES_PATH)?.contains("secret")
+    }
+}
+
+test "a send that fails or may have arrived is logged as such" {
+    provide { std.sys.MemFs } {
+        let s = logged_state()
+        for (error, outcome) in [("Service Bus refused: no", "failed"), ("connection failed: AMQP operation timed out", "unclear")] {
+            send_msg(mut s, .OpenSendModal)
+            send_msg(mut s, .SubmitSend)
+            let w = s.take_write()
+            s.apply_live_result(.Write { write: w, error: error.clone(), report: sb_core.ReplayReport {} })
+            let last = s.written()[0].clone()
+            assert last.outcome == outcome && last.detail == error && last.count == 0
+        }
+    }
+}
+
+test "the sample data is not logged" {
+    provide { std.sys.MemFs } {
+        let s = demo_window()
+        s.read_only = false
+        send_msg(mut s, .OpenSendModal)
+        send_msg(mut s, .SubmitSend)
+        assert s.written().is_empty() && !std.sys.Fs.exists(CHANGES_PATH)?
+    }
+}
+
+test "a purge of several batches is one line with the total" {
+    provide { std.sys.MemFs } {
+        let s = logged_state()
+        s.confirm_purge("orders")
+        s.finish_purge(s.take_batch(), 500, "")
+        assert s.written().is_empty()
+        s.finish_purge(s.take_batch(), 20, "")
+        let lines = s.written()
+        assert lines.len() == 1 && lines[0].change == "purge" && lines[0].count == 520 && lines[0].outcome == "done" && lines[0].entity == "orders"
+    }
+}
+
+test "a purge that is stopped, or cut short by closing the app, still leaves its line" {
+    provide { std.sys.MemFs } {
+        let s = logged_state()
+        s.confirm_purge("orders")
+        s.finish_purge(s.take_batch(), 500, "")
+        send_msg(mut s, .StopPurge)
+        let stopped = s.written()
+        assert stopped.len() == 1 && stopped[0].outcome == "stopped" && stopped[0].count == 500
+
+        s.confirm_purge("orders")
+        s.finish_purge(s.take_batch(), 500, "")
+        let _ = s.take_batch()
+        s.finish_changes(CHANGES_PATH)
+        let closed = sb_core.read_changes(CHANGES_PATH, 10)
+        assert closed.len() == 2 && closed[0].outcome == "stopped" && closed[0].count == 500
+    }
+}
+
+test "a purge that was asked to stop on its last batch is done" {
+    provide { std.sys.MemFs } {
+        let s = logged_state()
+        s.confirm_purge("orders")
+        let batch = s.take_batch()
+        send_msg(mut s, .StopPurge)
+        s.finish_purge(batch, 3, "")
+        assert s.written()[0].outcome == "done"
+    }
+}
+
+test "a group replay is one line" {
+    provide { std.sys.MemFs } {
+        let s = long_state()
+        send_msg(mut s, .ReplayGroup { reason: "Common" })
+        send_msg(mut s, .TryReplayGroup)
+        s.finish_whole_batch(s.take_write())
+        assert s.written().is_empty()
+        send_msg(mut s, .ResumeGroupReplay)
+        while s.group.running { s.finish_whole_batch(s.take_write()) }
+        let lines = s.written()
+        assert lines.len() == 1 && lines[0].change == "replay" && lines[0].count == 45 && lines[0].target == "orders" && lines[0].outcome == "done"
+    }
+}
+
+test "a move, an import and a change of an entity are logged" {
+    provide { std.sys.MemFs } {
+        let s = logged_state()
+        send_msg(mut s, .AskMove)
+        send_msg(mut s, .SetMoveTarget { text: "orders-retry" })
+        send_msg(mut s, .ConfirmMove)
+        let .Some(.Move { batch }) = s.take_live_job() else { assert false; return }
+        s.apply_live_result(.Move { batch: batch.clone(), report: .{ moved: 1 } })
+        let moved = s.written()[0].clone()
+        assert moved.change == "move" && moved.entity == "orders" && moved.target == "orders-retry" && moved.count == 1 && moved.outcome == "done"
+
+        s.open_import(import_file(2))?
+        s.import_act(.Confirm)
+        s.answer_import(s.take_import(), .{ sent: 1, uncertain: true, stopped: "connection lost" })
+        let imported = s.written()[0].clone()
+        assert imported.change == "import" && imported.count == 1 && imported.outcome == "unclear" && imported.detail == "connection lost"
+
+        let change = sb_client.EntityChange { config: s.config.clone(), path: "old", action: .Delete }
+        s.write_running = true
+        s.apply_live_result(.Manage { change, error: "" })
+        let deleted = s.written()[0].clone()
+        assert deleted.change == "delete entity" && deleted.entity == "old" && deleted.count == 1
+    }
+}
+
+test "a log that cannot be written is reported once, and changes go on" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/home", "a file where the folder should be")?
+        let s = logged_state()
+        for i in 0..2u64 {
+            send_msg(mut s, .OpenSendModal)
+            send_msg(mut s, .SubmitSend)
+            let w = s.take_write()
+            s.apply_live_result(.Write { write: w, error: "", report: sb_core.ReplayReport {} })
+            let _ = s.pump_changes(CHANGES_PATH)
+            assert s.status_text.starts_with("Sent message to orders")
+            assert s.status_text.contains("Could not write the log of changes") == (i == 0)
+        }
+    }
+}
+
+fn log_card() -> ui.Id { ui.Id.root().child("root").child("lg_backdrop").child("lg_card") }
+
+test "the menu opens the log, also without an entity, with the newest first" {
+    provide { std.sys.MemFs } {
+        for i in 0..250u64 {
+            sb_core.append_change(CHANGES_PATH, .{ time: "2026-12-31T08:00:00Z", from: "window", r#namespace: "ns", entity: "orders", change: "send", count: i, target: "orders", outcome: if i == 249 { "failed" } else { "done" } })?
+        }
+        let s = logged_state()
+        s.selected_entity = ""
+        s.entities = []
+        send_msg(mut s, .OpenMenu)
+        let scene = demo_scene(s)
+        click_corner(mut scene, mut s, menu_id().child("btn_log"))
+        assert s.modal == .Log
+        assert s.pump_changes(CHANGES_PATH)
+        assert s.journal.entries.len() == 200 && s.journal.entries[0].count == 249 && s.journal.path == CHANGES_PATH
+        let shown = ui.Scene.open<Msg>(8192, 960.0, 600.0)
+        let shell = ui.FakeShell {}
+        let _ = shown.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+        let .Some(card) = shown.rect_of(log_card()) else { assert false; return }
+        assert card.y >= 0.0 && card.bottom() <= 600.0
+        click_corner(mut shown, mut s, log_card().child("lg_foot").child("lg_copy"))
+        assert s.status_text == "Copied the path"
+    }
+}
+
+test "cancelling all scheduled messages is one line" {
+    provide { std.sys.MemFs } {
+        let s = queue_with_scheduled(70)
+        s.clock_secs = 1_785_542_400
+        s.confirm_cancel_all(70)
+        for _ in 0..2 {
+            let batch = s.take_cancel()
+            s.answer_cancel(batch, all_cancelled(batch))
+        }
+        let lines = s.written()
+        assert lines.len() == 1 && lines[0].change == "cancel" && lines[0].count == 70 && lines[0].outcome == "done"
+    }
+}

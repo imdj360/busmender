@@ -1,0 +1,209 @@
+namespace sb_app
+
+const SAVED_PATH: str = "/home/BusMender/templates.json"
+
+fn send_card() -> ui.Id { ui.Id.root().child("root").child("send_backdrop").child("send_card") }
+fn template_card() -> ui.Id { ui.Id.root().child("root").child("tp_backdrop").child("tp_card") }
+
+fn AppState.template_act(mut s: AppState, move act: TemplateAct) { send_msg(mut s, .Template { act }) }
+
+fn AppState.pump_saved(mut s: AppState) needs { std.sys.Fs, std.sys.Random } {
+    let _ = s.pump_templates(SAVED_PATH)
+}
+
+/// The send dialog, after its templates were read.
+fn open_send() -> AppState needs { std.sys.Fs, std.sys.Random } {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .OpenSendModal)
+    s.pump_saved()
+    s
+}
+
+fn AppState.save_as(mut s: AppState, name: str) needs { std.sys.Fs, std.sys.Random } {
+    s.template_act(.Name)
+    s.template_act(.SetName { text: name.clone() })
+    s.template_act(.Save)
+    s.pump_saved()
+}
+
+fn saved_names() -> Vec<str> needs { std.sys.Fs } fails { sb_core.TemplateError } {
+    sb_core.load_templates(SAVED_PATH)?.map { t => t.name.clone() }
+}
+
+test "a message is saved and fills the dialog again, without target and time" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = open_send()
+        send_msg(mut s, .SetSendMsgId { text: "m-1" })
+        send_msg(mut s, .SetSendCorrId { text: "c-1" })
+        send_msg(mut s, .SetSendSessionId { text: "s-1" })
+        send_msg(mut s, .SetSendContentType { text: "text/plain" })
+        send_msg(mut s, .SetSendSubject { text: "sub" })
+        s.send_body = TextBox.of("body {{guid}}")
+        s.add_prop("total", "5")
+        send_msg(mut s, .EditProps { edit: .NextKind { ix: 0 } })
+        s.save_as("  Order ")
+        assert !s.templates.naming && saved_names()? == ["Order"]
+
+        send_msg(mut s, .CloseModal)
+        send_msg(mut s, .OpenSendModal)
+        s.pump_saved()
+        send_msg(mut s, .SetSendEntity { text: "billing" })
+        send_msg(mut s, .SetSendAt { text: "2h" })
+        s.template_act(.Pick)
+        s.template_act(.Choose { name: "Order" })
+        assert !s.templates.picking
+        assert s.send_entity == "billing" && s.send_at == "2h"
+        assert s.send_msg_id == "m-1" && s.send_corr_id == "c-1" && s.send_session_id == "s-1"
+        assert s.send_content_type == "text/plain" && s.send_subject == "sub" && s.send_body.text == "body {{guid}}"
+        assert s.send_props == [sb_core.DraftProp { name: "total", value: "5", kind: .Number }]
+    }
+}
+
+test "a name that is taken asks before it replaces, and a bad one is refused" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = open_send()
+        s.save_as("Order")
+        send_msg(mut s, .SetSendSubject { text: "newer" })
+        s.save_as("ORDER")
+        assert s.templates.replacing && sb_core.load_templates(SAVED_PATH)?[0].draft.subject == ""
+        s.template_act(.Replace)
+        s.pump_saved()
+        assert !s.templates.naming && saved_names()? == ["ORDER"] && sb_core.load_templates(SAVED_PATH)?[0].draft.subject == "newer"
+        s.save_as("")
+        assert s.templates.naming && !s.templates.problem.is_empty()
+        s.template_act(.Back)
+        assert !s.templates.naming && s.modal == .Send
+    }
+}
+
+test "templates that another window saved are kept" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = open_send()
+        sb_core.save_templates(SAVED_PATH, [sb_core.Template { name: "Theirs", draft: sb_core.MessageDraft {} }])?
+        s.save_as("Mine")
+        assert saved_names()? == ["Theirs", "Mine"] && s.templates.list.len() == 2
+        sb_core.save_templates(SAVED_PATH, sb_core.with_template(sb_core.load_templates(SAVED_PATH)?, sb_core.Template { name: "Third", draft: sb_core.MessageDraft {} }))?
+        s.template_act(.Delete { name: "Mine" })
+        s.pump_saved()
+        assert saved_names()? == ["Theirs", "Third"]
+    }
+}
+
+test "deleting asks once more in place" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = open_send()
+        s.save_as("Order")
+        s.template_act(.Pick)
+        let scene = demo_scene(s)
+        let row = template_card().child("tp_list").index(0)
+        click_corner(mut scene, mut s, row.child("tp_del"))
+        assert s.templates.deleting == "Order" && s.templates.pending is .None
+        let asked = demo_scene(s)
+        click_corner(mut asked, mut s, row.child("tp_yes"))
+        s.pump_saved()
+        assert saved_names()?.is_empty() && s.templates.list.is_empty() && s.modal == .Send
+    }
+}
+
+test "a damaged file is never overwritten" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/home/BusMender")?
+        std.sys.Fs.write(SAVED_PATH, std.bytes.of_str("{ nonsense"))?
+        let s = open_send()
+        assert s.templates.unreadable && s.templates.problem == "The templates file could not be read."
+        s.save_as("Order")
+        assert !s.templates.naming
+        assert std.sys.Fs.read_text(SAVED_PATH)? == "{ nonsense"
+    }
+}
+
+test "a file that was damaged after the dialog opened is not overwritten either" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = open_send()
+        std.sys.Fs.make_dir_all("/home/BusMender")?
+        std.sys.Fs.write(SAVED_PATH, std.bytes.of_str("{ nonsense"))?
+        s.save_as("Order")
+        assert s.templates.unreadable && std.sys.Fs.read_text(SAVED_PATH)? == "{ nonsense"
+    }
+}
+
+test "placeholders are filled in when a new message is sent" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = open_send()
+        s.clock_secs = 1_785_542_400
+        send_msg(mut s, .SetSendMsgId { text: "{{guid}}" })
+        s.send_body = TextBox.of("{{guid}} {{now}} {{else}}")
+        send_msg(mut s, .SubmitSend)
+        let w = s.take_write()
+        let .Some(d) = w.change else { assert false; return }
+        assert d.message_id.len() == 36 && d.body == "${d.message_id} 2026-08-01T00:00:00Z {{else}}"
+    }
+}
+
+test "an edited message is sent as it is" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = live_state(1u16, "orders")
+        send_msg(mut s, .OpenEditResend)
+        s.pump_saved()
+        s.send_body = TextBox.of("{{guid}} {{now}}")
+        send_msg(mut s, .SubmitSend)
+        let w = s.take_write()
+        let .Some(d) = w.change else { assert false; return }
+        assert d.body == "{{guid}} {{now}}"
+    }
+}
+
+test "the dialog of a new message offers templates and says where they are kept" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = open_send()
+        s.send_body = TextBox.of("{{now}}")
+        let scene = demo_scene(s)
+        assert scene.rect_of(send_card().child("tp_bar").child("tp_pick")) is .Some(_)
+        assert scene.rect_of(send_card().child("sm_btns").child("tp_saved_here")) is .Some(_)
+        assert scene.rect_of(send_card().child("sm_cols").child("sm_right").child("tp_holds")) is .Some(_)
+        send_msg(mut s, .CloseModal)
+        send_msg(mut s, .OpenEditResend)
+        let edit = demo_scene(s)
+        assert edit.rect_of(send_card().child("tp_bar").child("tp_pick")) is .None
+        assert edit.rect_of(send_card().child("sm_btns").child("tp_saved_here")) is .None
+    }
+}
+
+test "the send dialog and its list of templates fit in the smallest window" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let many: Vec<sb_core.Template> = []
+        for i in 0..40u64 { many.push(sb_core.Template { name: "a template with a rather long name number $i", draft: sb_core.MessageDraft {} }) }
+        sb_core.save_templates(SAVED_PATH, many)?
+        let s = open_send()
+        s.parked = [Namespace { id: 9, config: sb_core.ConnectionConfig.demo() }]
+        for i in 0..30u64 { s.add_prop("p$i", "v") }
+        s.send_body = TextBox.of("{{now}}")
+        s.send_error = "Something went wrong"
+        assert_send_dialog_fits(s, 600.0)
+        s.template_act(.Name)
+        assert_send_dialog_fits(s, 600.0)
+        s.template_act(.Back)
+        s.template_act(.Pick)
+        let scene = ui.Scene.open<Msg>(4096, 960.0, 600.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+        let .Some(r) = scene.rect_of(template_card()) else { assert false; return }
+        assert r.y >= 0.0 && r.bottom() <= 600.0
+    }
+}
+
+test "Return saves under the typed name, and Escape leaves the list before the dialog" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = open_send()
+        s.template_act(.Name)
+        s.template_act(.SetName { text: "Order" })
+        press(mut demo_scene(s), mut s, .Enter, ui.Mods {})
+        s.pump_saved()
+        assert saved_names()? == ["Order"]
+        s.template_act(.Pick)
+        press(mut demo_scene(s), mut s, .Escape, ui.Mods {})
+        assert !s.templates.picking && s.modal == .Send
+        press(mut demo_scene(s), mut s, .Escape, ui.Mods {})
+        assert s.modal == .None
+    }
+}

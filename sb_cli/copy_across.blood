@@ -13,7 +13,15 @@ fn run_copy_across(call: Invocation, source: sb_core.ConnectionConfig, target: s
     let problem = if sb_core.send_target(to) == to { "" } else { "only its topic can send to a subscription. Choose ${sb_core.send_target(to)}" }
     if !problem.is_empty() { fail sb_core.SbError.Unsupported { detail: problem } }
     let new_ids = may_drop_repeated_ids(to)
-    if confirmed { return copy_chosen(source, entity, sub_queue, seqs, target, to, name, new_ids, call.json) }
+    if confirmed {
+        let out = copy_chosen(source, entity, sub_queue, seqs, target, to, name, new_ids, call.json)
+        if out.tally is .Some(t) {
+            let tally = t.clone()
+            tally.target = "${target.endpoint_host}/$to"
+            out.tally = .Some(tally)
+        }
+        return out
+    }
     preview_copy(source, entity, sub_queue, seqs, to, name, new_ids, call.json)?
 }
 
@@ -78,6 +86,7 @@ priv fn copy_chosen(
     let refused: Vec<u64> = []
     let refusal = ""
     let stopped = ""
+    let uncertain = false
     let done: u64 = 0
     while done < seqs.len() && stopped.is_empty() {
         let end = std.num.min(done + ACROSS_BATCH, seqs.len())
@@ -89,10 +98,13 @@ priv fn copy_chosen(
         if refusal.is_empty() { refusal = r.refusal.clone() }
         for q in r.gone { gone.push(q) }
         for q in r.refused { refused.push(q) }
+        uncertain = uncertain || r.uncertain != 0
         stopped = if r.uncertain == 0 { r.stopped.clone() } else { "message #${r.uncertain} may or may not have arrived: ${r.stopped}" }
     }
     let failed = copied < seqs.len()
-    if json { return Output { text: result_json("copied", copied, gone, refused, false, if stopped.is_empty() { refusal } else { stopped }), failed } }
+    let error = if !stopped.is_empty() { stopped.clone() } else if !refusal.is_empty() { refusal.clone() } else if failed { "some messages were not copied" } else { "" }
+    let tally = Tally { count: copied, error, uncertain }
+    if json { return Output { text: result_json("copied", copied, gone, refused, false, if stopped.is_empty() { refusal } else { stopped }), failed, tally: .Some(tally) } }
     let notes: Vec<str> = []
     if !gone.is_empty() { notes.push("Not there, or scheduled: ${numbers(gone)}") }
     if !refused.is_empty() { notes.push("Refused ${numbers(refused)}: ${printable(refusal)}") }
@@ -101,5 +113,6 @@ priv fn copy_chosen(
         text: "Copied $copied of ${count_of(seqs.len(), sub_queue)} from ${printable(entity)} to ${printable(to)} in ${printable(name)}."
         note: lines(notes)
         failed
+        tally: .Some(tally)
     }
 }

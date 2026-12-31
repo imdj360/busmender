@@ -126,6 +126,7 @@ pub fn AppState.is_working(s: AppState) -> bool {
 }
 
 pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult) {
+    s.note_change(result)
     match result {
         .CancelScheduled { batch, report } => {
             s.apply_cancel_batch(batch, report)

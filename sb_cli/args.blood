@@ -75,6 +75,10 @@ pub enum Command {
     ChangeSettings { entity: str, changes: Vec<sb_core.EntitySetting>, confirmed: bool }
     /// Creates `path` with the settings of `like`.
     Create { path: str, like: str }
+    /// Names of the templates that the app saved.
+    Templates
+    /// The newest `max` lines of the log of changes.
+    Log { max: u32 }
     /// Serves the read commands to an AI assistant until standard input closes, and also replay and
     /// send and move when `allow_changes` is set, and delete chosen and scheduled ones when
     /// `allow_deletes` is set.
@@ -90,6 +94,9 @@ pub struct Invocation {
     body_limit: u64 = 0
     /// Most messages that a trace returns; 0 for no limit.
     trace_limit: u64 = 0
+    /// The template to fill a message from, and the options that were given with it.
+    template: str = ""
+    typed: Vec<str> = []
 }
 
 @derive(Eq)
@@ -136,6 +143,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let confirmed = false
     let allow_changes = false
     let allow_deletes = false
+    let template = ""
     let draft = sb_core.MessageDraft {}
     let at: Option<str> = .None
     let destinations: Vec<Destination> = []
@@ -221,6 +229,10 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
                 allow_changes = true
                 allow_deletes = true
             }
+            "--template" => {
+                template = value_of(args, a, inline, mut i)?
+                if template.is_empty() { fail UsageError { detail: "--template needs the name of a template" } }
+            }
             "--body" => { draft.body = value_of(args, a, inline, mut i)? }
             "--at" => { at = .Some(value_of(args, a, inline, mut i)?) }
             "--name" => { filter_name = value_of(args, a, inline, mut i)? }
@@ -259,6 +271,14 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
         "saved" => {
             options = ["--json"]
             Command.Saved
+        }
+        "templates" => {
+            options = ["--json"]
+            Command.Templates
+        }
+        "log" => {
+            options = ["--json", "--max"]
+            Command.Log { max: (max ?? 50).to_u32() }
         }
         "mcp" => {
             options = ["--demo", "--emulator", "--saved", "--allow-changes", "--allow-deletes"]
@@ -327,9 +347,9 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
         }
         "send" => {
             max_words = 2
-            for o in ["--body", "--at", "--id", "--correlation-id", "--session", "--content-type", "--subject", "--property"] { options.push(o.clone()) }
+            for o in ["--body", "--at", "--id", "--correlation-id", "--session", "--content-type", "--subject", "--property", "--template"] { options.push(o.clone()) }
             let _ = sb_core.check_props(draft.props) catch { e => fail UsageError { detail: "--property: ${sb_core.error_text(e)}" } }
-            if !given.contains("--body") { fail UsageError { detail: "--body is missing; use '--body -' to read it from standard input" } }
+            if !given.contains("--body") && template.is_empty() { fail UsageError { detail: "--body is missing; use '--body -' to read it from standard input" } }
             Command.Send { entity, draft, at }
         }
         "cancel" => {
@@ -400,7 +420,8 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
         if !options.contains(o) { fail UsageError { detail: "$o does not apply to '$name'" } }
     }
     if source == .Demo && (command.changes() || command.manages() || allow_changes) { fail UsageError { detail: "the demo data cannot be changed from here" } }
-    Invocation { command, source, json }
+    let typed: Vec<str> = if template.is_empty() { [] } else { given }
+    Invocation { command, source, json, template, typed }
 }
 
 /// The setting that `option` asks for, as Azure calls it.

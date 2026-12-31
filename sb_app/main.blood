@@ -87,11 +87,14 @@ pub fn main() -> u8 {
             let home = std.sys.Env.var("HOME") ?? "."
             run_window(mut state, home, "$home/Downloads", settings_path, jobs, results, vault_jobs, vault_results)
             state.save_settings(settings_path)
+            let log_path = sb_core.change_log_path(home)
             // Stopping a replay between the copy and the removal would leave a duplicate.
             while state.write_running {
                 let result = results.recv() catch { std.sync.ChannelClosed => break }
                 state.apply_live_result(result)
             }
+            state.clock_secs = std.time.wall_ns() / 1_000_000_000
+            state.finish_changes(log_path)
             while state.is_changing_vault() {
                 let _ = state.pump_vault(vault_jobs, vault_results)
                 if !state.vault_running { continue }
@@ -127,7 +130,7 @@ priv fn run_window(
     results: std.sync.Channel<sb_client.LiveResult>,
     vault_jobs: std.sync.Channel<sb_vault.VaultJob>,
     vault_results: std.sync.Channel<sb_vault.VaultResult>,
-) needs { ui.WindowHost, WindowNative, WindowPanel, std.sys.Fs, std.sys.Clock } {
+) needs { ui.WindowHost, WindowNative, WindowPanel, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let r = ui.app.Runner.open<WinId, Msg>()
     defer r.close()
     let running = true
@@ -172,7 +175,10 @@ priv fn run_window(
         let imported = state.read_import(home)
         state.pump_settings(settings_path, std.time.wall_ns())
         let connections = state.pump_vault(vault_jobs, vault_results)
-        if state.pump_live(jobs, results) || saved || imported || connections { r.invalidate(.Main) }
+        let worked = state.pump_live(jobs, results)
+        let templated = state.pump_templates(sb_core.templates_path(home))
+        let logged = state.pump_changes(sb_core.change_log_path(home))
+        if worked || templated || logged || saved || imported || connections { r.invalidate(.Main) }
         r.set_idle_wait_ms(if state.is_working() || state.vault_running { LIVE_POLL_MS } else if state.has_unsaved_settings() { SETTINGS_POLL_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS })
     }
 }

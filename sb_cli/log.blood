@@ -1,0 +1,118 @@
+namespace sb_cli
+
+/// What a command changed, as far as it got.
+@derive(Eq)
+pub struct Tally {
+    count: u64
+    /// Why it did not do everything, if something went wrong.
+    error: str = ""
+    /// The broker did not tell what became of a message.
+    uncertain: bool = false
+    /// It ended before everything was tried.
+    stopped: bool = false
+    /// Instead of the target that the command names.
+    target: str = ""
+}
+
+/// Where changes are written down, and who makes them. An empty `path` writes nothing.
+pub struct ChangeLog {
+    path: str
+    from: str
+    r#namespace: str
+}
+
+struct Wanted {
+    change: str
+    entity: str
+    target: str = ""
+}
+
+/// `.None` for a command that changes nothing.
+fn wanted(command: Command) -> Option<Wanted> {
+    if !command.changes() && !command.manages() { return .None }
+    match command {
+        .Send { entity, at, .. } => {
+            let target = sb_core.send_target(entity)
+            .Some(Wanted { change: if at is .Some(_) { "schedule" } else { "send" }, entity: target.clone(), target })
+        }
+        .Cancel { entity, .. } => .Some(Wanted { change: "cancel", entity: sb_core.send_target(entity) })
+        .Replay { entity, .. } => .Some(Wanted { change: "replay", entity: entity.clone(), target: sb_core.send_target(entity) })
+        .Purge { entity, seqs, .. } => .Some(Wanted { change: if seqs.is_empty() { "purge" } else { "delete" }, entity: entity.clone() })
+        .Move { entity, target, .. } => .Some(Wanted { change: "move", entity: entity.clone(), target: target.clone() })
+        .CopyAcross { entity, target, .. } => .Some(Wanted { change: "copy", entity: entity.clone(), target: target.clone() })
+        .Import { entity, .. } => {
+            let target = sb_core.send_target(entity)
+            .Some(Wanted { change: "import", entity: target.clone(), target })
+        }
+        .AddFilter { entity, name, .. } => .Some(Wanted { change: "add filter", entity: entity.clone(), target: name.clone() })
+        .ChangeFilter { entity, name, .. } => .Some(Wanted { change: "change filter", entity: entity.clone(), target: name.clone() })
+        .DeleteFilter { entity, name, .. } => .Some(Wanted { change: "delete filter", entity: entity.clone(), target: name.clone() })
+        .Delete { entity, .. } => .Some(Wanted { change: "delete entity", entity: entity.clone() })
+        .CancelAll { entity, .. } => .Some(Wanted { change: "cancel", entity: entity.clone() })
+        .ChangeSettings { entity, .. } => .Some(Wanted { change: "update", entity: entity.clone() })
+        .Create { path, .. } => .Some(Wanted { change: "create", entity: path.clone() })
+        _ => .None
+    }
+}
+
+/// Writes down what `command` changed. Returns what to tell the user when that could not be done,
+/// which changes nothing about how the command went.
+pub fn record_change(log: ChangeLog, command: Command, ran: Result<Output, sb_core.SbError>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if log.path.is_empty() { return "" }
+    let .Some(w) = wanted(command) else { return "" }
+    let tally: Tally = match ran {
+        .Ok(out) => {
+            let .Some(t) = out.tally else { return "" }
+            t.clone()
+        }
+        .Err(e) => Tally { count: 0, error: sb_core.error_text(e) }
+    }
+    let outcome = sb_core.change_outcome(tally.error, tally.uncertain)
+    if outcome == "done" && tally.stopped { outcome = "stopped" }
+    let change = sb_core.Change {
+        time: sb_core.utc_text((std.time.wall_ns() / 1_000_000).to_u64())
+        from: log.from.clone()
+        r#namespace: log.r#namespace.clone()
+        entity: w.entity.clone()
+        change: w.change.clone()
+        count: tally.count
+        target: if tally.target.is_empty() { w.target.clone() } else { tally.target.clone() }
+        outcome
+        detail: sb_core.clean_detail(tally.error)
+    }
+    try {
+        sb_core.append_change(log.path, change)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => "Could not write the log of changes: $kind"
+    }
+}
+
+/// `busmender log`, newest first.
+pub fn log_output(changes: Vec<sb_core.Change>, json: bool) -> Output {
+    if json { return Output { text: pretty(std.json.encode(changes)) } }
+    if changes.is_empty() { return Output { text: "", note: "Nothing has been changed yet." } }
+    let out: Vec<str> = []
+    for c in changes {
+        let time = c.time.replace("T", " ").replace("Z", " UTC")
+        out.push(printable("$time  ${c.sentence()}  (${c.r#namespace}, from the ${c.from})"))
+    }
+    Output { text: lines(out) }
+}
+
+pub fn templates_output(list: Vec<sb_core.Template>, json: bool) -> Output {
+    let names: Vec<str> = list.map { t => t.name.clone() }
+    if json { return Output { text: names_to_json(names) } }
+    if names.is_empty() { return Output { text: "", note: "No templates saved yet." } }
+    Output { text: lines(names.map { n => printable(n) }) }
+}
+
+/// `call`, a `send` with `--template`, with the message filled from that template.
+pub fn from_template(call: Invocation, list: Vec<sb_core.Template>, random: Vec<u8>, now_secs: i64) -> Invocation fails { UsageError } {
+    let .Send { entity, draft, at } = call.command else { return Invocation { command: call.command.clone(), json: call.json } }
+    let .Some(i) = sb_core.find_template(list, call.template) else {
+        fail UsageError { detail: "there is no template '${call.template}'; 'busmender templates' lists them" }
+    }
+    let filled = sb_core.draft_from_template(list[i].draft, draft, call.typed, random, now_secs)
+    Invocation { command: .Send { entity: entity.clone(), draft: filled, at: at.clone() }, source: call.source.clone(), json: call.json }
+}

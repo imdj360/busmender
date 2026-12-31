@@ -1,0 +1,138 @@
+namespace sb_cli
+
+/// The permissions of the log and the templates after writing each twice in `root`.
+priv fn modes_in(root: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, sb_core.TemplateError } {
+    let log = "$root/a folder/changes.jsonl"
+    let templates = "$root/a folder/templates.json"
+    sb_core.append_change(log, .{ change: "send", count: 1 })?
+    sb_core.append_change(log, .{ change: "send", count: 2 })?
+    sb_core.save_templates(templates, [sb_core.Template { name: "a", draft: sb_core.MessageDraft {} }])?
+    sb_core.save_templates(templates, [sb_core.Template { name: "b", draft: sb_core.MessageDraft {} }])?
+    [sb_core.read_changes(log, 10).len(), (std.sys.Fs.stat(log)?.mode & 511u16).to_u64(), (std.sys.Fs.stat(templates)?.mode & 511u16).to_u64()]
+}
+
+test "on a real disk the log and the templates are readable only by the user" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("busmender")?
+        let found: Option<Vec<u64>> = try modes_in(dir.path())
+        dir.close()?
+        assert found == .Some([2u64, 384u64, 384u64])
+    }
+}
+
+const CLI_LOG: str = "/home/changes.jsonl"
+
+fn to_log(from: str) -> ChangeLog { ChangeLog { path: CLI_LOG, from: from.clone(), r#namespace: "ns.example" } }
+
+fn logged(line: str, ran: Result<Output, sb_core.SbError>) -> sb_core.Change needs { std.sys.Fs, std.sys.Clock } fails { UsageError } {
+    assert record_change(to_log("command line"), parse_args(line.split(" "))?.command, ran) == ""
+    sb_core.read_changes(CLI_LOG, 1)[0].clone()
+}
+
+test "a template fills the message, and what is typed wins" {
+    let list: Vec<sb_core.Template> = [sb_core.Template { name: "Order", draft: sb_core.MessageDraft { message_id: "{{guid}}", subject: "from template", body: "{{now}}" } }]
+    let random: Vec<u8> = Vec.filled(16, 0u8)
+    let call = parse_args("send orders --template order".split(" "))?
+    let filled = from_template(call, list, random, 0)?
+    let .Send { entity, draft, .. } = filled.command else { assert false; return }
+    assert entity == "orders" && draft.body == "1970-01-01T00:00:00Z" && draft.message_id == "00000000-0000-4000-8000-000000000000" && draft.subject == "from template"
+
+    let typed = from_template(parse_args("send orders --template order --body {{now}} --subject mine".split(" "))?, list, random, 0)?
+    let .Send { draft: mine, .. } = typed.command else { assert false; return }
+    assert mine.body == "{{now}}" && mine.subject == "mine"
+
+    let missing = try from_template(parse_args("send orders --template other".split(" "))?, list, random, 0)
+    assert missing is .Err(_)
+}
+
+test "templates and the log are commands that need no connection" {
+    assert parse_args(["templates", "--json"])? == Invocation { command: .Templates, json: true }
+    assert parse_args(["log"])?.command == .Log { max: 50 }
+    assert parse_args("log --max 7".split(" "))?.command == .Log { max: 7 }
+    assert (try parse_args("log orders".split(" "))) is .Err(_)
+    assert (try parse_args("peek orders --template a".split(" "))) is .Err(_)
+    assert (try parse_args("send orders".split(" "))) is .Err(_)
+    assert templates_output([sb_core.Template { name: "B\u{1B}", draft: sb_core.MessageDraft {} }], false).text == "B?"
+    assert templates_output([], false).note == "No templates saved yet."
+}
+
+test "a change from the command line is logged with its outcome" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let sent = logged("send orders --body secret", .Ok(Output { text: "", tally: .Some(Tally { count: 1 }) }))?
+        assert sent.change == "send" && sent.entity == "orders" && sent.target == "orders" && sent.from == "command line" && sent.r#namespace == "ns.example" && sent.outcome == "done" && !sent.time.is_empty()
+        let failed = logged("send orders --body secret", .Err(.Refused { detail: "no" }))?
+        assert failed.outcome == "failed" && failed.count == 0 && failed.detail == "Service Bus refused: no"
+        let unclear = logged("purge orders --yes", .Ok(Output { text: "", tally: .Some(Tally { count: 500, error: "the broker did not confirm the deletion of 2 more" }) }))?
+        assert unclear.change == "purge" && unclear.outcome == "unclear" && unclear.count == 500
+        let cut = logged("purge orders --yes --seq 1,2", .Ok(Output { text: "", tally: .Some(Tally { count: 1, stopped: true }) }))?
+        assert cut.change == "delete" && cut.outcome == "stopped"
+        let filtered = logged("delete-filter t/Subscriptions/s --name f --yes", .Ok(Output { text: "", tally: .Some(Tally { count: 1 }) }))?
+        assert filtered.change == "delete filter" && filtered.target == "f"
+        assert !std.sys.Fs.read_text(CLI_LOG)?.contains("secret")
+    }
+}
+
+test "previews and the sample data are not logged, and a log that cannot be written is said" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let preview = parse_args("purge orders".split(" "))?.command
+        assert record_change(to_log("command line"), preview, .Ok(Output { text: "" })) == ""
+        let send = parse_args("send orders --body x".split(" "))?.command
+        let off = ChangeLog { path: "", from: "command line", r#namespace: "ns" }
+        assert record_change(off, send, .Ok(Output { text: "", tally: .Some(Tally { count: 1 }) })) == ""
+        assert !std.sys.Fs.exists(CLI_LOG)?
+        std.sys.write_text("/home", "a file where the folder should be")?
+        assert record_change(to_log("command line"), send, .Ok(Output { text: "", tally: .Some(Tally { count: 1 }) })).starts_with("Could not write the log of changes")
+    }
+}
+
+test "the log is printed newest first" {
+    let changes: Vec<sb_core.Change> = [sb_core.Change { time: "2026-12-31T08:00:00Z", from: "window", r#namespace: "ns", entity: "orders", change: "purge", count: 3, outcome: "done" }]
+    assert log_output(changes, false).text == "2026-12-31 08:00:00 UTC  Purged 3 messages from orders  (ns, from the window)"
+    assert log_output(changes, true).text.contains("\"change\": \"purge\"")
+    assert log_output([], false).note == "Nothing has been changed yet."
+}
+
+test "what a command changed is counted" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 6 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(6, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            assert change("replay orders --reason BadJson")?.tally is .None
+            let done = change("replay orders --reason BadJson --yes")?
+            assert done.tally == .Some(Tally { count: 2 })
+            assert change("send orders --body x")?.tally == .Some(Tally { count: 1 })
+        }
+    }
+}
+
+test "what an assistant changes is logged as its doing" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 6 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(2, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)), std.sys.MemFs, std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("${tool_call(r#""name":"send_message","arguments":{"entity":"orders","body":"secret"}"#)}\n")
+            serve_mcp_with_changes("orders", true, to_log("assistant"))?
+            let lines = sb_core.read_changes(CLI_LOG, 5)
+            assert lines.len() == 1 && lines[0].from == "assistant" && lines[0].change == "send" && lines[0].count == 1
+        }
+    }
+}
+
+test "every command that changes something is logged" {
+    let changing = [
+        "send orders --body x", "send orders --body x --at 2h", "cancel orders --seq 1 --yes", "cancel orders --all --yes",
+        "replay orders --all --yes", "purge orders --yes", "purge orders --seq 1 --yes", "move orders --to b --yes",
+        "copy orders --seq 1 --to b --to-namespace b.servicebus.windows.net --yes", "import orders --file f --yes",
+        "add-filter t/Subscriptions/s --name n --sql a=1", "change-filter t/Subscriptions/s --name n --sql a=1",
+        "delete-filter t/Subscriptions/s --name n --yes", "delete orders --yes", "change-settings orders --status paused --yes",
+        "create b --like orders",
+    ]
+    for line in changing {
+        let command = parse_args(line.split(" "))?.command
+        assert command.changes() || command.manages()
+        assert wanted(command) is .Some(_)
+    }
+    for line in ["cancel orders --all", "change-settings orders --status paused", "settings orders", "peek orders"] {
+        assert wanted(parse_args(line.split(" "))?.command) is .None
+    }
+}
