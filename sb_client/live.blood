@@ -212,6 +212,9 @@ pub layer BrokerWrite(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusWrite ne
     fn send(target_path: str, draft: sb_core.MessageDraft) fails { sb_core.SbError } {
         live_send(cfg, target_path, draft)?
     }
+    fn send_many(target_path: str, drafts: Vec<sb_core.MessageDraft>) -> sb_core.SendReport fails { sb_core.SbError } {
+        live_send_many(cfg, target_path, drafts)?
+    }
     fn schedule(target_path: str, draft: sb_core.MessageDraft, due_ms: u64) -> u64 fails { sb_core.SbError } {
         live_schedule(cfg, target_path, draft, due_ms)?
     }

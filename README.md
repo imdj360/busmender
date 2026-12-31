@@ -87,6 +87,8 @@ It can also replay, purge, send, manage filters and delete entities. Whatever re
 ./target/busmender replay orders --reason BadJson --yes    # or --seq 12,15, or --all
 ./target/busmender replay orders --reason BadJson --first 5 --yes    # try five before the rest
 ./target/busmender move orders --dlq --to parking --yes          # all dead letters; without --dlq the active messages
+./target/busmender import orders --file failed.json --yes         # sends the messages of an exported file
+./target/busmender copy orders --dlq --seq 12,15 --to orders --to-saved shop-test --yes    # to another namespace
 ./target/busmender purge orders --yes                      # permanently deletes every dead letter
 ./target/busmender purge orders --active --yes             # permanently deletes the messages that are waiting
 ./target/busmender purge orders --seq 12,15 --yes          # only these two dead letters
@@ -130,7 +132,9 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 - **Copy** a message ID, error, body or property with one click.
 - **Use the keyboard**: ↑ and ↓ move through the messages, ⌘F searches them, ⌘R refreshes, and Escape closes a dialog.
 - **Group** dead letters by reason, most common first. Click a reason to hide or show its messages. The counts cover the messages that are loaded, not the whole queue.
-- **Export** one message, a group or everything shown as JSON to your Downloads folder. Bodies are kept exactly as sent, and property values are written as text. Binary bodies are Base64.
+- **Export** one message, a group or everything shown as JSON to your Downloads folder. Bodies are kept exactly as sent. Property values are written as text, with the type of those that are not text. Binary bodies are Base64.
+- **Import** an exported file into a queue or topic, to replay a production failure in a test system or the emulator.
+- **Copy messages to another namespace**: the ones you tick, to a queue or topic of another open namespace. The originals stay where they are.
 - **Send** a message, including to queues that require a session ID, with a subject and custom properties that are text, numbers or true/false. The body box has room for many lines, and **Format JSON** puts one value on each line. The type matters: a filter such as `amount > 100` never matches a number sent as text.
 - **Schedule** a message for later, and cancel it before it is delivered. Azure does not list what is scheduled on a topic, so note the number you get there: it is the only way to cancel it.
 - **Edit and resend** a copy of an active message. The original stays where it is.

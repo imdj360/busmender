@@ -3,7 +3,7 @@ Package {
     version: "0.3.0"
     entry: "sb_app.main"
     ffi: Ffi {
-        symbols: ["sb_window_title_double_click"]
+        symbols: ["sb_window_title_double_click", "sb_window_choose_file"]
         macos: Link {
             c_sources: ["csrc/sb_window.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]

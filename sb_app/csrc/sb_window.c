@@ -1,6 +1,11 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <stdint.h>
+#include <string.h>
+
+void *objc_autoreleasePoolPush(void);
+void objc_autoreleasePoolPop(void *pool);
 
 typedef id (*send_get)(id, SEL);
 typedef void (*send_act)(id, SEL, id);
@@ -18,4 +23,31 @@ void sb_window_title_double_click(void) {
         CFRelease(choice);
     }
     if (action) ((send_act)objc_msgSend)(window, sel_registerName(action), NULL);
+}
+
+/* Shows the open panel for one JSON file and waits for the answer. Returns 0 with the path in
+   `out`, or non-zero when none was chosen. Main thread only. */
+int32_t sb_window_choose_file(uint8_t *out, size_t cap, uint32_t *out_len) {
+    void *pool = objc_autoreleasePoolPush();
+    int32_t rc = -1;
+    id panel = ((send_get)objc_msgSend)((id)objc_getClass("NSOpenPanel"), sel_registerName("openPanel"));
+    if (panel) {
+        const void *json = CFSTR("json");
+        CFArrayRef types = CFArrayCreate(NULL, &json, 1, &kCFTypeArrayCallBacks);
+        ((send_act)objc_msgSend)(panel, sel_registerName("setAllowedFileTypes:"), (id)types);
+        CFRelease(types);
+        /* 1 is NSModalResponseOK. */
+        if (((long (*)(id, SEL))objc_msgSend)(panel, sel_registerName("runModal")) == 1) {
+            id url = ((send_get)objc_msgSend)(panel, sel_registerName("URL"));
+            const char *path = url ? ((const char *(*)(id, SEL))objc_msgSend)(url, sel_registerName("fileSystemRepresentation")) : NULL;
+            size_t n = path ? strlen(path) : 0;
+            if (n > 0 && n <= cap) {
+                memcpy(out, path, n);
+                *out_len = (uint32_t)n;
+                rc = 0;
+            }
+        }
+    }
+    objc_autoreleasePoolPop(pool);
+    return rc;
 }

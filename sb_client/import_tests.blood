@@ -1,0 +1,175 @@
+namespace sb_client
+
+priv fn send_all(b: sb_testbroker.Broker, target: str, drafts: Vec<sb_core.MessageDraft>) -> sb_core.SendReport needs { AmqpNative, sb_testbroker.MockBrokerNative } fails { sb_core.SbError } {
+    let report = amqp_send_many(broker_config(b), target, drafts, "", 1_000u32)?
+    b.wait_idle()
+    report
+}
+
+priv fn numbered(count: u64) -> Vec<sb_core.MessageDraft> {
+    let drafts: Vec<sb_core.MessageDraft> = []
+    for i in 1..count + 1 { drafts.push(sb_core.MessageDraft { message_id: "msg-$i", body: "body $i" }) }
+    drafts
+}
+
+priv fn drafts_of(messages: Vec<sb_core.ServiceBusMessage>) -> Vec<sb_core.MessageDraft> fails { sb_core.ImportError } {
+    sb_core.messages_from_json(sb_core.messages_to_json(messages))?.drafts.clone()
+}
+
+test "many messages arrive in order over one connection" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let r = send_all(b, "orders", numbered(60))?
+        assert r.sent == 60 && r.refused.is_empty() && r.stopped == "" && !r.uncertain
+        assert b.copies() == 60 && b.out_of_order() == 0 && b.connections() == 1
+        assert b.copied_message().contains("id=msg-60\n") && b.copied_message().contains("body=body 60\n")
+    }
+}
+
+test "what was peeked and exported arrives again as it was" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        for binary in [false, true] {
+            let b = sb_testbroker.Broker.start(.{ dlq_messages: 1, binary_bodies: binary })
+            defer b.stop()
+            let peeked = amqp_peek(broker_config(b), "orders", .DeadLetter, 0, 10, "", 1_000u32)?
+            b.wait_idle()
+            assert send_all(b, "orders", drafts_of(peeked)?)?.sent == 1
+            let copy = b.copied_message()
+            assert copy.contains("id=msg-1\n")
+            assert !copy.contains("x-opt-") && !copy.contains("DeadLetter") && copy.contains("delivery_count=0\n")
+            if binary {
+                assert copy.contains("body_hex=") && !copy.contains("body_hex=\n")
+            } else {
+                assert copy.contains("body={\"n\":1}\n")
+            }
+            let want = if peeked[0].correlation_id.is_empty() { "correlation=\n" } else { "correlation=${peeked[0].correlation_id}\n" }
+            assert copy.contains(want) && copy.contains("subject=${peeked[0].subject}\n") && copy.contains("session=${peeked[0].session_id}\n")
+            for p in peeked[0].props { assert copy.contains("property:${p.key}=") }
+        }
+    }
+}
+
+test "every field and property type of an export is sent again" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let m = sb_core.ServiceBusMessage {
+            sequence_number: 9
+            message_id: "ord-é"
+            correlation_id: "corr-1"
+            session_id: "acct-7"
+            content_type: "text/plain"
+            subject: "Bestellung 漢"
+            body: "aGVsbG8="
+            props: [
+                .{ key: "tenant", value: "Zoë" },
+                .{ key: "retries", value: "-9007199254740993", kind: .Number },
+                .{ key: "rate", value: "1.25", kind: .Number },
+                .{ key: "paid", value: "true", kind: .Bool },
+                .{ key: "due", value: "2026-12-31T00:00:00Z", kind: .Other },
+            ]
+        }
+        assert send_all(b, "orders", drafts_of([m])?)?.sent == 1
+        let copy = b.copied_message()
+        for line in [
+            "id=ord-é", "correlation=corr-1", "session=acct-7", "content_type=text/plain", "subject=Bestellung 漢",
+            "property:tenant=string:Zoë", "property:retries=long:-9007199254740993", "property:rate=double:1.25",
+            "property:paid=bool:1", "property:due=string:2026-12-31T00:00:00Z",
+        ] {
+            assert copy.contains("$line\n")
+        }
+        // Looks like Base64, and is sent as the text it is.
+        assert copy.contains("body_hex=") == false && copy.contains("body=aGVsbG8=\n")
+    }
+}
+
+test "a binary body is sent as its bytes, also by itself" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        // The bytes 68 00 ff.
+        let draft = sb_core.MessageDraft { body: "aAD/", binary_body: true }
+        assert send_all(b, "orders", [draft.clone()])?.sent == 1
+        assert b.copied_message().contains("body_hex=6800ff\n")
+        amqp_send(broker_config(b), "orders", draft, "", 3_000u32)?
+        b.wait_idle()
+        assert b.copied_message().contains("body_hex=6800ff\n")
+    }
+}
+
+test "a refused message is skipped and the others are sent" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ reject_third: true })
+        defer b.stop()
+        let r = send_all(b, "orders", numbered(5))?
+        assert r.sent == 4 && r.refused == [2] && r.stopped == "" && !r.uncertain
+        assert r.refusal.contains("The queue is full.")
+        assert b.copies() == 4
+    }
+}
+
+test "a busy service is asked again, and sending stops when it stays busy" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let r = send_all(b, "busy", numbered(5))?
+        assert r.sent == 5 && r.refused.is_empty() && r.stopped == "" && b.out_of_order() == 0
+
+        let still = sb_testbroker.Broker.start(.{})
+        defer still.stop()
+        let s = send_all(still, "always-busy", numbered(5))?
+        assert s.sent == 2 && s.refused.is_empty() && !s.uncertain
+        assert s.stopped.contains("too many requests")
+    }
+}
+
+test "a message larger than the target accepts is skipped" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let drafts = numbered(3)
+        let long = "0123456789"
+        while long.len() < 2_000 { long = "$long$long" }
+        drafts[1].body = long
+        let r = send_all(b, "small", drafts)?
+        assert r.sent == 2 && r.refused == [1] && r.refusal.contains("larger than")
+    }
+}
+
+test "a lost connection leaves one message unclear, and the rest untried" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        let drafts = numbered(6)
+        drafts[2].message_id = "lose-connection"
+        let r = send_all(b, "orders", drafts)?
+        assert r.sent == 2 && r.uncertain && r.refused.is_empty() && r.stopped != ""
+        assert b.copies() == 2
+
+        let silent = sb_testbroker.Broker.start(.{ ignore_sends: true })
+        defer silent.stop()
+        let s = send_all(silent, "orders", numbered(3))?
+        assert s.sent == 0 && s.uncertain && s.stopped.contains("timed out")
+    }
+}
+
+test "sending many says why it could not start" {
+    provide { AmqpNative } {
+        let cfg = sb_core.ConnectionConfig { mode: .Emulator, endpoint_host: "127.0.0.1", port: 1u16, use_tls: false }
+        let r = amqp_send_many(cfg, "orders", numbered(2), "", 1_000u32)?
+        assert r.sent == 0 && r.refused.is_empty() && !r.uncertain && r.stopped != ""
+    }
+}
+
+test "sending many authorises the target" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed, FixedToken("unused") } {
+        let b = sb_testbroker.Broker.start(.{ require_tokens: true })
+        defer b.stop()
+        let cfg = broker_config(b)
+        cfg.shared_access_key_name = "Root"
+        cfg.shared_access_key = "secret"
+        let r = live_send_many(cfg, "/orders/", numbered(2))?
+        assert r.sent == 2 && r.stopped == ""
+    }
+}

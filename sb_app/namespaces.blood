@@ -200,12 +200,14 @@ fn toggled(names: Vec<str>, name: str) -> Vec<str> {
     kept
 }
 
-/// Stops a group replay, move or deletion that runs in the namespace of `cfg`.
+/// Stops a group replay, move, import, deletion or copy that runs in the namespace of `cfg`.
 fn AppState.stop_changes_in(mut s: AppState, cfg: sb_core.ConnectionConfig) {
     if s.group.running && s.group.config == cfg { s.stop_group() }
     if s.purge.running && s.purge.config == cfg { s.stop_purge() }
     if s.chosen.running && s.chosen.config == cfg { s.stop_chosen() }
     if s.moving.running && s.moving.config == cfg { s.stop_move() }
+    if s.importing.running && s.importing.config == cfg { s.stop_import() }
+    if s.across.running && (s.across.source == cfg || s.across.target_config == cfg) { s.stop_across() }
 }
 
 priv fn AppState.list_later(mut s: AppState, id: u64) {

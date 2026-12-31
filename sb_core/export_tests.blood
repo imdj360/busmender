@@ -54,3 +54,15 @@ test "an export is named after the entity and is safe as a file name" {
     assert export_name("order-events/Subscriptions/billing_sub.v2", .DeadLetter, "x") == "order-events-Subscriptions-billing_sub.v2-dead-letter-x"
     assert export_name("../a b:c", .Active, "x") == "..-a-b-c-active-x"
 }
+
+test "an export tells which properties are not text" {
+    let m = ServiceBusMessage { sequence_number: 1, props: [.{ key: "tenant", value: "acme" }, .{ key: "amount", value: "5", kind: .Number }, .{ key: "paid", value: "true", kind: .Bool }, .{ key: "due", value: "2026-12-31T00:00:00Z", kind: .Other }] }
+    let text = messages_to_json([m])
+    let bytes = std.bytes.of_str(text)
+    let o = std.json.Cursor.new(bytes.view_of()).index(0)?
+    let types = o.field("propertyTypes")?
+    assert types.str_or("amount", "")? == "number" && types.str_or("paid", "")? == "bool" && types.str_or("due", "")? == "other"
+    assert types.str_or("tenant", "none")? == "none"
+    assert o.field("properties")?.str_or("amount", "")? == "5"
+    assert !messages_to_json([ServiceBusMessage { sequence_number: 1, props: [.{ key: "a", value: "b" }] }]).contains("propertyTypes")
+}

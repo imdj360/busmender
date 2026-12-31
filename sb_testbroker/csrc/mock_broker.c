@@ -41,14 +41,15 @@ enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 
        FLAG_BINARY_BODY = 32, FLAG_LIST_BODY = 64, FLAG_LONG_DESCRIPTION = 128, FLAG_ALTERNATE_STATUS = 256,
        FLAG_SLOW_RELEASES = 512, FLAG_SHORT_PEEKS = 1024, FLAG_PAUSING = 2048, FLAG_SECOND_SCHEDULED = 4096,
        FLAG_REJECT_THIRD = 8192, FLAG_STALLING = 16384,
-       FLAG_TRICKLED_RELEASES = 32768 };
+       FLAG_TRICKLED_RELEASES = 32768, FLAG_IDLE_LIMIT = 65536 };
 enum { TRICKLE_MS = 100 };
 enum { STALL_AFTER = 100000, STALL_MS = 600 };
 enum { MAX_SCHEDULED = 64, FIRST_SCHEDULED_SEQ = 1001 };
 enum { PAUSE_AFTER = 100, PAUSE_MS = 400 };
-enum { BUSY_PEEKS_SHIFT = 16 };  // the upper half of the flags is a count
+enum { BUSY_PEEKS_SHIFT = 17 };  // the upper bits of the flags are a count
+enum { IDLE_LIMIT_MS = 600, MAX_SEEN = 256 };
 enum { SHORT_PEEK = 10 };
-enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3, STAT_DLQ_SENT = 4, STAT_PEEKS = 5, STAT_SCHEDULED = 6, STAT_WAITING = 7, STAT_OUT_OF_ORDER = 8, STAT_WAITING_LOCKED = 9 };
+enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3, STAT_DLQ_SENT = 4, STAT_PEEKS = 5, STAT_SCHEDULED = 6, STAT_WAITING = 7, STAT_OUT_OF_ORDER = 8, STAT_WAITING_LOCKED = 9, STAT_CONNECTIONS = 10 };
 
 typedef enum { MSG_AVAILABLE, MSG_LOCKED, MSG_REMOVED } msg_state;
 
@@ -69,9 +70,11 @@ typedef struct {
     uint32_t discarded;
     unsigned last_copy_seq;
     uint32_t out_of_order;
-    char last_copy_id[256];
+    char seen[MAX_SEEN][128];
+    uint32_t seen_count;
     char copied[8192];
     uint32_t busy_answers;
+    uint32_t busy_sends;
     uint32_t dlq_sent;
     uint32_t peeks;
     int64_t paused_until_ms;
@@ -337,6 +340,9 @@ static void record_copy(broker *b, const char *target, pn_message_t *m) {
             for (size_t i = 0; i < v.size; i++) append(o, cap, "%02x", (unsigned)(unsigned char)v.start[i]);
             append(o, cap, "\n");
         }
+    } else {
+        pn_data_rewind(body);
+        if (pn_data_next(body)) append(o, cap, "body_type=%s\n", pn_type_name(pn_data_type(body)));
     }
     b->copies++;
 }
@@ -360,6 +366,18 @@ static bool is_third(pn_message_t *m) {
     return original_seq(id) == 3;
 }
 
+static bool loses_connection(pn_message_t *m) {
+    char id[256];
+    copy_id(m, id, sizeof id);
+    return strcmp(id, "lose-connection") == 0;
+}
+
+// "busy" refuses two tries of the third message as too busy, and "always-busy" every one.
+static bool is_busy(broker *b, const char *target) {
+    if (b->copies != 2) return false;
+    return strcmp(target, "always-busy") == 0 || (strcmp(target, "busy") == 0 && b->busy_sends++ < 2);
+}
+
 static void note_order(broker *b, pn_message_t *m) {
     char id[256];
     copy_id(m, id, sizeof id);
@@ -374,8 +392,10 @@ static bool is_duplicate(broker *b, pn_message_t *m) {
     copy_id(m, text, sizeof text);
     unsigned seq = original_seq(text);
     if (seq >= 1 && seq <= b->dlq_count) return true;
-    if (strcmp(text, b->last_copy_id) == 0) return true;
-    snprintf(b->last_copy_id, sizeof b->last_copy_id, "%s", text);
+    for (uint32_t i = 0; i < b->seen_count && i < MAX_SEEN; i++) {
+        if (strncmp(text, b->seen[i], sizeof b->seen[i] - 1) == 0) return true;
+    }
+    snprintf(b->seen[b->seen_count++ % MAX_SEEN], sizeof b->seen[0], "%s", text);
     return false;
 }
 
@@ -458,9 +478,13 @@ static void refuse_link(pn_link_t *l, const char *name, const char *description)
 }
 
 static void add_sender(conn_state *c, pn_link_t *l) {
-    if (c->sender_count == MAX_SENDERS) return;
+    int at = 0;
+    // A link that the client closed makes room, as every management request has links of its own.
+    while (at < c->sender_count && !(pn_link_state(c->senders[at].link) & PN_REMOTE_CLOSED)) at++;
+    if (at == MAX_SENDERS) return;
+    if (at == c->sender_count) c->sender_count++;
     client_sender s = {.link = l, .credit_at_ms = mono_ms() + c->b->credit_delay_ms, .credited = false};
-    c->senders[c->sender_count++] = s;
+    c->senders[at] = s;
 }
 
 // Service Bus refuses a second link of the same name, even one in the other direction.
@@ -515,6 +539,7 @@ static void on_link_open(conn_state *c, pn_link_t *l) {
         refuse_link(l, "amqp:not-allowed", "cannot send to a subscription");
         return;
     }
+    if (strcmp(address, "small") == 0) pn_link_set_max_message_size(l, 1000);
     pn_link_open(l);
     add_sender(c, l);
 }
@@ -681,6 +706,7 @@ static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
     if (!m) return;
     const char *target = or_empty(pn_terminus_get_address(pn_link_remote_target(l)));
     uint64_t outcome = PN_ACCEPTED;
+    bool busy = false;
     if (strcmp(target, "$cbs") == 0) {
         c->cbs_replies_due += accept_token(c, m) ? 1 : 0;
     } else if (strstr(target, "/$management") && !is_operation(m, "com.microsoft:peek-message")) {
@@ -700,12 +726,20 @@ static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
             c->b->busy_answers = 0;
             c->mgmt_reply = answer_peek(c->b, target, m);
         }
+    } else if (loses_connection(m)) {
+        // The client sees the socket close with no verdict on this message.
+        c->client_closed = true;
+        pn_message_free(m);
+        return;
     } else if (c->b->flags & FLAG_IGNORE_SENDS) {
         pn_message_free(m);
         pn_link_advance(l);
         return;
     } else if ((c->b->flags & FLAG_REJECT_SENDS) || ((c->b->flags & FLAG_REJECT_THIRD) && is_third(m))) {
         outcome = PN_REJECTED;
+    } else if (is_busy(c->b, target)) {
+        outcome = PN_REJECTED;
+        busy = true;
     } else if ((c->b->flags & FLAG_DETECT_DUPLICATES) && is_duplicate(c->b, m)) {
         c->b->discarded++;
     } else {
@@ -717,8 +751,8 @@ static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
     pn_link_flow(l, 1);
     if (outcome == PN_REJECTED) {
         pn_condition_t *why = pn_disposition_condition(pn_delivery_local(d));
-        pn_condition_set_name(why, "amqp:resource-limit-exceeded");
-        pn_condition_set_description(why, "The queue is full.");
+        pn_condition_set_name(why, busy ? "com.microsoft:server-busy" : "amqp:resource-limit-exceeded");
+        pn_condition_set_description(why, busy ? "The request was terminated because the entity is being throttled." : "The queue is full.");
     }
     pn_delivery_update(d, outcome);
     pn_delivery_settle(d);
@@ -828,6 +862,7 @@ static void serve(broker *b, int fd) {
     pn_transport_set_server(c.driver.transport);
     pn_sasl_allowed_mechs(pn_sasl(c.driver.transport), "ANONYMOUS");
     pn_transport_require_auth(c.driver.transport, false);
+    if (b->flags & FLAG_IDLE_LIMIT) pn_transport_set_idle_timeout(c.driver.transport, IDLE_LIMIT_MS);
 
     bool open = true;
     while (open && !stopping(b)) {
@@ -837,6 +872,7 @@ static void serve(broker *b, int fd) {
             if (n > 0) pn_connection_driver_read_done(&c.driver, (size_t)n);
             else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) open = false;
         }
+        if (b->flags & FLAG_IDLE_LIMIT) pn_transport_tick(c.driver.transport, mono_ms());
         pthread_mutex_lock(&b->mu);
         pn_event_t *ev;
         while ((ev = pn_connection_driver_next_event(&c.driver)) != NULL) handle_event(&c, ev);
@@ -932,6 +968,7 @@ uint32_t sb_mock_stat(uint64_t handle, int32_t which) {
         waiting_locked += b->active[i] == MSG_LOCKED;
     }
     uint32_t copies = b->copies;
+    uint32_t connections = b->finished_connections;
     uint32_t discarded = b->discarded;
     uint32_t dlq_sent = b->dlq_sent;
     uint32_t peeks = b->peeks;
@@ -943,6 +980,7 @@ uint32_t sb_mock_stat(uint64_t handle, int32_t which) {
     if (which == STAT_WAITING_LOCKED) return waiting_locked;
     if (which == STAT_WAITING) return waiting;
     if (which == STAT_OUT_OF_ORDER) return out_of_order;
+    if (which == STAT_CONNECTIONS) return connections;
     return which == STAT_REMAINING ? remaining : which == STAT_LOCKED ? locked : which == STAT_DISCARDED ? discarded : which == STAT_DLQ_SENT ? dlq_sent : which == STAT_PEEKS ? peeks : copies;
 }
 

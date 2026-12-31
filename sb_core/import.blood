@@ -1,0 +1,251 @@
+namespace sb_core
+
+pub const IMPORT_MAX_MESSAGES: u64 = 10_000
+pub const IMPORT_MAX_BYTES: u64 = 100_000_000
+
+/// What a file of exported messages would send.
+@derive(Eq)
+pub struct ImportPlan {
+    drafts: Vec<MessageDraft> = []
+    /// Where each of `drafts` is in the file, counted from 1.
+    places: Vec<u64> = []
+    /// Messages with an AMQP value as body, which cannot be built again.
+    skipped: u64 = 0
+    /// Properties of another type, such as a date, which are sent as text.
+    as_text: u64 = 0
+    /// Messages that waited for a time, which are sent at once.
+    scheduled: u64 = 0
+}
+
+/// Why a file cannot be imported.
+@derive(Eq, Show)
+pub struct ImportError {
+    detail: str
+}
+
+/// Reads what `messages_to_json` writes. One wrong message refuses the whole file.
+pub fn messages_from_json(text: str) -> ImportPlan fails { ImportError } {
+    if text.len() > IMPORT_MAX_BYTES { fail ImportError { detail: "The file is larger than 100 MB." } }
+    let bytes = std.bytes.of_str(text)
+    // Some editors start a file with a byte order mark.
+    let skip: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let json: view [u8] = bytes.view_of()[skip..bytes.len()]
+    read_plan(json) catch {
+        std.json.Bad { at, .. } => fail not_json(json, at)
+        _ => ?
+    }
+}
+
+priv fn read_plan(json: [u8]) -> ImportPlan fails { ImportError, std.json.Bad } {
+    let all = std.json.Cursor.new(json)
+    let .Some(doc) = all.next_doc()? else { fail not_json(json, json.len()) }
+    let after = all.offset()
+    while after < json.len() && (json[after] == ' ' || json[after] == '\n' || json[after] == '\r' || json[after] == '\t') { after += 1 }
+    if after < json.len() { fail not_json(json, after) }
+    let plan = ImportPlan {}
+    let kind = doc.kind()?
+    if kind is .Object {
+        add_message(mut plan, doc, 1)?
+        return plan
+    }
+    if !(kind is .Array) { fail ImportError { detail: "The file holds no list of messages." } }
+    let list = doc
+    let place: u64 = 0
+    while list.next_elem()? is .Some(m) {
+        place += 1
+        if place > IMPORT_MAX_MESSAGES { fail ImportError { detail: "The file holds more than 10,000 messages." } }
+        add_message(mut plan, m, place)?
+    }
+    if place == 0 { fail ImportError { detail: "The file holds no messages." } }
+    plan
+}
+
+priv fn not_json(json: [u8], at: u64) -> ImportError {
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..std.num.min(at, json.len()) {
+        if json[i] == '\n' {
+            line += 1
+            column = 1
+        } else {
+            column += 1
+        }
+    }
+    ImportError { detail: "The file is not JSON (line $line, column $column)." }
+}
+
+/// Adds the message `m`, the one at `place` in the file, to `plan`. Fields that the broker
+/// assigned, and ones that BusMender does not know, are left out.
+priv fn add_message(mut plan: ImportPlan, m: std.json.Cursor, place: u64) fails { ImportError, std.json.Bad } {
+    let who = "message $place"
+    if !(m.kind()? is .Object) { fail wrong(who, "it is not a JSON object") }
+    if m.opt_field("messageId")? is .Some(id) && id.kind()? is .Str {
+        let text = id.as_str()?
+        if !text.is_empty() { who = "$who (${message_preview(text, 40)})" }
+    }
+    let draft = MessageDraft { content_type: "" }
+    let format = "text"
+    let has_body = false
+    let waited = false
+    let props: Vec<DraftProp> = []
+    let types: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    let fields = m
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        match key {
+            "messageId" | "correlationId" | "sessionId" | "contentType" | "subject" | "body" | "bodyFormat" | "properties" | "propertyTypes" => {
+                if seen.contains(key) { fail wrong(who, "$key is given twice") }
+                seen.push(key.clone())
+            }
+            "scheduledForUtc" => { waited = f.value.kind()? is .Str && !f.value.as_str()?.is_empty() }
+            _ => ()
+        }
+        match key {
+            "messageId" => { draft.message_id = header(who, key, f.value)? }
+            "correlationId" => { draft.correlation_id = header(who, key, f.value)? }
+            "sessionId" => { draft.session_id = header(who, key, f.value)? }
+            "contentType" => { draft.content_type = header(who, key, f.value)? }
+            "subject" => { draft.subject = header(who, key, f.value)? }
+            "body" => {
+                draft.body = text_of(who, key, f.value)?
+                has_body = true
+            }
+            "bodyFormat" => { format = text_of(who, key, f.value)? }
+            "properties" => {
+                for (name, value) in pairs_of(who, key, "the property ", f.value)? {
+                    // Why a message failed is not part of it.
+                    if name != "DeadLetterReason" && name != "DeadLetterErrorDescription" {
+                        props.push(DraftProp { name: name.clone(), value: value.clone() })
+                    }
+                }
+            }
+            "propertyTypes" => { types = pairs_of(who, key, "the type of ", f.value)? }
+            _ => ()
+        }
+    }
+    match format {
+        "text" => ()
+        "base64" => { draft.binary_body = true }
+        "amqp-value" => {
+            plan.skipped += 1
+            return
+        }
+        _ => fail wrong(who, "bodyFormat must be text, base64 or amqp-value")
+    }
+    if !has_body { fail wrong(who, "it has no body") }
+    if draft.binary_body {
+        let encoded = std.bytes.of_str(draft.body)
+        let _ = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
+            std.Malformed { .. } => fail wrong(who, "the body is not Base64")
+        }
+    }
+    for (name, kind) in types {
+        let found = false
+        for p in mut props {
+            if p.name != name { continue }
+            found = true
+            match kind {
+                "text" => ()
+                "number" => { p.kind = .Number }
+                "bool" => { p.kind = .Bool }
+                "other" => { plan.as_text += 1 }
+                _ => fail wrong(who, "the type of $name must be text, number, bool or other")
+            }
+        }
+        if !found { fail wrong(who, "propertyTypes names $name, which is not a property") }
+    }
+    draft.props = check_props(props) catch {
+        SbError.InvalidProperty { reason } => fail wrong(who, reason)
+        e => fail wrong(who, error_text(e))
+    }
+    if waited { plan.scheduled += 1 }
+    plan.drafts.push(draft)
+    plan.places.push(place)
+}
+
+priv fn wrong(who: str, why: str) -> ImportError { ImportError { detail: "$who: $why" } }
+
+priv fn text_of(who: str, name: str, value: std.json.Cursor) -> str fails { ImportError, std.json.Bad } {
+    if !(value.kind()? is .Str) { fail wrong(who, "$name must be text") }
+    value.as_str()?
+}
+
+/// A field that is sent as a NUL-terminated string.
+priv fn header(who: str, name: str, value: std.json.Cursor) -> str fails { ImportError, std.json.Bad } {
+    let text = text_of(who, name, value)?
+    if text.contains("\0") { fail wrong(who, "$name has a character that cannot be sent") }
+    text
+}
+
+priv fn pairs_of(who: str, name: str, each: str, value: std.json.Cursor) -> Vec<(str, str)> fails { ImportError, std.json.Bad } {
+    if !(value.kind()? is .Object) { fail wrong(who, "$name must be a JSON object") }
+    let out: Vec<(str, str)> = []
+    let fields = value
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let text = text_of(who, "$each$key", f.value)?
+        out.push((key, text))
+    }
+    out
+}
+
+/// The text of the file at `path`. A file that is too large is not read.
+pub fn read_import_file(path: str) -> str needs { std.sys.Fs } fails { ImportError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, IMPORT_MAX_BYTES) catch {
+        std.sys.IoError { kind, .. } => fail ImportError {
+            detail: match kind {
+                .NotFound => "There is no file $path."
+                .Invalid => "$path is larger than 100 MB, or is not a file."
+                _ => "Could not read $path: $kind"
+            }
+        }
+    }
+    bytes.to_str() catch { std.Malformed { .. } => fail ImportError { detail: "$path is not UTF-8 text." } }
+}
+
+/// Gives every message an ID that no import with another `seed` gives.
+pub fn ImportPlan.give_new_ids(mut p: ImportPlan, seed: str) {
+    let input = std.bytes.of_str(seed)
+    let key = std.bytes.of_str("import-message-id")
+    let digest = std.crypto.hmac_sha256(key.view_of(), input.view_of())
+    let prefix = "import-${std.enc.hex_str(digest[0..8])}"
+    for i in 0..p.drafts.len() { p.drafts[i].message_id = "$prefix-${i + 1}" }
+}
+
+/// How sending many messages went. Those after the ones it counts were not tried.
+@derive(std.Default)
+pub struct SendReport {
+    sent: u64 = 0
+    /// Indexes of the messages that were refused, and so did not arrive.
+    refused: Vec<u64> = []
+    /// Why the first of them was refused.
+    refusal: str = ""
+    /// Whether the message after the sent and refused ones may or may not have arrived.
+    uncertain: bool = false
+    /// Why it ended early; empty when every message was tried.
+    stopped: str = ""
+}
+
+/// Sends `drafts` to the demo, as `ServiceBusWrite.send_many` does.
+pub fn MemStore.send_many(mut s: MemStore, target_path: str, drafts: Vec<MessageDraft>) -> SendReport {
+    let report = SendReport {}
+    let sessions = s.list_entities().any({ e => e.path == target_path && e.requires_session })
+    for i in 0..drafts.len() {
+        if sessions && drafts[i].session_id.is_empty() {
+            if report.refused.is_empty() { report.refusal = "$target_path needs a session ID" }
+            report.refused.push(i)
+            continue
+        }
+        try {
+            let _ = s.send(target_path, drafts[i])?
+            report.sent += 1
+        } catch {
+            e => {
+                report.stopped = error_text(e)
+                break
+            }
+        }
+    }
+    report
+}

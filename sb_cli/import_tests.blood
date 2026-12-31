@@ -1,0 +1,141 @@
+namespace sb_cli
+
+/// A file of `count` messages with the IDs `msg-1` to `msg-count`.
+priv fn plan_of(count: u64) -> sb_core.ImportPlan fails { sb_core.ImportError } {
+    let msgs: Vec<sb_core.ServiceBusMessage> = []
+    for i in 1..count + 1 { msgs.push(sb_core.ServiceBusMessage { sequence_number: i, message_id: "msg-$i", body: "body $i" }) }
+    sb_core.messages_from_json(sb_core.messages_to_json(msgs))?
+}
+
+priv fn previewed(line: str, plan: sb_core.ImportPlan) -> Output needs { sb_core.ServiceBusRead } fails { UsageError } {
+    preview_import(parse_args(line.split(" "))?, plan)
+}
+
+priv fn sent(line: str, plan: sb_core.ImportPlan) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite, std.sys.Clock } fails { UsageError } {
+    send_import(parse_args(line.split(" "))?, plan)
+}
+
+test "import takes a file, new IDs and a confirmation" {
+    let plain = parse_args("import orders --file m.json".split(" "))?
+    assert plain.command == .Import { entity: "orders", file: "m.json", new_ids: false, confirmed: false }
+    assert !plain.command.changes()
+    let full = parse_args("import --file=- orders --new-ids --yes".split(" "))?
+    assert full.command == .Import { entity: "orders", file: "-", new_ids: true, confirmed: true }
+    assert full.command.changes()
+    assert with_entity(parse_args("import --file -".split(" "))?.command, "payments")? == .Import { entity: "payments", file: "-", new_ids: false, confirmed: false }
+    for (line, why) in [
+        ("import orders", "--file is missing; it takes the JSON file to send, or - for standard input"),
+        ("import orders extra --file m.json", "unexpected 'extra'"),
+        ("peek orders --file m.json", "--file does not apply to 'peek'"),
+        ("send orders --body x --new-ids", "--new-ids does not apply to 'send'"),
+        ("import orders --file m.json --demo --yes", "the demo data cannot be changed from here"),
+    ] {
+        let got = try {
+            let _ = parse_args(line.split(" "))?
+            ""
+        } catch { UsageError { detail } => detail.clone() }
+        assert got == why
+    }
+}
+
+test "without --yes an import only tells what it would send" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let out = previewed("import orders --file m.json", plan_of(2)?)?
+        assert out.text == "Would send 2 messages to orders." && out.note == "Nothing was changed. Add --yes to do it." && !out.failed
+
+        let plan = sb_core.messages_from_json(r#"[{"body":"l","bodyFormat":"amqp-value"},{"body":"a","sessionId":"s"},{"body":"b","scheduledForUtc":"2027-01-01T00:00:00Z","properties":{"due":"d"},"propertyTypes":{"due":"other"}}]"#)?
+        let text = previewed("import payments --file m.json", plan)?.text
+        assert text.lines() == [
+            "Would send 2 messages to payments.",
+            "Every message would get a new message ID, as payments may discard repeated ones.",
+            "payments needs a session ID, and 1 message has none. Those would be refused.",
+            "1 message with an AMQP value as body cannot be rebuilt, and is skipped.",
+            "1 property of another type, such as a date, is sent as text.",
+            "1 message was scheduled, and is sent at once.",
+        ]
+
+        let topic = previewed("import order-events/Subscriptions/billing-sub --file m.json --new-ids", plan_of(1)?)?.text
+        assert topic.lines() == [
+            "Would send 1 message to order-events.",
+            "Every subscription of order-events would receive it.",
+            "Every message would get a new message ID.",
+        ]
+
+        let json = previewed("import orders --file m.json --json", plan_of(3)?)?.text
+        let bytes = std.bytes.of_str(json)
+        let o = std.json.Cursor.new(bytes.view_of())
+        assert o.field("wouldSend")?.as_u64()? == 3
+    }
+}
+
+test "a file with nothing that can be sent fails" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let out = previewed("import orders --file m.json", sb_core.messages_from_json(r#"{"body":"l","bodyFormat":"amqp-value"}"#)?)?
+        assert out.text.starts_with("There is nothing to send.") && out.failed && out.note == ""
+    }
+}
+
+test "--yes sends the messages, with their IDs where the target accepts repeated ones" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        provide { sb_core.MemRead(demo_store()), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let out = sent("import orders --file m.json --yes", plan_of(3)?)?
+            assert out.text == "Sent 3 messages to orders." && out.note == "" && !out.failed
+            b.wait_idle()
+            assert b.copies() == 3 && b.copied_message().contains("id=msg-3\n")
+            let renamed = sent("import orders --file m.json --new-ids --yes", plan_of(1)?)?
+            assert !renamed.failed && b.copied_message().contains("id=import-")
+        }
+    }
+}
+
+test "a refused message is named by its place in the file, and the command fails" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ reject_third: true })
+        defer b.stop()
+        provide { sb_core.MemRead(demo_store()), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let plan = plan_of(4)?
+            let out = sent("import orders --file m.json --yes", plan)?
+            assert out.text == "Sent 3 of 4 messages to orders." && out.failed
+            assert out.note.starts_with("Refused: message 3 of the file: ") && out.note.contains("The queue is full.")
+
+            let json = sent("import orders --file m.json --yes --json", plan)?.text
+            let bytes = std.bytes.of_str(json)
+            let o = std.json.Cursor.new(bytes.view_of())
+            assert o.field("sent")?.as_u64()? == 3 && o.field("refused")?.index(0)?.as_u64()? == 3
+            assert o.field("uncertain")?.as_u64()? == 0
+        }
+    }
+}
+
+test "a lost connection says which message is unclear" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        provide { sb_core.MemRead(demo_store()), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let plan = plan_of(4)?
+            plan.drafts[1].message_id = "lose-connection"
+            let out = sent("import orders --file m.json --yes", plan)?
+            assert out.text == "Sent 1 of 4 messages to orders." && out.failed
+            assert out.note.contains("Message 2 of the file may or may not have arrived.") && out.note.contains("Stopped early: ")
+        }
+    }
+}
+
+test "what peek --json prints can be imported" {
+    provide { sb_core.MemRead(demo_store()), std.sys.MemFs, std.sys.Stdio.Capture } {
+        let printed = run_command(parse_args(["peek", "orders", "--dlq", "--json"])?, true)?.text
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.Fs.write("/in/peek.json", std.bytes.of_str("$printed\n"))?
+        let plan = load_plan("/in/peek.json")?
+        assert plan.drafts.len() == 3 && plan.drafts[0].message_id == "ord-2026-9710" && plan.drafts[0].props.len() == 3
+    }
+}
+
+test "a file of - is read from standard input" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Stdio.Capture.feed_text(r#"[{"body":"é"}]"#)
+        assert load_plan("-")?.drafts[0].body == "é"
+    }
+}

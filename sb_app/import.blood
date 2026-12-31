@@ -1,0 +1,342 @@
+namespace sb_app
+
+/// Messages sent over one connection. A batch cannot be interrupted.
+const IMPORT_BATCH: u64 = 50
+
+/// What the user does in the import dialog.
+pub enum ImportAct {
+    Ask
+    SetPath { text: str }
+    ChooseFile
+    Read
+    ToggleNewIds
+    Confirm
+    Stop
+}
+
+/// Sends the messages of an exported file to the open queue or topic.
+@derive(std.Default)
+pub struct Import {
+    /// Where it runs, whatever namespace is opened meanwhile.
+    config: sb_core.ConnectionConfig = sb_core.ConnectionConfig {}
+    /// The entity that was open, and where the messages go, which for a subscription is its topic.
+    entity: str = ""
+    target: str = ""
+    path: str = ""
+    plan: Option<sb_core.ImportPlan> = .None
+    /// Why the file cannot be imported.
+    error: str = ""
+    /// The window has yet to show the panel that chooses a file, or to read the file at `path`.
+    wants_panel: bool = false
+    wants_read: bool = false
+    /// What the user chose; `import_new_ids` says what is done.
+    new_ids: bool = false
+    /// How many messages of the file were tried.
+    done: u64 = 0
+    sent: u64 = 0
+    /// Places in the file of the messages that were refused.
+    refused: Vec<u64> = []
+    /// Why the first of them was refused.
+    reason: str = ""
+    running: bool = false
+    stopping: bool = false
+}
+
+extern service WindowPanel {
+    fn choose_file(mut out_buf: [u8], mut out_len: u32) -> i32 = "sb_window_choose_file"
+}
+
+fn AppState.on_import(mut s: AppState, move act: ImportAct) {
+    match move act {
+        .Ask => { s.ask_import() }
+        .SetPath { text } => {
+            if text == s.importing.path { return }
+            s.importing.path = text
+            s.importing.plan = .None
+            s.importing.error = ""
+        }
+        .ChooseFile => { s.importing.wants_panel = true }
+        .Read => { s.importing.wants_read = true }
+        .ToggleNewIds => { s.importing.new_ids = !s.importing.new_ids }
+        .Confirm => { s.start_import() }
+        .Stop => { s.stop_import() }
+    }
+}
+
+priv fn AppState.ask_import(mut s: AppState) {
+    if s.read_only {
+        s.block_import(READ_ONLY_NOTE)
+        return
+    }
+    if s.selected_entity.is_empty() || s.write_must_wait() { return }
+    let entity = s.selected_entity.clone()
+    s.importing = Import { config: s.config.clone(), target: sb_core.send_target(entity), entity }
+    s.modal = .Import
+}
+
+priv fn AppState.block_import(mut s: AppState, why: str) {
+    s.status_text = why.clone()
+    s.status_is_error = true
+}
+
+fn AppState.chose_import_file(mut s: AppState, path: str) {
+    s.on_import(.SetPath { text: path.clone() })
+    s.importing.wants_read = true
+}
+
+/// Shows the panel that chooses a file, if the dialog asked for it. Main thread only, as it waits
+/// until the user has answered.
+fn AppState.pump_file_panel(mut s: AppState) needs { WindowPanel } {
+    if !s.importing.wants_panel { return }
+    s.importing.wants_panel = false
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let len: u32 = 0
+    if WindowPanel.choose_file(mut buf.items.slice_mut(0, buf.len()), mut len) != 0 { return }
+    if (try std.text.from_utf8_slice(buf.view_of()[0..len.to_u64()])) is .Ok(path) { s.chose_import_file(path) }
+}
+
+/// Reads the file that the user asked for. A leading `~/` stands for `home`. Returns whether there
+/// was one.
+pub fn AppState.read_import(mut s: AppState, home: str) -> bool needs { std.sys.Fs } {
+    if !s.importing.wants_read { return false }
+    s.importing.wants_read = false
+    if s.modal != .Import { return false }
+    let typed = s.importing.path.trim()
+    let path = typed.clone()
+    if typed.starts_with("~/") { path = "$home${typed[1..]}" }
+    s.importing.plan = .None
+    if path.is_empty() {
+        s.importing.error = "Choose a file, or type its path."
+        return true
+    }
+    try {
+        let plan = sb_core.messages_from_json(sb_core.read_import_file(path)?)?
+        s.importing.plan = .Some(plan)
+        s.importing.error = ""
+    } catch {
+        sb_core.ImportError { detail } => { s.importing.error = detail.clone() }
+    }
+    true
+}
+
+/// Whether the target may discard a message whose ID it has seen, so that each gets a new one.
+fn AppState.import_ids_fixed(s: AppState) -> bool {
+    s.duplicate_detection(s.importing.target) != .Off
+}
+
+fn AppState.import_new_ids(s: AppState) -> bool { s.import_ids_fixed() || s.importing.new_ids }
+
+fn AppState.import_count(s: AppState) -> u64 {
+    if s.importing.plan is .Some(p) { p.drafts.len() } else { 0 }
+}
+
+fn AppState.can_import(s: AppState) -> bool { s.can_write() && s.import_count() > 0 }
+
+/// `n` with `one` or `many` after it.
+priv fn counted(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// What the file holds, or nothing before it is read.
+fn AppState.import_summary(s: AppState) -> Vec<str> {
+    let lines: Vec<str> = []
+    if s.importing.plan is .Some(p) {
+        lines.push(counted(p.drafts.len(), "message", "messages"))
+        if p.skipped > 0 { lines.push("${counted(p.skipped, "message", "messages")} with an AMQP value as body cannot be rebuilt, and ${if p.skipped == 1 { "is" } else { "are" }} skipped.") }
+        if p.as_text > 0 { lines.push("${counted(p.as_text, "property", "properties")} of another type, such as a date, ${if p.as_text == 1 { "is" } else { "are" }} sent as text.") }
+        lines.push("The file does not say which queue or topic they came from.")
+    }
+    lines
+}
+
+/// What the user should know before the messages are sent.
+fn AppState.import_notes(s: AppState) -> Vec<str> {
+    let notes: Vec<str> = []
+    let .Some(p) = s.importing.plan else { return notes }
+    let target = s.importing.target
+    let is_topic = target != s.importing.entity
+    let needs_session = false
+    for e in s.entities {
+        if !std.text.eq_ignore_ascii_case(e.path, target) { continue }
+        is_topic = is_topic || e.kind == .Topic
+        needs_session = e.requires_session
+    }
+    if is_topic { notes.push("Every subscription of $target receives the messages.") }
+    match s.duplicate_detection(target) {
+        .Off => ()
+        .On => notes.push("$target discards messages whose ID it has already seen, so each gets a new message ID.")
+        .Unknown => notes.push("Could not check whether $target discards repeated message IDs, so each gets a new message ID.")
+    }
+    if needs_session {
+        let without: u64 = 0
+        for d in p.drafts { if d.session_id.is_empty() { without += 1 } }
+        if without > 0 { notes.push("$target needs a session ID, and ${counted(without, "message has", "messages have")} none. Those will be refused.") }
+    }
+    if p.scheduled > 0 { notes.push("${counted(p.scheduled, "message was", "messages were")} scheduled. ${if p.scheduled == 1 { "It is" } else { "They are" }} sent at once.") }
+    notes
+}
+
+priv fn AppState.start_import(mut s: AppState) {
+    if s.read_only {
+        s.modal = .None
+        s.block_import(READ_ONLY_NOTE)
+        return
+    }
+    if !s.can_import() { return }
+    s.modal = .None
+    // The dialog's notes and choices were made for the namespace it was opened in.
+    if s.importing.config != s.config {
+        s.block_import("Another namespace was opened, so nothing was sent")
+        return
+    }
+    let new_ids = s.import_new_ids()
+    if new_ids {
+        let seed = "${s.importing.target}\n${s.clock_secs}"
+        if s.importing.plan is .Some(p) {
+            let plan = p.clone()
+            plan.give_new_ids(seed)
+            s.importing.plan = .Some(plan)
+        }
+    }
+    s.importing.running = true
+    if s.config.mode != .Demo {
+        s.send_next_batch()
+        return
+    }
+    let drafts: Vec<sb_core.MessageDraft> = []
+    if s.importing.plan is .Some(p) { drafts = p.drafts.clone() }
+    let report = s.mem_store.send_many(s.importing.target, drafts)
+    s.count_import(report)
+    s.reload_demo_entities()
+    s.reload_demo_messages()
+    s.end_import(report.uncertain, report.stopped)
+}
+
+priv fn AppState.send_next_batch(mut s: AppState) {
+    let done = s.importing.done
+    let drafts: Vec<sb_core.MessageDraft> = []
+    if s.importing.plan is .Some(p) { drafts = p.drafts.slice(done, std.num.min(done + IMPORT_BATCH, p.drafts.len())) }
+    s.pending_import = .Some(sb_client.ImportBatch { config: s.importing.config.clone(), target: s.importing.target.clone(), drafts })
+    s.status_text = "Sending ${counted(s.import_count(), "message", "messages")} to ${s.importing.target}, ${s.importing.sent} so far..."
+    s.status_is_error = false
+}
+
+/// Adds what became of the messages from `done` on.
+priv fn AppState.count_import(mut s: AppState, r: sb_core.SendReport) {
+    let places: Vec<u64> = []
+    if s.importing.plan is .Some(p) { for i in r.refused { places.push(p.places[s.importing.done + i]) } }
+    for place in places { s.importing.refused.push(place) }
+    if s.importing.reason.is_empty() { s.importing.reason = r.refusal.clone() }
+    s.importing.sent += r.sent
+    s.importing.done += r.sent + r.refused.len() + if r.uncertain { 1 } else { 0 }
+}
+
+fn AppState.apply_import(mut s: AppState, batch: sb_client.ImportBatch, r: sb_core.SendReport) {
+    s.write_running = false
+    s.count_import(r)
+    if r.stopped.is_empty() && s.importing.done < s.import_count() && !s.importing.stopping {
+        s.send_next_batch()
+        return
+    }
+    s.end_import(r.uncertain, r.stopped)
+    s.refresh_imported(batch.config, batch.target)
+}
+
+/// Starts no other batch. One that is already running is finished first.
+fn AppState.stop_import(mut s: AppState) {
+    if !s.importing.running { return }
+    if s.pending_import is .Some(b) {
+        let batch = b.clone()
+        s.pending_import = .None
+        s.end_import(false, "")
+        s.refresh_imported(batch.config, batch.target)
+        return
+    }
+    s.importing.stopping = true
+    s.status_text = "Stopping once the current batch is finished..."
+    s.status_is_error = false
+}
+
+/// Places of the refused messages that are listed by number.
+const IMPORT_NAMED_PLACES: u64 = 5
+
+/// Reports how it went. `uncertain` is about the last message that was tried, and `error` is why it
+/// could not go on, if anything.
+priv fn AppState.end_import(mut s: AppState, uncertain: bool, error: str) {
+    let total = s.import_count()
+    let uncertain_place: u64 = 0
+    if uncertain {
+        if s.importing.plan is .Some(p) { uncertain_place = p.places[s.importing.done - 1] }
+    }
+    let m = std.mem.take(mut s.importing)
+    let text = if m.sent == total { "Sent ${counted(total, "message", "messages")} to ${m.target}" } else { "Sent ${m.sent} of ${counted(total, "message", "messages")} to ${m.target}" }
+    if m.done < total { text = "$text, then stopped" }
+    if !m.refused.is_empty() {
+        let list = ""
+        for i in 0..std.num.min(m.refused.len(), IMPORT_NAMED_PLACES) { list = if i == 0 { "${m.refused[i]}" } else { "$list, ${m.refused[i]}" } }
+        if m.refused.len() > IMPORT_NAMED_PLACES { list = "$list and ${m.refused.len() - IMPORT_NAMED_PLACES} more" }
+        text = "$text. Refused: ${if m.refused.len() == 1 { "message" } else { "messages" }} $list of the file"
+    }
+    if uncertain { text = "$text. Message $uncertain_place of the file may or may not have arrived" }
+    let cause = if error.is_empty() { m.reason.clone() } else { error.clone() }
+    s.status_text = if cause.is_empty() { text } else { "$text: $cause" }
+    s.status_is_error = !cause.is_empty()
+}
+
+priv fn AppState.refresh_imported(mut s: AppState, config: sb_core.ConnectionConfig, target: str) {
+    if config != s.config {
+        s.list_parked(config)
+        return
+    }
+    if s.config.mode == .AzureCloud { s.pending_recount = s.counted_with("", target) }
+    s.request_read(.Peek)
+    s.read_keeps_status = true
+}
+
+fn draw_import_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
+    let warn_st = text_style(mut v, col_alert(), font_regular(12.0))
+    let lines = s.import_summary()
+    let notes = s.import_notes()
+    let m = s.importing
+
+    v.col("im_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
+        v.key(.Enter, ui.Mods {}, .Import { act: .Read })
+        v.col("im_card", ui.Box { w: ui.Sizing.fixed(600.0), h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.text("im_title", fit_text(mut v, "Import messages into ${m.target}", font_bold(15.0), 560.0), text_style(mut v, col_text(), font_bold(15.0)))
+            draw_where(s, mut v)
+            v.row("im_file", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.button_styled("im_choose", "Choose File…", btn_secondary_style(mut v), .Import { act: .ChooseFile })
+                v.field("im_path", "or type the path of a JSON file", m.path, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, m.path) }, { move text => Msg.Import { act: .SetPath { text } } })
+                v.button_styled("im_read", "Read", btn_secondary_style(mut v), .Import { act: .Read })
+            }
+            if !m.error.is_empty() { v.text_box("im_error", m.error, .Fill, .Hug, text_style(mut v, col_red(), font_regular(12.0))) }
+            for i in 0..lines.len() {
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("im_line", lines[i], sub_st) }
+            }
+            if !lines.is_empty() {
+                v.row("im_ids", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    if s.import_ids_fixed() {
+                        v.text("im_tick", "✓", text_style(mut v, col_text_muted(), font_bold(12.0)))
+                    } else {
+                        draw_tick(mut v, "im_tick", m.new_ids, 20.0, "Give the messages new IDs", .Import { act: .ToggleNewIds })
+                    }
+                    v.text("im_ids_label", "Give the messages new IDs", text_style(mut v, if s.import_ids_fixed() { col_text_muted() } else { col_text() }, font_regular(12.5)))
+                }
+            }
+            if !notes.is_empty() {
+                v.col("im_warn", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>
+                    for i in 0..notes.len() {
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text_box("im_note", notes[i], .Fill, .Hug, warn_st) }
+                    }
+                }
+            }
+            v.row("im_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("im_sp", .Fill, .Hug)
+                v.button_styled("im_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
+                let count = s.import_count()
+                v.button_styled("im_go", if count == 0 { "Send" } else { "Send $count" }, btn_primary_style(mut v, s.can_import()), .Import { act: .Confirm })
+            }
+        }
+    }
+}

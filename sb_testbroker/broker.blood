@@ -51,6 +51,8 @@ pub struct BrokerOptions {
     reject_third: bool = false
     /// Pause for 600 ms once, after the first 100 kB.
     stalling: bool = false
+    /// Drop a client that sends nothing for 600 ms, as a service drops an idle one.
+    idle_limit: bool = false
     /// Refuse every peek this many times as too busy before answering it.
     busy_peeks: u16 = 0
 }
@@ -78,7 +80,8 @@ pub fn Broker.start(o: BrokerOptions) -> Broker needs { MockBrokerNative } {
     if o.reject_third { flags += 8192 }
     if o.stalling { flags += 16384 }
     if o.trickled_releases { flags += 32768 }
-    flags += o.busy_peeks.to_u32() * 65536
+    if o.idle_limit { flags += 65536 }
+    flags += o.busy_peeks.to_u32() * 131072
     let port: u16 = 0
     let handle = MockBrokerNative.start(o.dlq_messages, o.active_messages, o.body_size, o.sender_credit_delay_ms, flags, mut port)
     assert handle != 0
@@ -139,6 +142,11 @@ pub fn Broker.waiting_locked(b: Broker) -> u32 needs { MockBrokerNative } {
 /// Copies that arrived after one of a later message.
 pub fn Broker.out_of_order(b: Broker) -> u32 needs { MockBrokerNative } {
     MockBrokerNative.stat(b.handle, 8)
+}
+
+/// Connections that have ended.
+pub fn Broker.connections(b: Broker) -> u32 needs { MockBrokerNative } {
+    MockBrokerNative.stat(b.handle, 10)
 }
 
 /// `key=value` lines describing the last message the client sent.

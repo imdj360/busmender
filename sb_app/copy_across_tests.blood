@@ -1,0 +1,371 @@
+namespace sb_app
+
+fn copy_card() -> ui.Id { ui.Id.root().child("root").child("ca_backdrop").child("ca_card") }
+
+fn tick_copy() -> ui.Id { message_pane_id().child("msg_foot").child("tick_copy") }
+
+/// `dev` is in use, read-only, with failed messages 1 to `count` of `orders`. `prod` is unlocked.
+fn ready_to_copy(count: u64) -> AppState {
+    let s = two_namespaces()
+    s.selected_entity = "orders"
+    s.sub_queue = .DeadLetter
+    s.messages = []
+    for i in 1..count + 1 { s.messages.push(sb_core.ServiceBusMessage { sequence_number: i, message_id: "msg-$i", dead_letter_reason: "Boom" }) }
+    s.selected_seq = 1
+    s.read_only = true
+    for n in mut s.parked { n.read_only = false }
+    s
+}
+
+fn AppState.ask_to_copy(mut s: AppState, target: str) {
+    send_msg(mut s, .ClearTicks)
+    send_msg(mut s, .TickShown)
+    send_msg(mut s, .AskCopyAcross)
+    send_msg(mut s, .SetCopyTarget { text: target.clone() })
+}
+
+fn AppState.copy_over(mut s: AppState, target: str) {
+    s.ask_to_copy(target)
+    send_msg(mut s, .ConfirmCopyAcross)
+}
+
+fn AppState.take_across(mut s: AppState) -> sb_client.AcrossBatch {
+    if s.take_live_job() is .Some(.CopyAcross { batch }) { return batch.clone() }
+    assert false
+    sb_client.AcrossBatch { source: s.config.clone(), entity: "", sub_queue: .DeadLetter, seqs: [], target: s.config.clone(), target_path: "", new_ids: false }
+}
+
+fn AppState.answer_across(mut s: AppState, batch: sb_client.AcrossBatch, move report: sb_core.CopyAcrossReport) {
+    s.apply_live_result(.CopyAcross { batch: batch.clone(), report })
+}
+
+fn AppState.all_copied(mut s: AppState, batch: sb_client.AcrossBatch) {
+    s.answer_across(batch, .{ copied: batch.seqs.clone() })
+}
+
+/// A third open namespace, after `prod` and `dev`.
+fn AppState.add_test_namespace(mut s: AppState) {
+    s.connect("Endpoint=sb://test.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=test-key")
+    let list = s.take_read()
+    s.finish_listing(list, "only-test")
+    s.pending_read = .None
+}
+
+fn shows(s: AppState, id: ui.Id) -> bool {
+    let scene = demo_scene(s)
+    scene.rect_of(id) is .Some(_)
+}
+
+test "the button is there only when another real namespace is open" {
+    let alone = live_state(1u16, "orders")
+    send_msg(mut alone, .TickShown)
+    assert !shows(alone, tick_copy())
+
+    let demo = demo_window()
+    send_msg(mut demo, .TickShown)
+    assert !shows(demo, tick_copy())
+
+    let s = ready_to_copy(2)
+    assert !shows(s, tick_copy())
+    send_msg(mut s, .TickShown)
+    assert s.ticked_messages() == [1, 2] && shows(s, tick_copy())
+
+    let with_demo = ready_to_copy(2)
+    send_msg(mut with_demo, .InNamespace { id: with_demo.prod_id(), act: .Close })
+    send_msg(mut with_demo, .ConnectDemo)
+    send_msg(mut with_demo, .TickShown)
+    assert !shows(with_demo, tick_copy())
+    send_msg(mut with_demo, .AskCopyAcross)
+    assert with_demo.modal == .None
+}
+
+test "ticked messages are copied although the source is read-only, and stay ticked" {
+    let s = ready_to_copy(2)
+    send_msg(mut s, .TickShown)
+    send_msg(mut s, .AskCopyAcross)
+    assert s.modal == .CopyAcross && s.copy_title() == "Copy 2 failed messages to another namespace"
+    send_msg(mut s, .SetCopyTarget { text: " ORDERS " })
+    assert s.take_live_job() is .None
+    send_msg(mut s, .ConfirmCopyAcross)
+    assert s.modal == .None && s.status_text == "Copying 2 failed messages from orders to orders in prod, 0 so far..."
+    let batch = s.take_across()
+    assert batch.source.shared_access_key == "dev-key" && batch.target.shared_access_key == "prod-key"
+    assert batch.entity == "orders" && batch.sub_queue == .DeadLetter && batch.seqs == [1, 2]
+    assert batch.target_path == "orders" && !batch.new_ids
+    s.answer_across(batch, .{ copied: [1, 2] })
+    assert s.status_text == "Copied 2 failed messages to orders in prod" && !s.status_is_error
+    assert s.messages.len() == 2 && s.ticked_messages() == [1, 2] && !s.write_is_busy() && s.read_only
+    let listing = s.take_read()
+    assert listing.config.shared_access_key == "prod-key" && listing.wanted == 0 && listing.list_entities
+}
+
+test "the notes say what goes where" {
+    let s = ready_to_copy(2)
+    s.ask_to_copy("orders")
+    assert s.copy_notes() == ["This copies the real content of these messages, including any personal data, to prod."]
+    send_msg(mut s, .SetCopyTarget { text: "events" })
+    assert s.copy_notes() == [
+        "This copies the real content of these messages, including any personal data, to prod."
+        "Every subscription of events receives the copies."
+        "Could not check whether events discards repeated message IDs, so every copy gets a new message ID."
+    ]
+}
+
+test "new IDs and sessions follow the queue in the target, not the one with the same name here" {
+    let s = ready_to_copy(2)
+    for e in mut s.entities { e.duplicate_detection = .On }
+    s.ask_to_copy("orders")
+    assert s.copy_notes().len() == 1
+    send_msg(mut s, .ConfirmCopyAcross)
+    assert !s.take_across().new_ids
+
+    let other = ready_to_copy(2)
+    for n in mut other.parked {
+        for e in mut n.entities {
+            e.duplicate_detection = .On
+            e.requires_session = true
+        }
+    }
+    other.ask_to_copy("orders")
+    assert other.copy_notes().any { n => n == "orders discards messages whose ID it has already seen, so every copy gets a new message ID." }
+    assert other.copy_notes().any { n => n == "orders only accepts messages with a session ID. Service Bus will refuse those without one." }
+    send_msg(mut other, .ConfirmCopyAcross)
+    assert other.take_across().new_ids
+
+    let with_sessions = ready_to_copy(2)
+    for m in mut with_sessions.messages { m.session_id = "a" }
+    for n in mut with_sessions.parked { for e in mut n.entities { e.requires_session = true } }
+    with_sessions.ask_to_copy("orders")
+    assert with_sessions.copy_notes().len() == 1
+}
+
+test "a read-only target must be unlocked first" {
+    let s = ready_to_copy(2)
+    for n in mut s.parked { n.read_only = true }
+    s.ask_to_copy("orders")
+    assert s.copy_lock_reason() == "Unlock prod first: open it and click Read-Only ON." && !s.can_copy()
+    let scene = demo_scene(s)
+    assert scene.rect_of(copy_card().child("ca_locked")) is .Some(_)
+    send_msg(mut s, .ConfirmCopyAcross)
+    assert s.modal == .CopyAcross && s.take_live_job() is .None
+
+    for n in mut s.parked { n.read_only = false }
+    assert s.copy_lock_reason() == "" && s.can_copy()
+    for n in mut s.parked { n.read_only = true }
+    send_msg(mut s, .ConfirmCopyAcross)
+    assert s.pending_across is .None && !s.across.running
+}
+
+test "a copy to a target that cannot take the messages is refused with a reason" {
+    let s = ready_to_copy(2)
+    s.ask_to_copy("")
+    for (typed, why) in [
+        ("events/Subscriptions/billing", "Only its topic can send to a subscription. Choose events."),
+        ("nope", "There is no queue or topic called nope."),
+        ("", ""),
+    ] {
+        send_msg(mut s, .SetCopyTarget { text: typed.clone() })
+        assert s.copy_problem() == why
+        send_msg(mut s, .ConfirmCopyAcross)
+        assert s.modal == .CopyAcross && s.take_live_job() is .None
+    }
+}
+
+test "with several namespaces, none is chosen for the user" {
+    let s = ready_to_copy(2)
+    s.add_test_namespace()
+    send_msg(mut s, .InNamespace { id: s.parked[1].id, act: .Show })
+    s.pending_read = .None
+    assert s.config.endpoint_host.starts_with("dev")
+    s.selected_entity = "orders"
+    s.sub_queue = .DeadLetter
+    s.messages = [.{ sequence_number: 1 }]
+    for n in mut s.parked { n.read_only = false }
+    s.ask_to_copy("orders")
+    assert s.across.to == 0 && !s.can_copy()
+    send_msg(mut s, .ConfirmCopyAcross)
+    assert s.modal == .CopyAcross && s.pending_across is .None
+
+    let test_id = s.parked[1].id
+    send_msg(mut s, .SetCopySpace { id: s.prod_id() })
+    assert s.across.target == ""
+    send_msg(mut s, .SetCopyTarget { text: "only-prod" })
+    send_msg(mut s, .SetCopySpace { id: test_id })
+    assert s.across.target == ""
+    send_msg(mut s, .SetCopyTarget { text: "only-test" })
+    send_msg(mut s, .ConfirmCopyAcross)
+    assert s.take_across().target.shared_access_key == "test-key"
+}
+
+test "switching namespaces while the dialog is open or the copy runs changes neither end" {
+    let s = ready_to_copy(60)
+    let prod = s.prod_id()
+    let dev = s.namespace_id
+    s.ask_to_copy("orders")
+    send_msg(mut s, .InNamespace { id: prod, act: .Show })
+    assert s.config.endpoint_host.starts_with("prod")
+    send_msg(mut s, .ConfirmCopyAcross)
+    s.pending_read = .None
+    let first = s.take_across()
+    assert first.source.shared_access_key == "dev-key" && first.target.shared_access_key == "prod-key" && first.seqs.len() == 50
+    send_msg(mut s, .InNamespace { id: dev, act: .Show })
+    s.pending_read = .None
+    s.all_copied(first)
+    let second = s.take_across()
+    assert second.source.shared_access_key == "dev-key" && second.target.shared_access_key == "prod-key"
+    assert second.seqs.len() == 10 && second.seqs[0] == 51
+    send_msg(mut s, .InNamespace { id: prod, act: .Show })
+    s.pending_read = .None
+    s.all_copied(second)
+    assert s.status_text == "dev: Copied 60 failed messages to orders in prod"
+    assert s.pending_read == .Peek && s.read_keeps_status
+}
+
+test "a namespace that was closed while the dialog was open gets nothing, and gives nothing" {
+    let s = ready_to_copy(2)
+    s.ask_to_copy("orders")
+    s.act_in(s.prod_id(), .Close)
+    send_msg(mut s, .ConfirmCopyAcross)
+    assert s.take_live_job() is .None && !s.across.running
+
+    let gone = ready_to_copy(2)
+    gone.ask_to_copy("orders")
+    gone.act_in(gone.namespace_id, .Close)
+    send_msg(mut gone, .ConfirmCopyAcross)
+    assert gone.pending_across is .None && !gone.across.running
+}
+
+test "a copy runs in batches of 50, and can be stopped in between" {
+    let s = ready_to_copy(120)
+    s.copy_over("orders")
+    let first = s.take_across()
+    s.all_copied(first)
+    assert s.status_text == "Copying 120 failed messages from orders to orders in prod, 50 so far..."
+    let second = s.take_across()
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, ui.Id.root().child("root").child("app_root").child("status_bar").child("st_stop_across"))
+    assert s.across.stopping
+    s.all_copied(second)
+    assert s.status_text == "Copied 100 failed messages to orders in prod, then stopped" && !s.status_is_error
+    assert !s.write_is_busy() && s.pending_across is .None
+
+    s.copy_over("orders")
+    send_msg(mut s, .StopCopyAcross)
+    assert s.take_live_job() is .Some(.Read { .. }) && !s.write_is_busy()
+}
+
+test "other changes wait for the copy" {
+    let s = ready_to_copy(2)
+    s.read_only = false
+    s.copy_over("orders")
+    assert !s.can_write()
+    send_msg(mut s, .AskDeleteTicked)
+    assert s.modal == .None && s.status_text == "The previous change has not finished yet"
+    let batch = s.take_across()
+    send_msg(mut s, .AskCopyAcross)
+    assert s.modal == .None && s.take_live_job() is .None
+    s.all_copied(batch)
+    assert s.can_write()
+}
+
+test "closing either namespace stops the copy" {
+    for close_source in [false, true] {
+        let s = ready_to_copy(60)
+        s.copy_over("orders")
+        let first = s.take_across()
+        let id = if close_source { s.namespace_id } else { s.prod_id() }
+        s.act_in(id, .Close)
+        s.all_copied(first)
+        assert s.pending_across is .None && !s.across.running && s.status_text.contains("then stopped")
+    }
+}
+
+test "the status says what was not copied, and tells no key" {
+    let s = ready_to_copy(5)
+    s.copy_over("orders")
+    let batch = s.take_across()
+    s.answer_across(batch, .{ copied: [1, 4, 5], gone: [2], refused: [3], refusal: "message #3: too large" })
+    assert s.status_text == "Copied 3 failed messages to orders in prod, 1 no longer there: #2, refused #3: message #3: too large"
+    assert s.status_is_error && !s.status_text.contains("-key")
+
+    s.copy_over("orders")
+    let lost = s.take_across()
+    s.answer_across(lost, .{ copied: [1], uncertain: 2, stopped: "the target namespace: AMQP operation timed out" })
+    assert s.status_text == "Copied 1 failed message to orders in prod, then stopped. #2 may or may not have arrived: the target namespace: AMQP operation timed out"
+    assert s.pending_across is .None && !s.write_is_busy()
+}
+
+test "a batch in which everything is refused does not end the copy" {
+    let s = ready_to_copy(60)
+    s.copy_over("orders")
+    let first = s.take_across()
+    s.answer_across(first, .{ refused: first.seqs.clone(), refusal: "full" })
+    assert s.take_across().seqs.len() == 10
+}
+
+test "a namespace whose queues are not listed yet is listed" {
+    let s = ready_to_copy(2)
+    for n in mut s.parked { n.entities = [] }
+    send_msg(mut s, .TickShown)
+    send_msg(mut s, .AskCopyAcross)
+    let listing = s.take_read()
+    assert listing.config.shared_access_key == "prod-key" && listing.list_entities && listing.wanted == 0
+    s.finish_listing(listing, "only-prod")
+    assert s.copy_targets().len() == 3
+}
+
+test "clicks lead from the ticks to the copy" {
+    let s = ready_to_copy(2)
+    send_msg(mut s, .TickShown)
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, tick_copy())
+    assert s.modal == .CopyAcross
+    let asked = demo_scene(s)
+    click_corner(mut asked, mut s, copy_card().child("ca_list").child("only-prod"))
+    assert s.across.target == "only-prod"
+    let chosen = demo_scene(s)
+    click_corner(mut chosen, mut s, copy_card().child("ca_btns").child("ca_go"))
+    assert s.take_across().target_path == "only-prod"
+}
+
+test "the copy dialog fits in the smallest window with everything in it" {
+    let s = ready_to_copy(2)
+    s.add_test_namespace()
+    send_msg(mut s, .InNamespace { id: s.parked[1].id, act: .Show })
+    s.pending_read = .None
+    s.sub_queue = .DeadLetter
+    s.selected_entity = "orders"
+    s.messages = [.{ sequence_number: 1 }]
+    let long = "a-namespace-with-a-rather-long-name-for-production"
+    for i in 0..3u64 { s.parked.push(Namespace { id: 100 + i, config: sb_core.ConnectionConfig { mode: .AzureCloud, endpoint_host: "$long-$i.servicebus.windows.net" } }) }
+    for n in mut s.parked {
+        n.read_only = true
+        for i in 0..30u64 { n.entities.push(sb_core.EntityInfo { kind: .Topic, name: "topic-$i", path: "topic-$i", requires_session: true }) }
+    }
+    send_msg(mut s, .TickShown)
+    send_msg(mut s, .AskCopyAcross)
+    send_msg(mut s, .SetCopySpace { id: 100 })
+    for n in mut s.parked { n.label = long.clone() }
+    for i in 0..30u64 { for n in mut s.parked { if n.id == 100 { n.entities.push(sb_core.EntityInfo { kind: .Topic, name: "events-$i", path: "events-$i", requires_session: true }) } } }
+    send_msg(mut s, .SetCopyTarget { text: "events-7" })
+    assert s.copy_notes().len() == 4 && !s.copy_lock_reason().is_empty()
+    let scene = ui.Scene.open<Msg>(1024, 960.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let .Some(card) = scene.rect_of(copy_card()) else { assert false; return }
+    assert card.y >= 0.0 && card.bottom() <= 600.0
+    let .Some(go) = scene.rect_of(copy_card().child("ca_btns").child("ca_go")) else { assert false; return }
+    assert go.bottom() <= card.bottom() && go.right() <= card.right()
+}
+
+test "the footer with the button fits the narrowest list" {
+    let s = ready_to_copy(120)
+    s.list_w = 300.0
+    send_msg(mut s, .TickShown)
+    let scene = ui.Scene.open<Msg>(8192, 960.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let .Some(pane) = scene.rect_of(message_pane_id()) else { assert false; return }
+    let .Some(clear) = scene.rect_of(message_pane_id().child("msg_foot").child("tick_clear")) else { assert false; return }
+    assert pane.w == 300.0 && clear.right() <= pane.right()
+}

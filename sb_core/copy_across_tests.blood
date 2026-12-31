@@ -1,0 +1,11 @@
+namespace sb_core
+
+test "copies of the same messages get the same IDs, and those of others do not" {
+    let prod = ConnectionConfig { mode: .AzureCloud, endpoint_host: "prod.servicebus.windows.net" }
+    let prefix = copy_id_prefix(prod, "orders", .DeadLetter)
+    assert prefix.starts_with("copy-") && prefix == copy_id_prefix(prod, "orders", .DeadLetter)
+    assert prefix != copy_id_prefix(prod, "orders", .Active)
+    assert prefix != copy_id_prefix(prod, "payments", .DeadLetter)
+    let dev = ConnectionConfig { mode: .AzureCloud, endpoint_host: "dev.servicebus.windows.net" }
+    assert prefix != copy_id_prefix(dev, "orders", .DeadLetter)
+}

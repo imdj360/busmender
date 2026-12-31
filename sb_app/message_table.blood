@@ -86,6 +86,7 @@ fn draw_message_list(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look 
                 v.text("msg_count", "${s.shown_label(filtered.len())}$scheduled", note_st)
             } else {
                 v.text("tick_count", "${ticked.len()} selected", text_style(mut v, col_text(), font_medium(12.0)))
+                if s.can_copy_across() { v.button_styled("tick_copy", "Copy to…", quiet_button_style(mut v, !s.write_is_busy()), .AskCopyAcross) }
                 v.button_styled("tick_delete", "Delete…", danger_st, .AskDeleteTicked)
                 v.button_styled("tick_clear", "Clear", quiet_button_style(mut v, true), .ClearTicks)
             }

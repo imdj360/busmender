@@ -1,0 +1,355 @@
+namespace sb_app
+
+/// Messages copied over one pair of connections. A batch cannot be interrupted.
+const ACROSS_BATCH: u64 = 50
+
+/// Copies the ticked messages to a queue or topic of another open namespace.
+@derive(std.Default)
+pub struct CopyAcross {
+    /// Where the messages are read, whatever namespace is opened meanwhile.
+    source: sb_core.ConnectionConfig = sb_core.ConnectionConfig {}
+    entity: str = ""
+    sub_queue: sb_core.SubQueue = .DeadLetter
+    seqs: Vec<u64> = []
+    /// Whether some of them have no session ID.
+    lacks_session: bool = false
+    /// ID of the chosen namespace; 0 until one is chosen.
+    to: u64 = 0
+    /// What the user typed or chose, and once it runs, the path of the target.
+    target: str = ""
+    target_config: sb_core.ConnectionConfig = sb_core.ConnectionConfig {}
+    target_name: str = ""
+    new_ids: bool = false
+    /// How many of `seqs` were tried.
+    done: u64 = 0
+    copied: u64 = 0
+    gone: Vec<u64> = []
+    refused: Vec<u64> = []
+    /// Why the first of `refused` was refused.
+    refusal: str = ""
+    running: bool = false
+    stopping: bool = false
+}
+
+/// `n` messages of the kind that `c` copies.
+priv fn CopyAcross.count_text(c: CopyAcross, n: u64) -> str {
+    let one = if c.sub_queue.is_dlq() { "failed message" } else { "waiting message" }
+    if n == 1 { "1 $one" } else { "$n ${one}s" }
+}
+
+/// The open namespaces other than `source` that are not sample data, in the order of the list.
+priv fn AppState.copy_spaces(s: AppState, source: sb_core.ConnectionConfig) -> Vec<Namespace> {
+    let here = Namespace { id: s.namespace_id, config: s.config.clone(), label: s.namespace_label.clone(), entities: s.entities.clone(), read_only: s.read_only, error: s.listing_error.clone() }
+    let out: Vec<Namespace> = []
+    let placed = false
+    for n in s.parked {
+        if !placed && here.id < n.id {
+            out.push(here.clone())
+            placed = true
+        }
+        out.push(n.clone())
+    }
+    if !placed { out.push(here) }
+    out.retain({ n => n.config.mode != .Demo && n.config != source })
+    out
+}
+
+/// Asked on every frame, so it copies no list of entities.
+fn AppState.can_copy_across(s: AppState) -> bool {
+    s.config.mode != .Demo && s.parked.any({ n => n.config.mode != .Demo && n.config != s.config })
+}
+
+priv fn AppState.copy_space(s: AppState) -> Option<Namespace> {
+    for n in s.copy_spaces(s.across.source) { if n.id == s.across.to { return .Some(n.clone()) } }
+    .None
+}
+
+/// Whether the namespace that the messages are read from is still open.
+priv fn AppState.source_is_open(s: AppState) -> bool {
+    s.config == s.across.source || s.parked.any({ n => n.config == s.across.source })
+}
+
+fn AppState.ask_copy_across(mut s: AppState) {
+    let seqs = s.ticked_messages()
+    if !s.can_copy_across() || seqs.is_empty() || s.write_must_wait() { return }
+    let lacks_session = false
+    for m in s.messages { if seqs.contains(m.sequence_number) && m.session_id.is_empty() { lacks_session = true } }
+    s.across = CopyAcross { source: s.config.clone(), entity: s.selected_entity.clone(), sub_queue: s.sub_queue, seqs, lacks_session }
+    s.modal = .CopyAcross
+    // With more than one, the user says which, as the messages may hold personal data.
+    let spaces = s.copy_spaces(s.config)
+    if spaces.len() == 1 { s.choose_copy_space(spaces[0].id) }
+}
+
+fn AppState.choose_copy_space(mut s: AppState, id: u64) {
+    if s.across.to == id { return }
+    s.across.to = id
+    s.across.target = ""
+    if s.copy_space() is .Some(n) && n.entities.is_empty() { s.list_parked(n.config) }
+}
+
+fn AppState.copy_title(s: AppState) -> str { "Copy ${s.across.count_text(s.across.seqs.len())} to another namespace" }
+
+priv fn AppState.known_copy_target(s: AppState, path: str) -> Option<sb_core.EntityInfo> {
+    let .Some(n) = s.copy_space() else { return .None }
+    for e in n.entities { if std.text.eq_ignore_ascii_case(e.path, path) { return .Some(e.clone()) } }
+    .None
+}
+
+/// The queues and topics to choose from: those that match what is typed, or all of them once one is
+/// chosen.
+fn AppState.copy_targets(s: AppState) -> Vec<sb_core.EntityInfo> {
+    let .Some(n) = s.copy_space() else { return [] }
+    let typed = s.across.target.trim()
+    let search = if s.known_copy_target(typed) is .Some(_) { "" } else { typed }
+    let out: Vec<sb_core.EntityInfo> = []
+    for e in n.entities {
+        if e.kind != .Subscription && sb_core.entity_matches(e, search) { out.push(e.clone()) }
+    }
+    out
+}
+
+/// Why the messages cannot be copied to what is typed, or nothing.
+fn AppState.copy_problem(s: AppState) -> str {
+    let typed = sb_core.trim_entity_path(s.across.target)
+    let .Some(n) = s.copy_space() else { return "" }
+    if typed.is_empty() { return "" }
+    let topic = sb_core.send_target(typed)
+    if topic != typed { return "Only its topic can send to a subscription. Choose $topic." }
+    // A key for one entity does not show the others.
+    if s.known_copy_target(typed) is .None && n.config.entity_path.is_empty() {
+        return if n.entities.is_empty() { "The queues and topics of this namespace are not listed yet." } else { "There is no queue or topic called $typed." }
+    }
+    ""
+}
+
+/// `copy_problem` once it is no longer just an unfinished name.
+priv fn AppState.shown_copy_problem(s: AppState) -> str {
+    let unfinished = s.known_copy_target(sb_core.trim_entity_path(s.across.target)) is .None && !s.copy_targets().is_empty()
+    if unfinished { "" } else { s.copy_problem() }
+}
+
+/// Why the chosen namespace takes no messages now, or nothing.
+fn AppState.copy_lock_reason(s: AppState) -> str {
+    if s.copy_space() is .Some(n) && n.read_only {
+        return "Unlock ${namespace_name(n.label, n.config)} first: open it and click Read-Only ON."
+    }
+    ""
+}
+
+fn AppState.can_copy(s: AppState) -> bool {
+    s.copy_space() is .Some(_) && !s.write_is_busy() && s.copy_lock_reason().is_empty() && !s.across.target.trim().is_empty() && s.copy_problem().is_empty()
+}
+
+/// What the user should know before the messages in the dialog are copied.
+fn AppState.copy_notes(s: AppState) -> Vec<str> {
+    let space = s.copy_space()
+    let name = if space is .Some(n) { namespace_name(n.label, n.config) } else { "the namespace that you choose" }
+    let notes: Vec<str> = ["This copies the real content of these messages, including any personal data, to $name."]
+    let target = sb_core.trim_entity_path(s.across.target)
+    if target.is_empty() || space is .None || !s.copy_problem().is_empty() { return notes }
+    let detection: sb_core.DuplicateDetection = .Unknown
+    let needs_session = false
+    if s.known_copy_target(target) is .Some(e) {
+        target = e.path.clone()
+        detection = e.duplicate_detection
+        needs_session = e.requires_session
+        if e.kind == .Topic { notes.push("Every subscription of $target receives the copies.") }
+    }
+    match detection {
+        .Off => ()
+        .On => notes.push("$target discards messages whose ID it has already seen, so every copy gets a new message ID.")
+        .Unknown => notes.push("Could not check whether $target discards repeated message IDs, so every copy gets a new message ID.")
+    }
+    if needs_session && s.across.lacks_session { notes.push("$target only accepts messages with a session ID. Service Bus will refuse those without one.") }
+    notes
+}
+
+fn AppState.start_across(mut s: AppState) {
+    if s.across.to == 0 || s.write_must_wait() { return }
+    if !s.source_is_open() || s.copy_space() is .None {
+        s.modal = .None
+        s.status_text = "Nothing was copied, as one of the two namespaces is not open any more."
+        s.status_is_error = true
+        return
+    }
+    if !s.can_copy() { return }
+    let .Some(n) = s.copy_space() else { return }
+    let target = sb_core.trim_entity_path(s.across.target)
+    let new_ids = true
+    if s.known_copy_target(target) is .Some(e) {
+        target = e.path.clone()
+        new_ids = e.duplicate_detection != .Off
+    }
+    s.modal = .None
+    s.across.target = target
+    s.across.new_ids = new_ids
+    s.across.target_config = n.config.clone()
+    s.across.target_name = namespace_name(n.label, n.config)
+    s.across.running = true
+    s.copy_next_batch()
+}
+
+priv fn AppState.copy_next_batch(mut s: AppState) {
+    let c = s.across.clone()
+    let end = std.num.min(c.done + ACROSS_BATCH, c.seqs.len())
+    s.pending_across = .Some(sb_client.AcrossBatch {
+        source: c.source.clone()
+        entity: c.entity.clone()
+        sub_queue: c.sub_queue
+        seqs: c.seqs.slice(c.done, end)
+        target: c.target_config.clone()
+        target_path: c.target.clone()
+        new_ids: c.new_ids
+    })
+    s.status_text = "Copying ${c.count_text(c.seqs.len())} from ${c.entity} to ${c.target} in ${c.target_name}, ${c.copied} so far..."
+    s.status_is_error = false
+}
+
+fn AppState.apply_across(mut s: AppState, batch: sb_client.AcrossBatch, r: sb_core.CopyAcrossReport) {
+    s.write_running = false
+    s.across.done += batch.seqs.len()
+    s.across.copied += r.copied.len()
+    if s.across.refused.is_empty() { s.across.refusal = r.refusal.clone() }
+    for q in r.gone { s.across.gone.push(q) }
+    for q in r.refused { s.across.refused.push(q) }
+    if !r.stopped.is_empty() {
+        s.end_across(true, r.uncertain, r.stopped)
+    } else if s.across.done >= s.across.seqs.len() {
+        s.end_across(false, 0, "")
+    } else if s.across.stopping {
+        s.end_across(true, 0, "")
+    } else {
+        s.copy_next_batch()
+        return
+    }
+    s.refresh_copied(batch)
+}
+
+/// Starts no other batch. One that is already running is finished first.
+fn AppState.stop_across(mut s: AppState) {
+    if !s.across.running { return }
+    if s.pending_across is .Some(p) {
+        let batch = p.clone()
+        s.pending_across = .None
+        s.end_across(true, 0, "")
+        s.refresh_copied(batch)
+        return
+    }
+    s.across.stopping = true
+    s.status_text = "Stopping once the current batch is finished..."
+    s.status_is_error = false
+}
+
+/// Reports how it went. `error` is why it could not go on, if anything.
+priv fn AppState.end_across(mut s: AppState, stopped: bool, uncertain: u64, error: str) {
+    let c = std.mem.take(mut s.across)
+    let text = "Copied ${c.count_text(c.copied)} to ${c.target} in ${c.target_name}"
+    if stopped { text = "$text, then stopped" }
+    if !c.gone.is_empty() { text = "$text, ${c.gone.len()} no longer there: ${named(c.gone)}" }
+    if !c.refused.is_empty() { text = "$text, refused ${named(c.refused)}" }
+    if uncertain > 0 { text = "$text. #$uncertain may or may not have arrived" }
+    let cause = if error.is_empty() { c.refusal.clone() } else { error.clone() }
+    s.status_text = if cause.is_empty() { text } else { "$text: $cause" }
+    s.status_is_error = !cause.is_empty() || !c.gone.is_empty()
+}
+
+/// Reads the counts of the target again. The source did not change.
+priv fn AppState.refresh_copied(mut s: AppState, batch: sb_client.AcrossBatch) {
+    if batch.target != s.config {
+        s.list_parked(batch.target)
+        return
+    }
+    if s.config.mode == .AzureCloud { s.pending_recount = s.counted_with("", batch.target_path) }
+    s.request_read(.Peek)
+    s.read_keeps_status = true
+}
+
+const SPACE_ROW_H: f32 = 28.0
+const SPACE_ROWS: u64 = 3
+const PLACE_ROW_H: f32 = 28.0
+const PLACE_ROWS: u64 = 3
+
+fn draw_copy_across_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
+    let warn_st = text_style(mut v, col_alert(), font_regular(12.0))
+    let red_st = text_style(mut v, col_red(), font_regular(12.0))
+    let spaces = s.copy_spaces(s.across.source)
+    let space = s.copy_space()
+    let targets = s.copy_targets()
+    let problem = s.shown_copy_problem()
+    let locked = s.copy_lock_reason()
+    let notes = s.copy_notes()
+    let from = "From ${s.across.entity} in ${s.name_of(s.across.source)}"
+
+    v.col("ca_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
+        v.col("ca_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+            v.text("ca_title", s.copy_title(), text_style(mut v, col_text(), font_bold(15.0)))
+            v.text("ca_from", fit_text(mut v, from, font_medium(12.0), 520.0), text_style(mut v, col_accent(), font_medium(12.0)))
+            if spaces.len() > 1 {
+                v.text("ca_which", "To which namespace?", sub_st)
+                let rows = std.num.min(spaces.len(), SPACE_ROWS)
+                v.scroll("ca_spaces", ui.Box { w: .Fill, h: ui.Sizing.fixed(rows.to_f32() * SPACE_ROW_H) }) { mut v =>
+                    for n in spaces { draw_copy_space(n, n.id == s.across.to, mut v) }
+                }
+            }
+            if space is .Some(n) {
+                v.text("ca_to", fit_text(mut v, "To which queue or topic of ${namespace_name(n.label, n.config)}?", font_regular(12.0), 520.0), sub_st)
+                v.field("ca_name", "Search, or type its name", s.across.target, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.across.target) }, { move text => Msg.SetCopyTarget { text } })
+                let rows = std.num.max(std.num.min(targets.len(), PLACE_ROWS), 1)
+                v.scroll("ca_list", ui.Box { w: .Fill, h: ui.Sizing.fixed(rows.to_f32() * PLACE_ROW_H) }) { mut v =>
+                    for e in targets { draw_copy_target(e, std.text.eq_ignore_ascii_case(e.path, s.across.target.trim()), mut v) }
+                    if targets.is_empty() {
+                        let none = if !n.entities.is_empty() { "Nothing matches." } else if n.error.is_empty() { "Listing the queues and topics…" } else { n.error.clone() }
+                        v.text("ca_none", fit_text(mut v, none, font_regular(12.0), 520.0), sub_st)
+                    }
+                }
+            }
+            if !problem.is_empty() { v.text("ca_problem", problem, red_st) }
+            v.col("ca_warn", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: warning_box_style(mut v) }) { mut v =>
+                for i in 0..notes.len() {
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("ca_warn_txt", notes[i], warn_st) }
+                }
+            }
+            v.text("ca_note", "The originals stay where they are.", sub_st)
+            if !locked.is_empty() { v.text("ca_locked", locked, red_st) }
+            v.row("ca_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("ca_sp", .Fill, .Hug)
+                v.button_styled("ca_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
+                v.button_styled("ca_go", "Copy ${s.across.seqs.len()}", btn_primary_style(mut v, s.can_copy()), .ConfirmCopyAcross)
+            }
+        }
+    }
+}
+
+priv fn copy_row_style(mut v: ui.View<Msg>, chosen: bool) -> ui.StyleId needs { Look } {
+    v.style(ui.Style {
+        bg: .Some(if chosen { col_card_selected() } else { col_clear() })
+        hover_bg: .Some(if chosen { col_card_selected() } else { col_card_hover() })
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+}
+
+priv fn draw_copy_space(n: Namespace, chosen: bool, mut v: ui.View<Msg>) needs { Look } {
+    let st = copy_row_style(mut v, chosen)
+    v.row("ns_${n.id}", ui.Box { w: .Fill, h: ui.Sizing.fixed(SPACE_ROW_H), gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.SetCopySpace { id: n.id })
+        v.text("name", fit_text(mut v, namespace_name(n.label, n.config), font_medium(12.5), 210.0), text_style(mut v, col_text(), font_medium(12.5)))
+        v.text("host", fit_text(mut v, n.config.display_target(), font_regular(11.5), 210.0), text_style(mut v, col_text_muted(), font_regular(11.5)))
+        v.spacer("sp", .Fill, .Hug)
+        if n.read_only { v.text("lock", "Read-only", text_style(mut v, col_text_muted(), font_regular(11.5))) }
+    }
+}
+
+priv fn draw_copy_target(e: sb_core.EntityInfo, chosen: bool, mut v: ui.View<Msg>) needs { Look } {
+    let st = copy_row_style(mut v, chosen)
+    v.row(e.path, ui.Box { w: .Fill, h: ui.Sizing.fixed(PLACE_ROW_H), gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.SetCopyTarget { text: e.path.clone() })
+        v.text("name", fit_text(mut v, e.path, font_medium(12.5), 420.0), text_style(mut v, col_text(), font_medium(12.5)))
+        v.spacer("sp", .Fill, .Hug)
+        v.text("kind", if e.kind == .Topic { "Topic" } else { "Queue" }, text_style(mut v, col_text_muted(), font_regular(11.5)))
+    }
+}

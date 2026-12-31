@@ -20,6 +20,15 @@ pub enum Pick {
     Sequences { list: Vec<u64> }
 }
 
+/// The namespace that `copy` sends to.
+@derive(Eq)
+pub enum Destination {
+    /// A connection saved in the Keychain by the app.
+    Saved { name: str }
+    /// The address of a namespace that the user signs in to with `az login`.
+    Address { text: str }
+}
+
 @derive(Eq)
 pub enum Command {
     Help
@@ -38,6 +47,12 @@ pub enum Command {
     Purge { entity: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>, confirmed: bool }
     /// Without `confirmed`, only tells what it would do.
     Move { entity: str, sub_queue: sb_core.SubQueue, target: str, confirmed: bool }
+    /// Sends the messages of an exported file; a `file` of `-` stands for standard input. Without
+    /// `confirmed`, only tells what it would do.
+    Import { entity: str, file: str, new_ids: bool, confirmed: bool }
+    /// Copies messages to a queue or topic of another namespace. Without `confirmed`, only tells
+    /// what it would do.
+    CopyAcross { entity: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>, target: str, to: Destination, confirmed: bool }
     /// A `body` of `-` stands for standard input.
     /// `at` is when to deliver it, as the user wrote it.
     Send { entity: str, draft: sb_core.MessageDraft, at: Option<str> }
@@ -74,7 +89,7 @@ pub struct UsageError {
 }
 
 const MAX_MESSAGES: u64 = 5000
-const FLAGS: [str; 9] = ["--help", "--json", "--demo", "--emulator", "--dlq", "--active", "--all", "--yes", "--allow-changes"]
+const FLAGS: [str; 10] = ["--new-ids", "--help", "--json", "--demo", "--emulator", "--dlq", "--active", "--all", "--yes", "--allow-changes"]
 
 /// Whether running `c` changes entities or filters.
 pub fn Command.manages(c: Command) -> bool {
@@ -87,7 +102,7 @@ pub fn Command.manages(c: Command) -> bool {
 /// Whether running `c` sends or removes messages.
 pub fn Command.changes(c: Command) -> bool {
     match c {
-        .Send { .. } | .Replay { confirmed: true, .. } | .Purge { confirmed: true, .. } | .Move { confirmed: true, .. } | .Cancel { confirmed: true, .. } => true
+        .Send { .. } | .Import { confirmed: true, .. } | .Replay { confirmed: true, .. } | .Purge { confirmed: true, .. } | .Move { confirmed: true, .. } | .CopyAcross { confirmed: true, .. } | .Cancel { confirmed: true, .. } => true
         _ => false
     }
 }
@@ -107,16 +122,20 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let first: u64 = 0
     let purge_active = false
     let to = ""
+    let file = ""
+    let new_ids = false
     let confirmed = false
     let allow_changes = false
     let draft = sb_core.MessageDraft {}
     let at: Option<str> = .None
+    let destinations: Vec<Destination> = []
     let filter_name = ""
     let sql: Option<str> = .None
     let conditions: Vec<sb_core.MessageProp> = []
     let action: Option<str> = .None
 
     if args.is_empty() { return Invocation { command: .Help } }
+    refuse_connection_strings(args)?
 
     let i: u64 = 0
     while i < args.len() {
@@ -159,6 +178,8 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             "--dlq" => { sub_queue = .DeadLetter }
             "--active" => { purge_active = true }
             "--to" => { to = sb_core.trim_entity_path(value_of(args, a, inline, mut i)?) }
+            "--to-saved" => { destinations.push(.Saved { name: value_of(args, a, inline, mut i)? }) }
+            "--to-namespace" => { destinations.push(.Address { text: namespace_address(value_of(args, a, inline, mut i)?)? }) }
             "--from" => {
                 let value = value_of(args, a, inline, mut i)?
                 from_seq = std.num.parse_u64(value) catch {
@@ -181,6 +202,8 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
                 if first == 0 { fail UsageError { detail: "--first needs a number from 1" } }
             }
             "--yes" => { confirmed = true }
+            "--file" => { file = value_of(args, a, inline, mut i)? }
+            "--new-ids" => { new_ids = true }
             "--allow-changes" => { allow_changes = true }
             "--body" => { draft.body = value_of(args, a, inline, mut i)? }
             "--at" => { at = .Some(value_of(args, a, inline, mut i)?) }
@@ -262,6 +285,26 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             if to.is_empty() { fail UsageError { detail: "--to is missing; it takes the queue or topic to move the messages to" } }
             Command.Move { entity, sub_queue, target: to, confirmed }
         }
+        "import" => {
+            max_words = 2
+            for o in ["--file", "--new-ids", "--yes"] { options.push(o.clone()) }
+            if file.is_empty() { fail UsageError { detail: "--file is missing; it takes the JSON file to send, or - for standard input" } }
+            Command.Import { entity, file, new_ids, confirmed }
+        }
+        "copy" => {
+            max_words = 2
+            for o in ["--dlq", "--seq", "--to", "--to-saved", "--to-namespace", "--yes"] { options.push(o.clone()) }
+            if source == .Demo { fail UsageError { detail: "the sample data cannot be copied" } }
+            let seqs: Vec<u64> = []
+            for p in picks { if p is .Sequences { list } { seqs = list.clone() } }
+            if picks.len() > 1 { fail UsageError { detail: "--seq can be given once; separate the numbers with commas" } }
+            if seqs.is_empty() && !given.contains("--all") && !given.contains("--reason") {
+                fail UsageError { detail: "--seq is missing; it takes the numbers of the messages to copy" }
+            }
+            if to.is_empty() { fail UsageError { detail: "--to is missing; it takes the queue or topic to copy the messages to" } }
+            if destinations.len() != 1 { fail UsageError { detail: "say which namespace to copy to with one of --to-saved or --to-namespace" } }
+            Command.CopyAcross { entity, sub_queue, seqs, target: to, to: destinations[0].clone(), confirmed }
+        }
         "send" => {
             max_words = 2
             for o in ["--body", "--at", "--id", "--correlation-id", "--session", "--content-type", "--subject", "--property"] { options.push(o.clone()) }
@@ -320,6 +363,24 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     Invocation { command, source, json }
 }
 
+/// Refuses a connection string given to `copy`, before any message could repeat it.
+priv fn refuse_connection_strings(args: Vec<str>) fails { UsageError } {
+    if !args.any({ a => a == "copy" || a.starts_with("--to-saved") || a.starts_with("--to-namespace") }) { return }
+    for a in args {
+        let lower = std.text.ascii_lower_str(a)
+        if lower.contains("sharedaccesskey") || lower.contains("sharedaccesssignature") || lower.contains("endpoint=") {
+            fail UsageError { detail: "a connection string is never taken as an argument, as other users of this computer can see arguments. Save the connection in the app and use --to-saved, or name a namespace that you sign in to with 'az login' with --to-namespace" }
+        }
+    }
+}
+
+/// `text` when it is only the address of a namespace.
+priv fn namespace_address(text: str) -> str fails { UsageError } {
+    let cfg = sb_core.parse_connection_string(text) catch { e => fail UsageError { detail: "--to-namespace: ${sb_core.error_text(e)}" } }
+    if !cfg.uses_entra { fail UsageError { detail: "--to-namespace takes an address such as myns.servicebus.windows.net" } }
+    text.clone()
+}
+
 priv fn need_name(name: str) fails { UsageError } {
     if name.is_empty() { fail UsageError { detail: "--name is missing; 'busmender filters' lists the names" } }
 }
@@ -370,6 +431,8 @@ pub fn with_entity(command: Command, fallback: str) -> Command fails { UsageErro
         .Replay { entity, pick, first, confirmed } => .Replay { entity: entity_or(entity, fallback)?, pick: pick.clone(), first, confirmed }
         .Purge { entity, sub_queue, seqs, confirmed } => .Purge { entity: entity_or(entity, fallback)?, sub_queue, seqs: seqs.clone(), confirmed }
         .Move { entity, sub_queue, target, confirmed } => .Move { entity: entity_or(entity, fallback)?, sub_queue, target: target.clone(), confirmed }
+        .Import { entity, file, new_ids, confirmed } => .Import { entity: entity_or(entity, fallback)?, file: file.clone(), new_ids, confirmed }
+        .CopyAcross { entity, sub_queue, seqs, target, to, confirmed } => .CopyAcross { entity: entity_or(entity, fallback)?, sub_queue, seqs: seqs.clone(), target: target.clone(), to: to.clone(), confirmed }
         .Send { entity, draft, at } => .Send { entity: entity_or(entity, fallback)?, draft: draft.clone(), at: at.clone() }
         .Cancel { entity, seqs, confirmed } => .Cancel { entity: entity_or(entity, fallback)?, seqs: seqs.clone(), confirmed }
         .Filters { entity } => .Filters { entity: entity_or(entity, fallback)? }

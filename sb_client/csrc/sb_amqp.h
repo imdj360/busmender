@@ -250,6 +250,42 @@ int32_t sb_amqp_move(
     uint32_t *err_len
 );
 
+// What happened to each message that was to be sent.
+enum {
+    SB_SEND_NOT_TRIED = 0,
+    SB_SEND_DONE = 1,
+    SB_SEND_REFUSED = 2,    // not delivered; the others are still sent
+    SB_SEND_UNCERTAIN = 3,  // it may or may not have arrived
+};
+
+// Sends `count` messages to `entity_path` in order over one link, each confirmed before the next.
+// `messages` holds seven fields for each, one after another: message ID, correlation ID, session ID,
+// content type, subject, properties (as `props` above) and body. A field is its length in four
+// bytes, lowest first, then that many bytes, then a zero byte which the length does not count.
+// Returns 0 when every message was tried; err_buf then says why the first refused one was refused.
+// Otherwise err_buf says why it stopped.
+int32_t sb_amqp_send_many(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path,
+    const uint8_t *messages, size_t messages_len, size_t count, uint32_t timeout_ms,
+    uint8_t *results, size_t results_cap, uint8_t *err_buf, size_t err_cap, uint32_t *err_len
+);
+
+// What sb_amqp_copy_to reports, besides the values above, for a message that is not in the source any
+// more or still waits for its time.
+enum { SB_COPY_GONE = 4 };
+
+// Sends a copy of each of the messages `seqs` of `entity_path` to `target_path` of another
+// namespace, in this order, over one connection to each. The source is only peeked. `id_prefix`
+// starts the message IDs of the copies, or is empty to keep the originals'. Returns 0 when each was
+// tried; err_buf then says why the first refused one was refused. Otherwise err_buf says why it
+// stopped.
+int32_t sb_amqp_copy_to(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path, int32_t dead_letters,
+    const char *target_host, uint16_t target_port, int32_t target_use_tls, const char *target_sas_token, const char *target_path,
+    const uint64_t *seqs, size_t count, const char *id_prefix, uint32_t timeout_ms, uint8_t *results, size_t results_cap,
+    uint8_t *err_buf, size_t err_cap, uint32_t *err_len
+);
+
 #ifdef __cplusplus
 }
 #endif

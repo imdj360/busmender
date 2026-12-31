@@ -11,7 +11,7 @@ extern service WindowNative {
 
 pub fn main() -> u8 {
     let azure_folder = provide { std.sys.Host } { sb_client.azure_folder() }
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(sb_client.http_policy()), tls.Unaudited, sb_client.AmqpNative, sb_client.AzureCli(azure_folder), sb_vault.KeychainNative, ui.WindowHost, WindowNative } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(sb_client.http_policy()), tls.Unaudited, sb_client.AmqpNative, sb_client.AzureCli(azure_folder), sb_vault.KeychainNative, ui.WindowHost, WindowNative, WindowPanel } {
         let args = std.os.args()
         let cfg = sb_core.ConnectionConfig.demo()
         let read_only = true
@@ -84,7 +84,8 @@ pub fn main() -> u8 {
             }
             let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for _ in 0..LIVE_WORKERS { workers.push_linear(fork { sb_client.serve_live_jobs(jobs, results) }) }
-            run_window(mut state, "${std.sys.Env.var("HOME") ?? "."}/Downloads", settings_path, jobs, results, vault_jobs, vault_results)
+            let home = std.sys.Env.var("HOME") ?? "."
+            run_window(mut state, home, "$home/Downloads", settings_path, jobs, results, vault_jobs, vault_results)
             state.save_settings(settings_path)
             // Stopping a replay between the copy and the removal would leave a duplicate.
             while state.write_running {
@@ -119,13 +120,14 @@ const SETTINGS_POLL_MS: u64 = 250
 
 priv fn run_window(
     mut state: AppState,
+    home: str,
     export_dir: str,
     settings_path: str,
     jobs: std.sync.Channel<sb_client.LiveJob>,
     results: std.sync.Channel<sb_client.LiveResult>,
     vault_jobs: std.sync.Channel<sb_vault.VaultJob>,
     vault_results: std.sync.Channel<sb_vault.VaultResult>,
-) needs { ui.WindowHost, WindowNative, std.sys.Fs, std.sys.Clock } {
+) needs { ui.WindowHost, WindowNative, WindowPanel, std.sys.Fs, std.sys.Clock } {
     let r = ui.app.Runner.open<WinId, Msg>()
     defer r.close()
     let running = true
@@ -166,9 +168,11 @@ priv fn run_window(
         }
         if state.wants_zoom(std.time.wall_ns()) { WindowNative.title_double_click() }
         let saved = state.save_export(export_dir)
+        state.pump_file_panel()
+        let imported = state.read_import(home)
         state.pump_settings(settings_path, std.time.wall_ns())
         let connections = state.pump_vault(vault_jobs, vault_results)
-        if state.pump_live(jobs, results) || saved || connections { r.invalidate(.Main) }
+        if state.pump_live(jobs, results) || saved || imported || connections { r.invalidate(.Main) }
         r.set_idle_wait_ms(if state.is_working() || state.vault_running { LIVE_POLL_MS } else if state.has_unsaved_settings() { SETTINGS_POLL_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS })
     }
 }

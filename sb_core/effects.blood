@@ -16,6 +16,9 @@ pub service ServiceBusRead {
 /// Mutating Service Bus capability, deliberately separated from `ServiceBusRead`.
 pub service ServiceBusWrite {
     fn send(target_path: str, draft: MessageDraft) fails { SbError }
+    /// Sends `drafts` in order over one connection, each confirmed before the next. A refused one is
+    /// left out, and the others are still sent.
+    fn send_many(target_path: str, drafts: Vec<MessageDraft>) -> SendReport fails { SbError }
     /// Has Service Bus deliver the message at `due_ms`, in milliseconds since 1970, and returns its
     /// sequence number. A topic cannot be peeked, so there the number is the only way to cancel it.
     fn schedule(target_path: str, draft: MessageDraft, due_ms: u64) -> u64 fails { SbError }
@@ -418,6 +421,7 @@ pub fn MemStore.send(mut s: MemStore, entity_path: str, draft: MessageDraft) -> 
         subject: draft.subject.clone()
         content_type: if draft.content_type.is_empty() { "application/json" } else { draft.content_type.clone() }
         body: draft.body.clone()
+        body_format: draft.body_format()
     }
     set_props(mut msg, draft.props)
     s.deliver(entity_path, msg)?
@@ -438,6 +442,7 @@ pub fn MemStore.schedule(mut s: MemStore, target_path: str, draft: MessageDraft,
             content_type: draft.content_type.clone()
             scheduled_for_utc: utc_text(due_ms)
             body: draft.body.clone()
+            body_format: draft.body_format()
         }
         set_props(mut msg, draft.props)
         b.active.push(msg)
@@ -512,7 +517,7 @@ priv fn apply_change(mut copy: ServiceBusMessage, d: MessageDraft) {
     set_props(mut copy, d.props)
     if !d.keep_body {
         copy.body = d.body.clone()
-        copy.body_format = .Text
+        copy.body_format = d.body_format()
     }
 }
 

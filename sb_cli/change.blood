@@ -67,7 +67,7 @@ fn plan_replay(entity: str, pick: Pick, first: u64) -> ReplayPlan needs { sb_cor
 
 /// Whether `target` could silently drop a copy that keeps its message ID. When that cannot be
 /// checked, the answer is yes.
-priv fn may_drop_repeated_ids(target: str) -> bool needs { sb_core.ServiceBusRead } {
+fn may_drop_repeated_ids(target: str) -> bool needs { sb_core.ServiceBusRead } {
     if (try sb_core.ServiceBusRead.entity_settings(target)) is .Ok(settings) {
         for set in settings { if set.name == "RequiresDuplicateDetection" { return !std.text.eq_ignore_ascii_case(set.value, "false") } }
     }
@@ -345,7 +345,7 @@ fn purge_all(entity: str, sub_queue: sb_core.SubQueue, limit: Limit, json: bool)
     }
 }
 
-priv fn lines(list: Vec<str>) -> str {
+fn lines(list: Vec<str>) -> str {
     let out = ""
     for i in 0..list.len() { out.push(if i == 0 { list[i].clone() } else { "\n${list[i]}" }) }
     out
@@ -357,19 +357,19 @@ priv fn no_match(p: ReplayPlan) -> str {
 
 priv fn missing_text(p: ReplayPlan) -> str { "Not among the first $REPLAY_REACH dead letters: ${numbers(p.missing)}" }
 
-priv fn count_of(n: u64, sub_queue: sb_core.SubQueue) -> str {
+fn count_of(n: u64, sub_queue: sb_core.SubQueue) -> str {
     let one = if sub_queue.is_dlq() { "dead letter" } else { "active message" }
     if n == 1 { "1 $one" } else { "$n ${one}s" }
 }
 
-priv fn numbers(list: Vec<u64>) -> str {
+fn numbers(list: Vec<u64>) -> str {
     let out = ""
     for i in 0..list.len() { out.push(if i == 0 { "#${list[i]}" } else { ", #${list[i]}" }) }
     out
 }
 
 /// `more` tells that there may be dead letters that were not looked at.
-priv fn result_json(done: str, n: u64, missing: Vec<u64>, skipped: Vec<u64>, more: bool, error: str) -> str {
+fn result_json(done: str, n: u64, missing: Vec<u64>, skipped: Vec<u64>, more: bool, error: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_u64(done, n)

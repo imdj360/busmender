@@ -1,0 +1,76 @@
+namespace sb_client
+
+/// Sends these messages to `target` over one connection.
+@derive(Eq)
+pub struct ImportBatch {
+    config: sb_core.ConnectionConfig
+    target: str
+    drafts: Vec<sb_core.MessageDraft>
+}
+
+/// Sends `drafts` to `entity_path` over one connection.
+pub fn live_send_many(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    drafts: Vec<sb_core.MessageDraft>,
+) -> sb_core.SendReport needs { AmqpNative, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let entity = sb_core.trim_entity_path(entity_path)
+    amqp_send_many(cfg, entity, drafts, token_for(cfg, entity)?, 10_000u32)?
+}
+
+/// Sends `drafts` in order, each confirmed before the next. A failure to connect is reported as
+/// having stopped before the first one.
+pub fn amqp_send_many(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    drafts: Vec<sb_core.MessageDraft>,
+    sas_token: str,
+    timeout_ms: u32,
+) -> sb_core.SendReport needs { AmqpNative } fails { sb_core.SbError } {
+    let report = sb_core.SendReport {}
+    if drafts.is_empty() { return report }
+    let messages = std.bytes.Bytes.new()
+    for d in drafts {
+        for text in [d.message_id.clone(), d.correlation_id.clone(), d.session_id.clone(), d.content_type.clone(), d.subject.clone()] {
+            if text.contains("\0") { fail sb_core.SbError.Protocol { detail: "string contains embedded NUL byte" } }
+            let bytes = std.bytes.of_str(text)
+            push_field(mut messages, bytes.view_of())
+        }
+        let props = std.bytes.of_str(sb_core.props_to_wire(d.props))
+        push_field(mut messages, props.view_of())
+        let body = draft_body(d)?
+        push_field(mut messages, body.view_of())
+    }
+    let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let err_len: u32 = 0
+    let results: Vec<u8> = Vec.filled(drafts.len(), 0u8)
+    let rc = provide { std.mem.Arena } {
+        let c_host = cstr(cfg.endpoint_host)?
+        let c_sas = cstr(sas_token)?
+        let c_ent = cstr(entity_path)?
+        AmqpNative.send_many(
+            c_host, cfg.port, if cfg.use_tls { 1 } else { 0 }, c_sas, c_ent,
+            messages.view_of(), drafts.len(), timeout_ms,
+            mut results.items.slice_mut(0, results.len()),
+            mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
+        )
+    }
+    let msg = std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "sending failed"
+    if rc != 0 { report.stopped = msg } else { report.refusal = msg }
+    for i in 0..drafts.len() {
+        match results[i] {
+            RESULT_DONE => { report.sent += 1 }
+            RESULT_REFUSED => report.refused.push(i)
+            RESULT_UNCERTAIN => { report.uncertain = true }
+            _ => ()
+        }
+    }
+    report
+}
+
+/// One field in the layout that `sb_amqp_send_many` takes.
+priv fn push_field(mut out: std.bytes.Bytes, field: [u8]) {
+    out.push_u32_le(field.len().to_u32())
+    out.push_bytes(field)
+    out.push_byte(0)
+}

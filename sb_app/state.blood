@@ -31,6 +31,8 @@ pub enum ModalKind {
     Rules
     DeleteEntity
     DeleteMessages
+    Import
+    CopyAcross
 }
 
 /// What the send dialog does when submitted.
@@ -71,6 +73,12 @@ pub enum Msg {
     AskDeleteSelected
     ConfirmDeleteMessages
     StopDeletion
+    /// Asks where to copy the messages with a tick to, in another open namespace.
+    AskCopyAcross
+    SetCopySpace { id: u64 }
+    SetCopyTarget { text: str }
+    ConfirmCopyAcross
+    StopCopyAcross
     SignInAgain
     ToggleReason { reason: str }
     SetEntityFilter { text: str }
@@ -163,6 +171,7 @@ pub enum Msg {
     SetDeleteName { text: str }
     ConfirmDelete
     InNamespace { id: u64, act: NamespaceAct }
+    Import { act: ImportAct }
     Quit
 }
 
@@ -277,7 +286,13 @@ pub struct AppState {
     chosen: ChosenMessages = ChosenMessages {}
     pending_delete: Option<sb_client.DeleteBatch> = .None
     pending_move: Option<sb_client.MoveBatch> = .None
+    /// The copy to another namespace that is running, or shown in the dialog that asks for its target.
+    across: CopyAcross = CopyAcross {}
+    pending_across: Option<sb_client.AcrossBatch> = .None
     pending_change: Option<sb_client.EntityChange> = .None
+    /// The import that is running, or shown in the dialog that reads its file.
+    importing: Import = Import {}
+    pending_import: Option<sb_client.ImportBatch> = .None
     pending_settings: Option<sb_client.SettingsRequest> = .None
     pending_rules: Option<sb_client.SettingsRequest> = .None
     reads_running: u32 = 0
@@ -669,7 +684,7 @@ fn AppState.send_in_demo(mut s: AppState, due_ms: u64) -> u64 fails { sb_core.Sb
 }
 
 fn AppState.write_is_busy(s: AppState) -> bool {
-    s.group.paused || s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_delete is .Some(_) || s.pending_move is .Some(_) || s.pending_change is .Some(_)
+    s.group.paused || s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_delete is .Some(_) || s.pending_move is .Some(_) || s.pending_across is .Some(_) || s.pending_change is .Some(_) || s.pending_import is .Some(_)
 }
 
 /// Reports and returns true while an earlier change is unfinished.
@@ -822,6 +837,11 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .AskDeleteSelected => { if s.selected_message() is .Some(m) && can_tick(m) { s.ask_delete_messages([m.sequence_number]) } }
         .ConfirmDeleteMessages => { s.start_chosen() }
         .StopDeletion => { s.stop_chosen() }
+        .AskCopyAcross => { s.ask_copy_across() }
+        .SetCopySpace { id } => { s.choose_copy_space(id) }
+        .SetCopyTarget { text } => { s.across.target = text }
+        .ConfirmCopyAcross => { s.start_across() }
+        .StopCopyAcross => { s.stop_across() }
         .SignInAgain => { s.sign_in_again() }
         .OpenSaved { name } => { s.open_saved(name) }
         .AskForget { name } => { s.forgetting = name }
@@ -1053,6 +1073,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .AskDeleteEntity { path } => { s.ask_delete(path) }
         .SetDeleteName { text } => { s.deletion.typed = text }
         .ConfirmDelete => { s.confirm_delete() }
+        .Import { act } => { s.on_import(move act) }
         .Quit => {
             cmds.quit()
         }

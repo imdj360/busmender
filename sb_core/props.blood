@@ -88,6 +88,15 @@ pub fn props_to_wire(props: Vec<DraftProp>) -> str {
     out
 }
 
+/// The kind that a property of `kind` has once it is received.
+fn received_kind(kind: PropKind) -> ValueKind {
+    match kind {
+        .Text => .Text
+        .Number => .Number
+        .Bool => .Bool
+    }
+}
+
 /// Sets `props` on a stored message, which shows every value as text.
 fn set_props(mut m: ServiceBusMessage, props: Vec<DraftProp>) {
     for p in props {
@@ -95,8 +104,9 @@ fn set_props(mut m: ServiceBusMessage, props: Vec<DraftProp>) {
         for old in mut m.props {
             if old.key != p.name { continue }
             old.value = p.value.clone()
+            old.kind = received_kind(p.kind)
             known = true
         }
-        if !known { m.props.push(MessageProp { key: p.name.clone(), value: p.value.clone() }) }
+        if !known { m.props.push(MessageProp { key: p.name.clone(), value: p.value.clone(), kind: received_kind(p.kind) }) }
     }
 }

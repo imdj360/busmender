@@ -47,6 +47,18 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         s.write_running = true
         return .Some(.Move { batch })
     }
+    if s.pending_import is .Some(i) {
+        let batch = i.clone()
+        s.pending_import = .None
+        s.write_running = true
+        return .Some(.Import { batch })
+    }
+    if s.pending_across is .Some(a) {
+        let batch = a.clone()
+        s.pending_across = .None
+        s.write_running = true
+        return .Some(.CopyAcross { batch })
+    }
     if s.pending_change is .Some(c) {
         let change = c.clone()
         s.pending_change = .None
@@ -116,6 +128,14 @@ pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult)
         .Move { batch, report } => {
             s.apply_move(batch, report)
             s.name_status(batch.config)
+        }
+        .Import { batch, report } => {
+            s.apply_import(batch, report)
+            s.name_status(batch.config)
+        }
+        .CopyAcross { batch, report } => {
+            s.apply_across(batch, report)
+            s.name_status(batch.source)
         }
         .Delete { batch, report } => {
             s.apply_chosen(batch, report)

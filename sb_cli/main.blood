@@ -15,7 +15,9 @@ const HELP: str = """
       replay [entity]      Put dead letters back on their queue or topic
       purge [entity]       Permanently delete all dead letters, or with --active the active messages
       move [entity]        Move all messages to another queue or topic
+      copy [entity]        Copy chosen messages to another namespace; the originals stay
       send [entity]        Send a message, now or later
+      import [entity]      Send the messages of a file that was exported, or that 'peek --json' printed
       cancel [entity]      Cancel scheduled messages
       filters [entity]     Filters of a subscription, which choose the messages it receives
       add-filter, change-filter, delete-filter [entity]
@@ -37,12 +39,12 @@ const HELP: str = """
       --json               Print JSON, with whole messages
       --filter <text>      list, peek: only what contains the text
                            peek: or meets conditions, such as 'tenant=acme total>100'
-      --dlq                peek, move: dead letters instead of active messages
+      --dlq                peek, move, copy: dead letters instead of active messages
       --from <sequence>    peek: start at this sequence number
       --max <number>       peek, reasons: messages to read (default 50 and 500, at most 5000)
                            trace: messages to search per queue, waiting and failed each (default 500)
 
-    replay, purge, move, cancel, delete and delete-filter only tell what they would do, until you add --yes:
+    replay, purge, move, copy, cancel, delete and delete-filter only tell what they would do, until you add --yes:
       --seq <n,n,...>      replay: the dead letters with these sequence numbers
       --reason <text>      replay: those that failed for this reason, as 'reasons' prints it
       --all                replay: all of them, up to the first 4000
@@ -51,7 +53,18 @@ const HELP: str = """
       --seq <n,n,...>      purge: only the messages with these sequence numbers
       --to <entity>        move: the queue or topic to move the messages to
       --seq <n,n,...>      cancel: the scheduled messages with these sequence numbers
+      --seq <n,n,...>      copy: the messages with these sequence numbers
+      --to <entity>        copy: the queue or topic of the other namespace, with one of these:
+      --to-saved <name>    A connection saved in the macOS Keychain
+      --to-namespace <address>
+                           A namespace that you sign in to with 'az login'. Never give a connection
+                           string as an argument: other users of this computer can see it
       --yes                do it
+
+    import also only tells what it would send, until you add --yes:
+      --file <path>        The JSON file; --file - reads it from standard input
+      --new-ids            Give the messages new IDs, as happens anyway where repeated ones may be
+                           discarded
 
     send does not ask:
       --body <text>        The message; '--body -' reads it from standard input
@@ -97,7 +110,24 @@ pub fn main() -> u8 {
                         }
                     }
                     let read = Invocation { command: with_entity(call.command, cfg.entity_path)?, json: call.json }
-                    if call.command.changes() {
+                    if call.command is .Import { file, confirmed, .. } {
+                        let plan = load_plan(file)?
+                        if confirmed {
+                            provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } { send_import(read, plan) }
+                        } else if cfg.mode == .Demo {
+                            provide { sb_core.MemRead(sb_core.MemStore.seeded()) } { preview_import(read, plan) }
+                        } else {
+                            provide { sb_client.BrokerRead(cfg.clone()) } { preview_import(read, plan) }
+                        }
+                    } else if call.command is .CopyAcross { to, .. } {
+                        let (conn, name) = match to {
+                            .Saved { name } => (provide { sb_vault.Keychain(sb_vault.KEYCHAIN_SERVICE) } { sb_vault.Vault.load(name)? }, name.clone())
+                            .Address { text } => (text.clone(), "")
+                        }
+                        let target = sb_core.parse_connection_string(conn) catch { e => fail failed(e) }
+                        if name.is_empty() { name = target.display_target() }
+                        provide { sb_client.BrokerRead(target.clone()) } { run_copy_across(read, cfg, target, name) catch { e => fail failed(e) } }
+                    } else if call.command.changes() {
                         if call.command is .Send { entity, draft, at } && draft.body == "-" {
                             let sent = draft.clone()
                             sent.body = read_input(MAX_INPUT)?
@@ -137,6 +167,10 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("busmender: ${printable(detail)}")
                 1u8
             }
+            sb_core.ImportError { detail } => {
+                std.sys.Stdio.eprintln("busmender: ${printable(detail)}")
+                1u8
+            }
             sb_vault.VaultError { detail } => {
                 std.sys.Stdio.eprintln("busmender: Keychain: ${printable(detail)}")
                 1u8
@@ -162,9 +196,13 @@ const MAX_INPUT: u64 = 105_000_000
 
 /// All of standard input, which must be text of at most `limit` bytes.
 fn read_input(limit: u64) -> str needs { std.sys.Stdio } fails { std.sys.IoError, UsageError } {
+    read_input_up_to(limit, "standard input is larger than any message can be")?
+}
+
+fn read_input_up_to(limit: u64, too_large: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, UsageError } {
     let bytes = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in(mut bytes)? > 0 {
-        if bytes.len() > limit { fail UsageError { detail: "standard input is larger than any message can be" } }
+        if bytes.len() > limit { fail UsageError { detail: too_large.clone() } }
     }
     std.text.from_utf8_slice(bytes.view_of()) ?? fail UsageError { detail: "standard input is not UTF-8 text" }
 }

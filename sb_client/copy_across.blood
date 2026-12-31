@@ -1,0 +1,68 @@
+namespace sb_client
+
+/// Sends a copy of each of the messages `seqs` of `entity_path` to `target_path` of the namespace of
+/// `target`, in this order. The source is only peeked.
+pub fn amqp_copy_across(
+    source: sb_core.ConnectionConfig,
+    entity_path: str,
+    sub_queue: sb_core.SubQueue,
+    seqs: Vec<u64>,
+    target: sb_core.ConnectionConfig,
+    target_path: str,
+    new_ids: bool,
+    sas_token: str,
+    target_sas_token: str,
+    timeout_ms: u32,
+) -> sb_core.CopyAcrossReport needs { AmqpNative } fails { sb_core.SbError } {
+    let report = sb_core.CopyAcrossReport {}
+    if seqs.is_empty() { return report }
+    if source.mode == .Demo || target.mode == .Demo { fail sb_core.SbError.Unsupported { detail: "the sample data cannot be copied to or from" } }
+    let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let err_len: u32 = 0
+    let results: Vec<u8> = Vec.filled(seqs.len(), 0u8)
+    let rc = provide { std.mem.Arena } {
+        let c_host = cstr(source.endpoint_host)?
+        let c_sas = cstr(sas_token)?
+        let c_ent = cstr(entity_path)?
+        let c_target_host = cstr(target.endpoint_host)?
+        let c_target_sas = cstr(target_sas_token)?
+        let c_target = cstr(target_path)?
+        let c_prefix = cstr(if new_ids { sb_core.copy_id_prefix(source, entity_path, sub_queue) } else { "" })?
+        AmqpNative.copy_to(
+            c_host, source.port, if source.use_tls { 1 } else { 0 }, c_sas, c_ent, if sub_queue.is_dlq() { 1 } else { 0 },
+            c_target_host, target.port, if target.use_tls { 1 } else { 0 }, c_target_sas, c_target,
+            seqs.view_of(), c_prefix, timeout_ms,
+            mut results.items.slice_mut(0, results.len()),
+            mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
+        )
+    }
+    let msg = std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "copying failed"
+    if rc != 0 { report.stopped = msg } else { report.refusal = msg }
+    for i in 0..seqs.len() {
+        match results[i] {
+            RESULT_DONE => report.copied.push(seqs[i])
+            RESULT_REFUSED => report.refused.push(seqs[i])
+            RESULT_UNCERTAIN => { report.uncertain = seqs[i] }
+            COPY_GONE => report.gone.push(seqs[i])
+            _ => ()
+        }
+    }
+    report
+}
+
+const COPY_GONE: u8 = 4
+
+/// Copies messages from the namespace of `source` to the one of `target`.
+pub fn live_copy_across(
+    source: sb_core.ConnectionConfig,
+    entity_path: str,
+    sub_queue: sb_core.SubQueue,
+    seqs: Vec<u64>,
+    target: sb_core.ConnectionConfig,
+    target_path: str,
+    new_ids: bool,
+) -> sb_core.CopyAcrossReport needs { AmqpNative, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let entity = sb_core.trim_entity_path(entity_path)
+    let to = sb_core.trim_entity_path(target_path)
+    amqp_copy_across(source, entity, sub_queue, seqs, target, to, new_ids, token_for(source, entity)?, token_for(target, to)?, 10_000u32)?
+}

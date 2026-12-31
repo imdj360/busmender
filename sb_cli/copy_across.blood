@@ -1,0 +1,112 @@
+namespace sb_cli
+
+/// Messages copied over one pair of connections.
+const ACROSS_BATCH: u64 = 50
+
+/// Runs `copy` from `source` to `target`, which the user knows as `name`. The `ServiceBusRead` is of
+/// the target.
+fn run_copy_across(call: Invocation, source: sb_core.ConnectionConfig, target: sb_core.ConnectionConfig, name: str) -> Output needs { sb_client.AmqpNative, std.sys.Clock, sb_client.AccessTokens, sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let .CopyAcross { entity, sub_queue, seqs, target: to, confirmed, .. } = call.command else { return Output { text: "" } }
+    if same_namespace(source, target) {
+        fail sb_core.SbError.Unsupported { detail: "both ends are the same namespace, and copy is for another one. 'busmender replay' and 'busmender move' work within one" }
+    }
+    let problem = if sb_core.send_target(to) == to { "" } else { "only its topic can send to a subscription. Choose ${sb_core.send_target(to)}" }
+    if !problem.is_empty() { fail sb_core.SbError.Unsupported { detail: problem } }
+    let new_ids = may_drop_repeated_ids(to)
+    if confirmed { return copy_chosen(source, entity, sub_queue, seqs, target, to, name, new_ids, call.json) }
+    preview_copy(source, entity, sub_queue, seqs, to, name, new_ids, call.json)?
+}
+
+priv fn same_namespace(a: sb_core.ConnectionConfig, b: sb_core.ConnectionConfig) -> bool {
+    a.mode == b.mode && std.text.eq_ignore_ascii_case(a.display_target(), b.display_target())
+}
+
+fn needs_session(target: str) -> bool needs { sb_core.ServiceBusRead } {
+    if (try sb_core.ServiceBusRead.entity_settings(target)) is .Ok(settings) {
+        for set in settings { if set.name == "RequiresSession" { return std.text.eq_ignore_ascii_case(set.value, "true") } }
+    }
+    false
+}
+
+priv fn preview_copy(
+    source: sb_core.ConnectionConfig,
+    entity: str,
+    sub_queue: sb_core.SubQueue,
+    seqs: Vec<u64>,
+    to: str,
+    name: str,
+    new_ids: bool,
+    json: bool,
+) -> Output needs { sb_client.AmqpNative, std.sys.Clock, sb_client.AccessTokens, sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let found: Vec<u64> = []
+    let missing: Vec<u64> = []
+    let lacks_session = false
+    for seq in seqs {
+        let there = false
+        for m in sb_client.live_peek(source, entity, sub_queue, seq, 1u32)? {
+            if m.sequence_number != seq || !m.scheduled_for_utc.is_empty() { continue }
+            there = true
+            if m.session_id.is_empty() { lacks_session = true }
+        }
+        if there { found.push(seq) } else { missing.push(seq) }
+    }
+    let note = if found.is_empty() { "" } else { "Nothing was copied. Add --yes to do it." }
+    if json { return Output { text: result_json("wouldCopy", found.len(), missing, [], false, ""), note } }
+    let gone = if missing.is_empty() { "" } else { "Not there, or scheduled: ${numbers(missing)}." }
+    if found.is_empty() { return Output { text: gone } }
+    let at = printable(to)
+    let where_to = printable(name)
+    let lines_out: Vec<str> = [
+        "Would copy ${count_of(found.len(), sub_queue)}, ${numbers(found)}, from ${printable(entity)} to $at in $where_to. The originals stay."
+        "This copies the real content of these messages, including any personal data, to $where_to."
+    ]
+    if (try sb_core.ServiceBusRead.list_entities()) is .Ok(list) && list.any({ e => e.kind == .Topic && std.text.eq_ignore_ascii_case(e.path, to) }) {
+        lines_out.push("Every subscription of $at would receive them.")
+    }
+    if new_ids { lines_out.push("Every copy would get a new message ID, as $at may discard repeated ones.") }
+    if lacks_session && needs_session(to) { lines_out.push("$at only accepts messages with a session ID. Service Bus would refuse those without one.") }
+    if !gone.is_empty() { lines_out.push(gone) }
+    Output { text: lines(lines_out), note }
+}
+
+priv fn copy_chosen(
+    source: sb_core.ConnectionConfig,
+    entity: str,
+    sub_queue: sb_core.SubQueue,
+    seqs: Vec<u64>,
+    target: sb_core.ConnectionConfig,
+    to: str,
+    name: str,
+    new_ids: bool,
+    json: bool,
+) -> Output needs { sb_client.AmqpNative, std.sys.Clock, sb_client.AccessTokens } {
+    let copied: u64 = 0
+    let gone: Vec<u64> = []
+    let refused: Vec<u64> = []
+    let refusal = ""
+    let stopped = ""
+    let done: u64 = 0
+    while done < seqs.len() && stopped.is_empty() {
+        let end = std.num.min(done + ACROSS_BATCH, seqs.len())
+        let r = sb_client.live_copy_across(source, entity, sub_queue, seqs.slice(done, end), target, to, new_ids) catch {
+            e => sb_core.CopyAcrossReport { stopped: sb_core.error_text(e) }
+        }
+        done = end
+        copied += r.copied.len()
+        if refusal.is_empty() { refusal = r.refusal.clone() }
+        for q in r.gone { gone.push(q) }
+        for q in r.refused { refused.push(q) }
+        stopped = if r.uncertain == 0 { r.stopped.clone() } else { "message #${r.uncertain} may or may not have arrived: ${r.stopped}" }
+    }
+    let failed = copied < seqs.len()
+    if json { return Output { text: result_json("copied", copied, gone, refused, false, if stopped.is_empty() { refusal } else { stopped }), failed } }
+    let notes: Vec<str> = []
+    if !gone.is_empty() { notes.push("Not there, or scheduled: ${numbers(gone)}") }
+    if !refused.is_empty() { notes.push("Refused ${numbers(refused)}: ${printable(refusal)}") }
+    if !stopped.is_empty() { notes.push("Stopped early: ${printable(stopped)}") }
+    Output {
+        text: "Copied $copied of ${count_of(seqs.len(), sub_queue)} from ${printable(entity)} to ${printable(to)} in ${printable(name)}."
+        note: lines(notes)
+        failed
+    }
+}

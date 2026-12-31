@@ -278,12 +278,15 @@ static int connect_tcp_timeout(const char *host, uint16_t port, uint32_t timeout
 
 // ── Proton connection driver wrapper ──────────────────────────────────────────
 
-typedef struct {
+typedef struct sb_amqp_ctx {
+    // Another open connection, which waits while this one works.
+    struct sb_amqp_ctx *idle;
     int fd;
     pn_connection_driver_t driver;
     pn_ssl_domain_t *ssl_domain;
     int64_t deadline_ms;
     int64_t answer_ms;  // Time allowed for each answer to a peek.
+    uint64_t sent_count;  // Names the deliveries of sb_send_encoded.
     bool failed;
     bool busy;
     char err[512];
@@ -411,9 +414,33 @@ static void sb_ctx_close(sb_amqp_ctx *ctx) {
     }
 }
 
+// Sends the heartbeats of a connection that waits for another one, so that the service does not drop
+// it, and takes in what the service sent. The events stay queued for its next use.
+static void sb_ctx_keep_alive(sb_amqp_ctx *ctx) {
+    if (ctx->failed) return;
+    pn_transport_tick(ctx->driver.transport, now_ms());
+    pn_bytes_t wb = pn_connection_driver_write_buffer(&ctx->driver);
+    if (wb.size > 0) {
+        ssize_t n = send(ctx->fd, wb.start, wb.size, SB_SEND_FLAGS);
+        if (n > 0) pn_connection_driver_write_done(&ctx->driver, (size_t)n);
+    }
+    pn_rwbytes_t rb = pn_connection_driver_read_buffer(&ctx->driver);
+    struct pollfd pfd = { .fd = ctx->fd, .events = POLLIN, .revents = 0 };
+    if (rb.size == 0 || poll(&pfd, 1, 0) <= 0) return;
+    ssize_t n = recv(ctx->fd, rb.start, rb.size, 0);
+    if (n > 0) {
+        pn_connection_driver_read_done(&ctx->driver, (size_t)n);
+    } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+        pn_connection_driver_read_close(&ctx->driver);
+        ctx->failed = true;
+        snprintf(ctx->err, sizeof(ctx->err), "remote closed AMQP connection");
+    }
+}
+
 // Pumps I/O once and returns 0 on progress, -1 on error/timeout.
 static int sb_ctx_pump(sb_amqp_ctx *ctx) {
     if (ctx->failed) return -1;
+    if (ctx->idle) sb_ctx_keep_alive(ctx->idle);
     int64_t rem = ctx->deadline_ms - now_ms();
     if (rem <= 0) {
         ctx->failed = true;
@@ -839,6 +866,17 @@ static void sb_append_atom(sb_strbuf *out, pn_atom_t a) {
     sb_sb_append_json_str(out, text);
 }
 
+// "number", "bool" or "other"; NULL for text.
+static const char *sb_kind_of(pn_type_t type) {
+    switch (type) {
+        case PN_STRING: case PN_SYMBOL: case PN_CHAR: case PN_NULL: return NULL;
+        case PN_BOOL: return "bool";
+        case PN_UBYTE: case PN_BYTE: case PN_USHORT: case PN_SHORT: case PN_UINT: case PN_INT:
+        case PN_ULONG: case PN_LONG: case PN_FLOAT: case PN_DOUBLE: return "number";
+        default: return "other";
+    }
+}
+
 static void sb_append_amqp_value(sb_strbuf *out, pn_data_t *d) {
     for (size_t cap = 1024; cap <= 1024 * 1024; cap *= 4) {
         char *text = (char *)malloc(cap);
@@ -938,6 +976,11 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
                         sb_sb_append_json_str_len(&props_json, k.start, k.size);
                         sb_sb_append(&props_json, ",\"value\":");
                         sb_append_atom(&props_json, pn_data_get_atom(props));
+                        const char *kind = sb_kind_of(pn_data_type(props));
+                        if (kind) {
+                            sb_sb_append(&props_json, ",\"kind\":");
+                            sb_sb_append_json_str(&props_json, kind);
+                        }
                         sb_sb_append_char(&props_json, '}');
                     }
                 }
@@ -997,7 +1040,7 @@ static int64_t sb_annotation(pn_message_t *msg, const char *name) {
         pn_data_enter(ann);
         while (sb_next_map_entry(ann, &key)) {
             if (!sb_bytes_eq(key, name)) continue;
-            value = pn_data_type(ann) == PN_TIMESTAMP ? pn_data_get_timestamp(ann) : pn_data_get_long(ann);
+            value = pn_data_type(ann) == PN_TIMESTAMP ? pn_data_get_timestamp(ann) : sb_get_integer(ann);
         }
         pn_data_exit(ann);
     }
@@ -2693,4 +2736,261 @@ int32_t sb_amqp_move(
     *err_len = 0;
     err_buf[0] = '\0';
     return 0;
+}
+
+// ── Sending many ──────────────────────────────────────────────────────────────
+
+// Steps to the next field of `messages`, whose layout sb_amqp.h describes.
+static bool sb_next_field(const uint8_t **at, const uint8_t *end, const char **start, size_t *len) {
+    const uint8_t *p = *at;
+    if (end - p < 5) return false;
+    size_t n = (size_t)p[0] | (size_t)p[1] << 8 | (size_t)p[2] << 16 | (size_t)p[3] << 24;
+    if (n > (size_t)(end - p) - 5 || p[4 + n] != '\0') return false;
+    *start = (const char *)p + 4;
+    *len = n;
+    *at = p + 5 + n;
+    return true;
+}
+
+static pn_message_t *sb_next_message(const uint8_t **at, const uint8_t *end) {
+    enum { ID, CORRELATION, SESSION, CONTENT_TYPE, SUBJECT, PROPS, BODY, FIELDS };
+    const char *field[FIELDS];
+    size_t len[FIELDS];
+    for (int i = 0; i < FIELDS; i++) {
+        if (!sb_next_field(at, end, &field[i], &len[i])) return NULL;
+    }
+    return sb_new_message(field[ID], field[CORRELATION], field[SESSION], field[CONTENT_TYPE], field[SUBJECT],
+                          field[PROPS], len[PROPS], field[BODY], len[BODY]);
+}
+
+// Whether the service refused a message only because it has too much to do. It did not keep it.
+static bool sb_is_busy(pn_delivery_t *dlv) {
+    if (pn_delivery_remote_state(dlv) != PN_REJECTED) return false;
+    const char *name = pn_condition_get_name(pn_disposition_condition(pn_delivery_remote(dlv)));
+    return name && strcmp(name, "com.microsoft:server-busy") == 0;
+}
+
+// Sends the encoded message `data` on `tx` and waits for the verdict, which goes to `result`, with
+// the reason of a refusal in `why`. A busy service is asked again. Returns non-zero when no other
+// message can be sent; ctx->err then says why.
+static int sb_send_encoded(sb_amqp_ctx *ctx, pn_link_t *tx, pn_bytes_t data, uint8_t *result, char *why, size_t why_cap) {
+    bool sent = false;
+    uint32_t tries = 0;
+    int64_t send_at_ms = 0;
+    ctx->deadline_ms = now_ms() + ctx->answer_ms;
+    for (;;) {
+        pn_event_t *ev;
+        while ((ev = pn_connection_driver_next_event(&ctx->driver)) != NULL) {
+            if (sb_check_remote_error(ctx, ev)) goto failed;
+            if (!sent || pn_event_type(ev) != PN_DELIVERY || pn_event_link(ev) != tx) continue;
+            pn_delivery_t *dlv = pn_event_delivery(ev);
+            if (!pn_delivery_updated(dlv)) continue;
+            uint64_t state = pn_delivery_remote_state(dlv);
+            if ((state == 0 && !pn_delivery_settled(dlv)) || state == PN_RECEIVED) continue;
+            if (state == 0) {
+                snprintf(ctx->err, sizeof(ctx->err), "no outcome was given");
+                goto failed;
+            }
+            bool busy = sb_is_busy(dlv);
+            sb_rejection(dlv, why, why_cap);
+            pn_delivery_settle(dlv);
+            if (!busy) {
+                *result = state == PN_ACCEPTED ? SB_SEND_DONE : SB_SEND_REFUSED;
+                return 0;
+            }
+            sent = false;
+            if (tries > SB_BUSY_RETRIES) {
+                snprintf(ctx->err, sizeof(ctx->err), "too many requests right now; try again in a moment");
+                goto failed;
+            }
+            send_at_ms = now_ms() + ((ctx->answer_ms / 10) << (tries - 1));
+            ctx->deadline_ms = send_at_ms + ctx->answer_ms;
+        }
+        if (!sent && now_ms() >= send_at_ms && pn_link_credit(tx) > 0) {
+            // A broker drops the link over a message that is too large, so it is not sent.
+            uint64_t max = pn_link_remote_max_message_size(tx);
+            if (max > 0 && (uint64_t)data.size > max) {
+                *result = SB_SEND_REFUSED;
+                snprintf(why, why_cap, "it is larger than the %llu bytes that the target accepts", (unsigned long long)max);
+                return 0;
+            }
+            uint64_t tag = ++ctx->sent_count;
+            pn_delivery(tx, pn_dtag((const char *)&tag, sizeof(tag)));
+            pn_link_send(tx, data.start, data.size);
+            pn_link_advance(tx);
+            sent = true;
+            tries++;
+        }
+        if (sb_ctx_pump(ctx) != 0) goto failed;
+    }
+
+failed:
+    if (sent) *result = SB_SEND_UNCERTAIN;
+    return -1;
+}
+
+static int sb_send_one(sb_amqp_ctx *ctx, pn_link_t *tx, pn_message_t *msg, uint8_t *result, char *why, size_t why_cap) {
+    pn_rwbytes_t encoded = {0, NULL};
+    ssize_t size = pn_message_encode2(msg, &encoded);
+    int rc = 0;
+    if (size < 0) {
+        *result = SB_SEND_REFUSED;
+        snprintf(why, why_cap, "failed to encode the message");
+    } else {
+        rc = sb_send_encoded(ctx, tx, pn_bytes((size_t)size, encoded.start), result, why, why_cap);
+    }
+    free(encoded.start);
+    return rc;
+}
+
+int32_t sb_amqp_send_many(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path,
+    const uint8_t *messages, size_t messages_len, size_t count, uint32_t timeout_ms,
+    uint8_t *results, size_t results_cap, uint8_t *err_buf, size_t err_cap, uint32_t *err_len
+) {
+    if (!host || !entity_path || !messages || !results || results_cap < count || !err_buf || !err_len) {
+        return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_send_many");
+    }
+    memset(results, SB_SEND_NOT_TRIED, count);
+
+    sb_amqp_ctx ctx;
+    char err[512] = "";
+    if (sb_ctx_open(&ctx, host, port, use_tls, timeout_ms, err, sizeof(err)) != 0) {
+        return write_err(err_buf, err_cap, err_len, err);
+    }
+    pn_session_t *ssn = pn_session(ctx.driver.connection);
+    pn_session_open(ssn);
+    if (sb_cbs_auth(&ctx, ssn, host, &(sb_grant){ entity_path, sas_token }, 1) != 0) {
+        int32_t rc = write_err(err_buf, err_cap, err_len, ctx.err);
+        sb_ctx_close(&ctx);
+        return rc;
+    }
+    pn_link_t *tx = pn_sender(ssn, "many-tx");
+    pn_terminus_set_address(pn_link_target(tx), entity_path);
+    pn_link_open(tx);
+
+    const uint8_t *at = messages, *end = messages + messages_len;
+    char refusal[400] = "";
+    bool failed = false;
+    for (size_t i = 0; i < count && !failed; i++) {
+        pn_message_t *msg = sb_next_message(&at, end);
+        if (!msg) {
+            snprintf(ctx.err, sizeof(ctx.err), "failed to encode the message");
+            failed = true;
+            break;
+        }
+        char why[400] = "";
+        failed = sb_send_one(&ctx, tx, msg, &results[i], why, sizeof(why)) != 0;
+        if (results[i] == SB_SEND_REFUSED && !refusal[0]) snprintf(refusal, sizeof(refusal), "%s", why);
+        pn_message_free(msg);
+    }
+    sb_ctx_close(&ctx);
+    if (failed) return write_err(err_buf, err_cap, err_len, ctx.err[0] ? ctx.err : "sending failed");
+    write_err(err_buf, err_cap, err_len, refusal);
+    return 0;
+}
+
+// ── Copying to another namespace ──────────────────────────────────────────────
+
+// Opens the connection all the way, so that a target that will not take the messages is known before
+// any is read, and so that the connection can be kept alive.
+static bool sb_copy_wait_for_credit(sb_amqp_ctx *ctx, pn_link_t *tx) {
+    ctx->deadline_ms = now_ms() + ctx->answer_ms;
+    while (!ctx->failed && pn_link_credit(tx) <= 0) {
+        pn_event_t *ev;
+        while ((ev = pn_connection_driver_next_event(&ctx->driver)) != NULL) {
+            if (sb_check_remote_error(ctx, ev)) return false;
+        }
+        if (pn_link_credit(tx) <= 0) sb_ctx_pump(ctx);
+    }
+    return !ctx->failed;
+}
+
+static int sb_copy_prepare(pn_message_t *msg, const char *id_prefix) {
+    char id[128];
+    // As in sb_move_prepare: a second try gives the same ID.
+    snprintf(id, sizeof(id), "%s-%llu-%lld", id_prefix, (unsigned long long)sb_message_sequence(msg),
+             (long long)sb_annotation(msg, "x-opt-enqueued-time"));
+    sb_override change = { .message_id = id_prefix[0] ? id : "", .keep_body = true };
+    return sb_prepare_copy(msg, &change, false);
+}
+
+int32_t sb_amqp_copy_to(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path, int32_t dead_letters,
+    const char *target_host, uint16_t target_port, int32_t target_use_tls, const char *target_sas_token, const char *target_path,
+    const uint64_t *seqs, size_t count, const char *id_prefix, uint32_t timeout_ms, uint8_t *results, size_t results_cap,
+    uint8_t *err_buf, size_t err_cap, uint32_t *err_len
+) {
+    if (!host || !entity_path || !target_host || !target_path || !seqs || !id_prefix || !results || count == 0 ||
+        results_cap < count || !err_buf || !err_len) {
+        return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_copy_to");
+    }
+    memset(results, SB_SEND_NOT_TRIED, count);
+    char detail[900] = "";
+    char cause[600] = "";
+    sb_amqp_ctx source, target;
+    memset(&target, 0, sizeof(target));
+    target.fd = -1;
+
+    bool stopped = true;
+    pn_session_t *from = NULL, *to = NULL;
+    pn_link_t *tx = NULL;
+    if (sb_ctx_open(&source, host, port, use_tls, timeout_ms, cause, sizeof(cause)) != 0) {
+        snprintf(detail, sizeof(detail), "the source namespace: %s", cause);
+    } else {
+        from = pn_session(source.driver.connection);
+        pn_session_open(from);
+        if (sb_cbs_auth(&source, from, host, &(sb_grant){ entity_path, sas_token }, 1) != 0) {
+            snprintf(detail, sizeof(detail), "the source namespace: %s", source.err);
+        } else if (sb_ctx_open(&target, target_host, target_port, target_use_tls, timeout_ms, cause, sizeof(cause)) != 0) {
+            snprintf(detail, sizeof(detail), "the target namespace: %s", cause);
+        } else {
+            target.idle = &source;
+            to = pn_session(target.driver.connection);
+            pn_session_open(to);
+            if (sb_cbs_auth(&target, to, target_host, &(sb_grant){ target_path, target_sas_token }, 1) != 0) {
+                snprintf(detail, sizeof(detail), "the target namespace: %s", target.err);
+            } else {
+                tx = pn_sender(to, "copy-tx");
+                pn_terminus_set_address(pn_link_target(tx), target_path);
+                pn_link_open(tx);
+                if (!sb_copy_wait_for_credit(&target, tx)) {
+                    snprintf(detail, sizeof(detail), "the target namespace: %s", target.err);
+                } else {
+                    source.idle = &target;
+                    stopped = false;
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < count && !stopped; i++) {
+        sb_peek_one one = {.seq = seqs[i], .found = NULL};
+        if (sb_peek_messages(&source, from, entity_path, dead_letters != 0, seqs[i], 1, SB_BUSY_RETRIES, sb_keep_exact, &one) != 0) {
+            snprintf(detail, sizeof(detail), "the source namespace: %s", source.err);
+            stopped = true;
+        } else if (!one.found || sb_annotation(one.found, "x-opt-message-state") == SB_STATE_SCHEDULED) {
+            results[i] = SB_COPY_GONE;
+        } else {
+            char why[400] = "failed to prepare the copy";
+            results[i] = SB_SEND_REFUSED;
+            if (sb_copy_prepare(one.found, id_prefix) == 0) {
+                results[i] = SB_SEND_NOT_TRIED;
+                stopped = sb_send_one(&target, tx, one.found, &results[i], why, sizeof(why)) != 0;
+            }
+            if (stopped) {
+                snprintf(detail, sizeof(detail), "the target namespace: %s", target.err[0] ? target.err : "sending failed");
+            } else if (results[i] == SB_SEND_REFUSED && !detail[0]) {
+                snprintf(detail, sizeof(detail), "message #%llu: %s", (unsigned long long)seqs[i], why);
+            }
+        }
+        if (one.found) pn_message_free(one.found);
+    }
+
+    source.idle = NULL;
+    target.idle = NULL;
+    sb_ctx_close(&target);
+    sb_ctx_close(&source);
+    if (stopped) return write_err(err_buf, err_cap, err_len, detail);
+    return write_buf_len(err_buf, err_cap, err_len, detail, strlen(detail));
 }

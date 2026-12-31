@@ -13,6 +13,8 @@ This guide starts with a five-minute tour on sample data, so you need no Azure a
 - [Empty a live queue](#empty-a-live-queue)
 - [Send and schedule messages](#send-and-schedule-messages)
 - [Save messages to a file](#save-messages-to-a-file)
+- [Send the messages of a file](#send-the-messages-of-a-file)
+- [Copy messages to another namespace](#copy-messages-to-another-namespace)
 - [Create and change queues, topics and subscriptions](#create-and-change-queues-topics-and-subscriptions)
 - [Choose what a subscription receives](#choose-what-a-subscription-receives)
 - [Keyboard shortcuts](#keyboard-shortcuts)
@@ -198,6 +200,38 @@ Everything is saved as JSON in your Downloads folder.
 - **Export** on the right saves the message you see.
 - **Export** next to a reason saves the messages with that reason.
 - **Export** with a number, next to the search box, saves everything that is loaded and matches your search.
+
+## Send the messages of a file
+
+This sends what you exported before, for example to try the failed messages of production in a test system.
+
+1. Click the queue or topic that should receive the messages, and turn **Read-Only** off. For a subscription, the messages go to its topic, so every subscription of that topic gets them.
+2. Click **···** at the top right, then **Import Messages…**.
+3. Click **Choose File…**, or type the path and click **Read**. BusMender tells what the file holds, and has sent nothing yet.
+4. Click **Send**. You can click **Stop** at the bottom while it runs. It then finishes its current batch of up to 50 messages.
+
+![The import dialog, which says that the file holds 12 messages](guide-import.png)
+
+- **What is sent:** the body, the message ID, correlation ID, session ID, content type, subject and custom properties. The reason a message failed is left out, and it gets a new number and arrival time.
+- **Message IDs:** they stay the same, unless you tick **Give the messages new IDs**. When the queue discards messages with an ID it has seen before, BusMender always gives new ones.
+- **What is different:** dates among the properties are sent as text. Messages that were scheduled are sent at once. The rare messages with an AMQP value as body are skipped.
+- **Limits:** a file can hold 10,000 messages and 100 MB. When one message in it is wrong, BusMender says which one and sends nothing.
+
+A file that you wrote yourself works too. The smallest one is `[{"body": "hello"}]`.
+
+## Copy messages to another namespace
+
+This puts copies of messages in a queue or topic of another namespace, for example from production into test. The originals stay where they are.
+
+1. [Open both namespaces](#work-with-several-namespaces). The one you copy from can stay read-only. Turn **Read-Only** off in the other one.
+2. Tick the messages, and click **Copy to…** below the list.
+3. Choose the namespace, then the queue or topic, and click **Copy**.
+
+![The dialog that copies three failed messages to another namespace](guide-copy.png)
+
+**The copies hold the real content, including any personal data.** Check that it may be in the other namespace.
+
+A copy keeps the body, properties, IDs, session and time to live, but not the reason it failed. When the target discards messages with an ID it has seen before, the copies get new IDs. Copying the same messages again then adds nothing. **Stop** at the bottom ends it after the current batch of up to 50 messages. The sample data cannot be copied.
 
 ## Create and change queues, topics and subscriptions
 

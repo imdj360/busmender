@@ -36,7 +36,7 @@ test "the same property cannot be set twice" {
 test "the demo keeps properties that are sent, and changes only the given ones of a copy" {
     let store = MemStore.seeded()
     let seq = store.send("orders", MessageDraft { body: "x", props: [DraftProp { name: "amount", value: "5", kind: .Number }] })?
-    for m in store.peek("orders", .Active, seq, 1)? { assert m.props == [MessageProp { key: "amount", value: "5" }] }
+    for m in store.peek("orders", .Active, seq, 1)? { assert m.props == [MessageProp { key: "amount", value: "5", kind: .Number }] }
     let copy = store.resend("orders", "orders", seq, MessageDraft { keep_body: true, props: [DraftProp { name: "amount", value: "6" }, DraftProp { name: "new", value: "y" }] })?
     for m in store.peek("orders", .Active, copy, 1)? { assert m.props == [MessageProp { key: "amount", value: "6" }, MessageProp { key: "new", value: "y" }] }
 }

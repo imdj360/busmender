@@ -1,0 +1,132 @@
+namespace sb_cli
+
+/// Refused messages that are listed by number.
+const IMPORT_NAMED: u64 = 20
+
+/// What `--file` holds; `-` stands for standard input.
+fn load_plan(file: str) -> sb_core.ImportPlan needs { std.sys.Fs, std.sys.Stdio } fails { sb_core.ImportError, UsageError, std.sys.IoError } {
+    let text = if file == "-" {
+        read_input_up_to(sb_core.IMPORT_MAX_BYTES, "standard input is larger than 100 MB")?
+    } else {
+        sb_core.read_import_file(file)?
+    }
+    sb_core.messages_from_json(text)?
+}
+
+/// Where an import goes, and whether its messages get new IDs.
+struct ImportTo {
+    target: str
+    /// The user did not ask for new IDs, but the target may discard repeated ones.
+    may_drop: bool
+    new_ids: bool
+}
+
+priv fn import_to(entity: str, asked: bool) -> ImportTo needs { sb_core.ServiceBusRead } {
+    let target = sb_core.send_target(entity)
+    let may_drop = !asked && may_drop_repeated_ids(target)
+    ImportTo { target, may_drop, new_ids: asked || may_drop }
+}
+
+/// What the file holds that is not sent as it is.
+priv fn file_notes(plan: sb_core.ImportPlan) -> Vec<str> {
+    let notes: Vec<str> = []
+    if plan.skipped > 0 { notes.push("${counted_messages(plan.skipped)} with an AMQP value as body cannot be rebuilt, and ${if plan.skipped == 1 { "is" } else { "are" }} skipped.") }
+    if plan.as_text == 1 { notes.push("1 property of another type, such as a date, is sent as text.") }
+    if plan.as_text > 1 { notes.push("${plan.as_text} properties of other types, such as dates, are sent as text.") }
+    if plan.scheduled == 1 { notes.push("1 message was scheduled, and is sent at once.") }
+    if plan.scheduled > 1 { notes.push("${plan.scheduled} messages were scheduled, and are sent at once.") }
+    notes
+}
+
+priv fn counted_messages(n: u64) -> str { if n == 1 { "1 message" } else { "$n messages" } }
+
+/// Tells what an import would do.
+fn preview_import(call: Invocation, plan: sb_core.ImportPlan) -> Output needs { sb_core.ServiceBusRead } {
+    let .Import { entity, new_ids, .. } = call.command else { return Output { text: "" } }
+    let to = import_to(entity, new_ids)
+    let n = plan.drafts.len()
+    let note = if n == 0 { "" } else { ASK_CONFIRMATION.clone() }
+    if call.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("wouldSend", n)
+        w.field_u64("skipped", plan.skipped)
+        w.field_u64("propertiesAsText", plan.as_text)
+        w.field_bool("newIds", to.new_ids)
+        w.field_str("error", "")
+        w.end_object()
+        return Output { text: pretty(w.finish()), note, failed: n == 0 }
+    }
+    let text: Vec<str> = []
+    if n == 0 {
+        text.push("There is nothing to send.")
+    } else {
+        let target = printable(to.target)
+        text.push("Would send ${counted_messages(n)} to $target.")
+        let is_topic = to.target != entity
+        if (try sb_core.ServiceBusRead.list_entities()) is .Ok(list) && list.any({ e => e.kind == .Topic && std.text.eq_ignore_ascii_case(e.path, to.target) }) { is_topic = true }
+        if is_topic { text.push("Every subscription of $target would receive ${if n == 1 { "it" } else { "them" }}.") }
+        if to.may_drop {
+            text.push("Every message would get a new message ID, as $target may discard repeated ones.")
+        } else if to.new_ids {
+            text.push("Every message would get a new message ID.")
+        }
+        let without: u64 = 0
+        for d in plan.drafts { if d.session_id.is_empty() { without += 1 } }
+        if without > 0 && needs_session(to.target) {
+            text.push("$target needs a session ID, and ${counted_messages(without)} ${if without == 1 { "has" } else { "have" }} none. Those would be refused.")
+        }
+    }
+    for line in file_notes(plan) { text.push(line.clone()) }
+    Output { text: lines(text), note, failed: n == 0 }
+}
+
+/// Sends the messages over one connection.
+fn send_import(call: Invocation, plan: sb_core.ImportPlan) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite, std.sys.Clock } {
+    let .Import { entity, new_ids, .. } = call.command else { return Output { text: "" } }
+    let to = import_to(entity, new_ids)
+    let ready = plan.clone()
+    if to.new_ids { ready.give_new_ids("${to.target}\n${std.time.wall_ns()}") }
+    let total = ready.drafts.len()
+    let r = sb_core.ServiceBusWrite.send_many(to.target, ready.drafts) catch {
+        e => sb_core.SendReport { stopped: sb_core.error_text(e) }
+    }
+    let failed = r.sent < total || total == 0
+    let refused: Vec<u64> = []
+    for i in r.refused { refused.push(plan.places[i]) }
+    let uncertain: u64 = if r.uncertain { plan.places[r.sent + r.refused.len()] } else { 0 }
+    if call.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("sent", r.sent)
+        w.key("refused")
+        w.begin_array()
+        for place in refused { w.u64(place) }
+        w.end_array()
+        w.field_u64("uncertain", uncertain)
+        w.field_u64("skipped", plan.skipped)
+        w.field_u64("propertiesAsText", plan.as_text)
+        w.field_bool("newIds", to.new_ids)
+        w.field_str("error", if r.stopped.is_empty() { r.refusal.clone() } else { r.stopped.clone() })
+        w.end_object()
+        return Output { text: pretty(w.finish()), failed }
+    }
+    let notes: Vec<str> = []
+    if !refused.is_empty() {
+        let list = ""
+        for i in 0..std.num.min(refused.len(), IMPORT_NAMED) { list = if i == 0 { "${refused[i]}" } else { "$list, ${refused[i]}" } }
+        if refused.len() > IMPORT_NAMED { list = "$list and ${refused.len() - IMPORT_NAMED} more" }
+        notes.push("Refused: ${if refused.len() == 1 { "message" } else { "messages" }} $list of the file: ${printable(r.refusal)}")
+    }
+    if uncertain > 0 { notes.push("Message $uncertain of the file may or may not have arrived.") }
+    if !r.stopped.is_empty() { notes.push("Stopped early: ${printable(r.stopped)}") }
+    for line in file_notes(plan) { notes.push(line.clone()) }
+    let text = if total == 0 {
+        "There is nothing to send."
+    } else if r.sent == total {
+        "Sent ${counted_messages(total)} to ${printable(to.target)}."
+    } else {
+        "Sent ${r.sent} of ${counted_messages(total)} to ${printable(to.target)}."
+    }
+    Output { text, note: lines(notes), failed }
+}

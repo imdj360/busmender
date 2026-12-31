@@ -1,0 +1,244 @@
+namespace sb_client
+
+priv fn copy_to(
+    source: sb_testbroker.Broker,
+    sub_queue: sb_core.SubQueue,
+    seqs: Vec<u64>,
+    target: sb_testbroker.Broker,
+    path: str,
+    new_ids: bool,
+) -> sb_core.CopyAcrossReport needs { AmqpNative, sb_testbroker.MockBrokerNative } fails { sb_core.SbError } {
+    amqp_copy_across(broker_config(source), "orders", sub_queue, seqs, broker_config(target), path, new_ids, "", "", 1_000u32)?
+}
+
+priv fn first(count: u64) -> Vec<u64> {
+    let seqs: Vec<u64> = []
+    for i in 1..count + 1 { seqs.push(i) }
+    seqs
+}
+
+test "a copy has the body, properties and IDs, and nothing of the dead-lettering" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer target.stop()
+        let r = copy_to(source, .DeadLetter, [2], target, "parking", false)?
+        assert r.copied == [2] && r.gone.is_empty() && r.refused.is_empty() && r.uncertain == 0 && r.stopped == ""
+        target.wait_idle()
+        let copy = target.copied_message()
+        for part in [
+            "target=parking\n", "id=msg-2\n", "correlation=corr-2\n", "session=session-7\n", "subject=OrderCreated\n", "reply_to=replies\n",
+            "content_type=application/json\n", "ttl=60000\n", "expiry=0\n", "delivery_count=0\n", "property:tenant=string:acme\n",
+            "property:isVip=bool:1\n", "property:retries=uint:7\n", "body={\"n\":2}\n",
+        ] {
+            assert copy.contains(part)
+        }
+        assert !copy.contains("DeadLetter") && !copy.contains("x-opt-sequence-number") && !copy.contains("x-opt-enqueued-time")
+    }
+}
+
+test "the source keeps its messages and none is locked there" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 3, active_messages: 5 })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer target.stop()
+        assert copy_to(source, .DeadLetter, [1, 2, 3], target, "parking", false)?.copied == [1, 2, 3]
+        source.wait_idle()
+        assert source.dlq_remaining() == 3 && source.dlq_locked() == 0 && source.dlq_sent() == 0
+        assert source.waiting() == 5 && source.waiting_locked() == 0 && source.copies() == 0
+    }
+}
+
+test "a binary body and an AMQP list survive" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        for (list, want) in [(false, "body_hex=fffe000121\n"), (true, "body_type=PN_LIST\n")] {
+            let source = sb_testbroker.Broker.start(.{ binary_bodies: !list, list_bodies: list })
+            defer source.stop()
+            let target = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+            defer target.stop()
+            assert copy_to(source, .DeadLetter, [1], target, "parking", false)?.copied == [1]
+            target.wait_idle()
+            assert target.copied_message().contains(want)
+        }
+    }
+}
+
+test "copies arrive in the order given" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ active_messages: 60 })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer target.stop()
+        assert copy_to(source, .Active, first(60), target, "parking", false)?.copied == first(60)
+        target.wait_idle()
+        assert target.copies() == 60 && target.out_of_order() == 0
+        assert target.copied_message().contains("id=msg-60\n")
+    }
+}
+
+test "a second run adds nothing to a target that discards repeated IDs" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0, detect_duplicates: true })
+        defer target.stop()
+        assert copy_to(source, .DeadLetter, [1, 2, 3], target, "dedup", true)?.copied.len() == 3
+        assert target.copies() == 3 && target.discarded() == 0
+        assert target.copied_message().contains("id=copy-")
+        assert copy_to(source, .DeadLetter, [1, 2, 3], target, "dedup", true)?.copied.len() == 3
+        assert target.copies() == 3 && target.discarded() == 3
+    }
+}
+
+test "a refused message does not stop the others" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 5 })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0, reject_third: true })
+        defer target.stop()
+        let r = copy_to(source, .DeadLetter, first(5), target, "parking", false)?
+        assert r.copied == [1, 2, 4, 5] && r.refused == [3] && r.stopped == "" && r.uncertain == 0
+        assert r.refusal.contains("#3") && r.refusal.contains("The queue is full.")
+        assert target.copies() == 4
+    }
+}
+
+test "a busy target is asked again, and copying stops when it stays busy" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 5 })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer target.stop()
+        let r = copy_to(source, .DeadLetter, first(5), target, "busy", false)?
+        assert r.copied == [1, 2, 3, 4, 5] && r.refused.is_empty() && r.stopped == ""
+
+        let still = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer still.stop()
+        let s = copy_to(source, .DeadLetter, first(5), still, "always-busy", false)?
+        assert s.copied == [1, 2] && s.refused.is_empty() && s.uncertain == 0
+        assert s.stopped.starts_with("the target namespace: ") && s.stopped.contains("too many requests")
+    }
+}
+
+test "a message larger than the target accepts is not copied, and the others are" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 2, body_size: 2_000 })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer target.stop()
+        let r = copy_to(source, .DeadLetter, first(2), target, "small", false)?
+        assert r.refused == [1, 2] && r.stopped == "" && r.refusal.contains("larger than")
+    }
+}
+
+test "a message that is gone or still scheduled is told apart" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ active_messages: 3, second_scheduled: true })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer target.stop()
+        let r = copy_to(source, .Active, [1, 2, 99, 3], target, "parking", false)?
+        assert r.copied == [1, 3] && r.gone == [2, 99] && r.stopped == ""
+    }
+}
+
+test "a target that does not answer stops the copy, and only the message sent is uncertain" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0, ignore_sends: true })
+        defer target.stop()
+        let r = copy_to(source, .DeadLetter, [1, 2, 3], target, "parking", false)?
+        assert r.uncertain == 1 && r.copied.is_empty() && r.refused.is_empty()
+        assert r.stopped.starts_with("the target namespace: ") && r.stopped.contains("timed out")
+    }
+}
+
+test "nothing is uncertain when the target cannot be reached or will not take the link" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+        defer source.stop()
+        let cfg = broker_config(source)
+        cfg.port = 1
+        let gone = amqp_copy_across(broker_config(source), "orders", .DeadLetter, [1], cfg, "parking", false, "", "", 1_000u32)?
+        assert gone.uncertain == 0 && gone.copied.is_empty() && gone.stopped.starts_with("the target namespace: ")
+
+        let again = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+        defer again.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer target.stop()
+        let refused = copy_to(again, .DeadLetter, [1, 2], target, "events/Subscriptions/all", false)?
+        assert refused.uncertain == 0 && refused.copied.is_empty() && refused.stopped.contains("cannot send to a subscription")
+        assert target.copies() == 0
+    }
+}
+
+test "a source that cannot be reached sends nothing" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer target.stop()
+        let cfg = broker_config(target)
+        cfg.port = 1
+        let r = amqp_copy_across(cfg, "orders", .DeadLetter, [1], broker_config(target), "parking", false, "", "", 1_000u32)?
+        assert r.stopped.starts_with("the source namespace: ") && r.copied.is_empty() && target.copies() == 0
+    }
+}
+
+test "each namespace gets its own token, and no key is told" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed, FixedToken("unused") } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 2, require_tokens: true })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0, require_tokens: true })
+        defer target.stop()
+        let from = broker_config(source)
+        from.shared_access_key_name = "Root"
+        from.shared_access_key = "source-secret"
+        let to = broker_config(target)
+        to.shared_access_key_name = "Root"
+        to.shared_access_key = "target-secret"
+        let r = live_copy_across(from, "/orders/", .DeadLetter, [1, 2], to, "/parking", false)?
+        assert r.copied == [1, 2] && r.stopped == ""
+
+        let locked = sb_testbroker.Broker.start(.{ dlq_messages: 0, require_tokens: true })
+        defer locked.stop()
+        let other = sb_testbroker.Broker.start(.{ dlq_messages: 2 })
+        defer other.stop()
+        let keyless = live_copy_across(broker_config(other), "orders", .DeadLetter, [1], broker_config(locked), "parking", false)?
+        assert keyless.stopped.contains("no token for entity") && !keyless.stopped.contains("secret") && !keyless.stopped.contains("SharedAccess")
+    }
+}
+
+test "the connection that waits is kept open" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 2, busy_peeks: 3 })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0, idle_limit: true })
+        defer target.stop()
+        let r = amqp_copy_across(broker_config(source), "orders", .DeadLetter, [1, 2], broker_config(target), "parking", false, "", "", 3_000u32)?
+        assert r.copied == [1, 2] && r.stopped == ""
+    }
+}
+
+test "copying to or from the sample data is refused, and copying nothing does not connect" {
+    provide { AmqpNative } {
+        let real = sb_core.ConnectionConfig { mode: .Emulator, endpoint_host: "127.0.0.1", port: 1u16, use_tls: false }
+        for (from, to) in [(sb_core.ConnectionConfig.demo(), real.clone()), (real.clone(), sb_core.ConnectionConfig.demo())] {
+            assert (try amqp_copy_across(from, "orders", .DeadLetter, [1], to, "orders", false, "", "", 300u32)) is .Err(_)
+        }
+        assert amqp_copy_across(real, "orders", .DeadLetter, [], real, "orders", false, "", "", 300u32)?.stopped == ""
+    }
+}
+
+test "a copy job uses both connections and reports back" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, FixedToken("unused") } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 2 })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer target.stop()
+        let batch = AcrossBatch { source: broker_config(source), entity: "orders", sub_queue: .DeadLetter, seqs: [2], target: broker_config(target), target_path: "parking", new_ids: false }
+        let .CopyAcross { report, .. } = run_live_job(.CopyAcross { batch }) else { assert false; return }
+        assert report.copied == [2] && report.stopped == "" && target.copies() == 1
+    }
+}

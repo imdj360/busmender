@@ -1,0 +1,116 @@
+namespace sb_cli
+
+fn copy_line(line: str) -> Invocation fails { UsageError } { parse_args(line.split(" "))? }
+
+priv fn refusal(line: str) -> str {
+    match try copy_line(line) {
+        .Ok(_) => ""
+        .Err(e) => e.detail
+    }
+}
+
+test "copy names the messages and both ends" {
+    let call = copy_line("copy orders --dlq --seq 3,1 --to parking --to-saved shop-test")?
+    assert call.command == .CopyAcross { entity: "orders", sub_queue: .DeadLetter, seqs: [3, 1], target: "parking", to: .Saved { name: "shop-test" }, confirmed: false }
+    let signed_in = copy_line("copy orders --seq 1 --to parking --to-namespace dev.servicebus.windows.net --yes")?
+    assert signed_in.command == .CopyAcross { entity: "orders", sub_queue: .Active, seqs: [1], target: "parking", to: .Address { text: "dev.servicebus.windows.net" }, confirmed: true }
+    assert signed_in.command.changes() && !call.command.changes()
+}
+
+test "copy needs the messages, the queue and one namespace" {
+    for (line, why) in [
+        ("copy orders --to parking --to-saved a", "--seq is missing"),
+        ("copy orders --seq 1 --to-saved a", "--to is missing"),
+        ("copy orders --seq 1 --to parking", "--to-saved or --to-namespace"),
+        ("copy orders --seq 1 --to parking --to-saved a --to-namespace dev.servicebus.windows.net", "--to-saved or --to-namespace"),
+        ("copy orders --seq 1 --to parking --to-namespace example.com", "--to-namespace"),
+        ("copy orders --seq 1 --to parking --to-saved a --demo", "sample data"),
+        ("copy orders --all --to parking --to-saved a", "--all does not apply"),
+        ("move orders --to parking --to-saved a", "--to-saved does not apply"),
+    ] {
+        assert refusal(line).contains(why)
+    }
+}
+
+test "a connection string is refused as an argument, and not repeated" {
+    let secret = "Endpoint=sb://dev.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=hush"
+    for line in [
+        "copy orders --seq 1 --to parking --to-namespace $secret",
+        "copy orders --seq 1 --to parking --to-saved=$secret",
+        "copy orders --seq 1 --to parking $secret",
+        "copy orders --seq 1 --to $secret --to-saved a",
+    ] {
+        let why = refusal(line)
+        assert why.contains("other users of this computer can see arguments") && !why.contains("hush")
+    }
+}
+
+priv fn copy_over(line: str, source: sb_testbroker.Broker, target: sb_testbroker.Broker) -> Output needs { sb_client.AmqpNative, std.sys.Clock, sb_client.AccessTokens, sb_core.ServiceBusRead } fails { sb_core.SbError, UsageError } {
+    run_copy_across(copy_line(line)?, config_of(source), config_of(target), "shop-test")?
+}
+
+test "without --yes nothing is copied" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer target.stop()
+        provide { sb_core.MemRead(sb_core.MemStore.seeded()), std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+            let out = copy_over("copy orders --dlq --seq 1,2,9 --to order-events --to-saved shop-test", source, target)?
+            assert out.text.starts_with("Would copy 2 dead letters, #1, #2, from orders to order-events in shop-test.")
+            assert out.text.contains("including any personal data")
+            assert out.text.contains("Every subscription of order-events would receive them.")
+            assert out.text.contains("Not there, or scheduled: #9.")
+            assert out.note.contains("--yes") && !out.failed && target.copies() == 0
+        }
+    }
+}
+
+test "copy sends the chosen messages to the other namespace and leaves the originals" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 120 })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer target.stop()
+        provide { sb_core.MemRead(sb_core.MemStore.seeded()), std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+            let numbers = "1"
+            for i in 2..61u64 { numbers = "$numbers,$i" }
+            let out = copy_over("copy orders --dlq --seq $numbers,500 --to payments --to-saved shop-test --yes", source, target)?
+            assert out.text == "Copied 60 of 61 dead letters from orders to payments in shop-test."
+            assert out.failed && out.note == "Not there, or scheduled: #500"
+            assert target.copies() == 60 && source.dlq_remaining() == 120 && source.dlq_locked() == 0
+            let json = copy_over("copy orders --dlq --seq 4 --to payments --to-saved shop-test --yes --json", source, target)?
+            assert json.text.contains("\"copied\": 1") && !json.failed
+        }
+    }
+}
+
+test "copy tells what was refused and why it stopped" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 4 })
+        defer source.stop()
+        let picky = sb_testbroker.Broker.start(.{ dlq_messages: 0, reject_third: true })
+        defer picky.stop()
+        provide { sb_core.MemRead(store_with(4, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+            let out = copy_over("copy orders --dlq --seq 2,3 --to orders --to-saved shop-test --yes", source, picky)?
+            assert out.text == "Copied 1 of 2 dead letters from orders to orders in shop-test." && out.failed
+            assert out.note.contains("Refused #3") && out.note.contains("The queue is full.")
+            let lost = config_of(picky)
+            lost.port = 1
+            let gone = run_copy_across(copy_line("copy orders --dlq --seq 2 --to orders --to-saved shop-test --yes")?, config_of(source), lost, "shop-test")?
+            assert gone.failed && gone.note.contains("Stopped early: the target namespace:")
+        }
+    }
+}
+
+test "copy refuses the namespace that the messages are in" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 1 })
+        defer b.stop()
+        provide { sb_core.MemRead(sb_core.MemStore.seeded()), std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+            let call = copy_line("copy orders --dlq --seq 1 --to payments --to-saved shop-test --yes")?
+            let done = try run_copy_across(call, config_of(b), config_of(b), "shop-test")
+            assert done is .Err(_) && b.copies() == 0
+        }
+    }
+}

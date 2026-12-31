@@ -1,0 +1,321 @@
+namespace sb_app
+
+const IMPORT_DIR: str = "/in"
+
+fn import_card() -> ui.Id { ui.Id.root().child("root").child("im_backdrop").child("im_card") }
+
+fn AppState.import_act(mut s: AppState, move act: ImportAct) { send_msg(mut s, .Import { act }) }
+
+/// A file of `count` messages with the IDs `msg-1` to `msg-count`.
+fn import_file(count: u64) -> str {
+    let msgs: Vec<sb_core.ServiceBusMessage> = []
+    for i in 1..count + 1 { msgs.push(sb_core.ServiceBusMessage { sequence_number: i, message_id: "msg-$i", body: "body $i" }) }
+    sb_core.messages_to_json(msgs)
+}
+
+/// Opens the dialog and reads a file that holds `text`.
+fn AppState.open_import(mut s: AppState, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(IMPORT_DIR)?
+    std.sys.Fs.write("$IMPORT_DIR/m.json", std.bytes.of_str(text))?
+    s.import_act(.Ask)
+    s.import_act(.SetPath { text: "$IMPORT_DIR/m.json" })
+    s.import_act(.Read)
+    assert s.read_import("/Users/me")
+}
+
+fn AppState.take_import(mut s: AppState) -> sb_client.ImportBatch {
+    if s.take_live_job() is .Some(.Import { batch }) { return batch.clone() }
+    assert false
+    sb_client.ImportBatch { config: s.config.clone(), target: "", drafts: [] }
+}
+
+fn AppState.answer_import(mut s: AppState, batch: sb_client.ImportBatch, move report: sb_core.SendReport) {
+    s.apply_live_result(.Import { batch: batch.clone(), report })
+}
+
+fn ids_of(batch: sb_client.ImportBatch) -> Vec<str> { batch.drafts.map { d => d.message_id.clone() } }
+
+test "the menu leads to the import, below the settings" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .OpenMenu)
+    let scene = demo_scene(s)
+    let .Some(settings) = scene.rect_of(menu_id().child("ent_settings")) else { assert false; return }
+    let .Some(item) = scene.rect_of(menu_id().child("btn_import")) else { assert false; return }
+    assert item.y >= settings.bottom()
+    click_corner(mut scene, mut s, menu_id().child("btn_import"))
+    assert s.modal == .Import && s.importing.target == "orders"
+}
+
+test "an import is blocked while read-only" {
+    let s = live_state(1u16, "orders")
+    s.read_only = true
+    s.import_act(.Ask)
+    assert s.modal == .None && s.status_is_error && s.status_text == READ_ONLY_NOTE
+}
+
+test "the dialog says what the file holds" {
+    provide { std.sys.MemFs } {
+        let s = live_state(1u16, "orders")
+        s.open_import(r#"[{"body":"x"},{"body":"l","bodyFormat":"amqp-value"},{"body":"y","properties":{"due":"d"},"propertyTypes":{"due":"other"}}]"#)?
+        assert s.import_summary() == [
+            "2 messages",
+            "1 message with an AMQP value as body cannot be rebuilt, and is skipped.",
+            "1 property of another type, such as a date, is sent as text.",
+            "The file does not say which queue or topic they came from.",
+        ]
+        let scene = demo_scene(s)
+        click_corner(mut scene, mut s, import_card().child("im_btns").child("im_go"))
+        assert s.modal == .None && s.take_import().drafts.len() == 2
+    }
+}
+
+test "a file that cannot be imported says why and sends nothing" {
+    provide { std.sys.MemFs } {
+        let s = live_state(1u16, "orders")
+        s.open_import(r#"[{"body":"x"},{"body":5,"messageId":"b"}]"#)?
+        assert s.importing.error == "message 2 (b): body must be text" && s.import_summary().is_empty()
+        s.import_act(.Confirm)
+        assert s.modal == .Import && s.pending_import is .None
+
+        for (path, why) in [("  ", "Choose a file, or type its path."), ("/in/none.json", "There is no file /in/none.json."), ("~/none.json", "There is no file /Users/me/none.json.")] {
+            s.import_act(.SetPath { text: path.clone() })
+            assert s.importing.error == ""
+            s.import_act(.Read)
+            assert s.read_import("/Users/me")
+            assert s.importing.error == why
+        }
+        assert !s.read_import("/Users/me")
+
+        std.sys.Fs.write("/in/large.json", Vec.filled(sb_core.IMPORT_MAX_BYTES + 1, 0u8))?
+        s.import_act(.SetPath { text: "/in/large.json" })
+        s.import_act(.Read)
+        assert s.read_import("/Users/me")
+        assert s.importing.error == "/in/large.json is larger than 100 MB, or is not a file."
+    }
+}
+
+test "another path has to be read before anything is sent" {
+    provide { std.sys.MemFs } {
+        let s = live_state(1u16, "orders")
+        s.open_import(import_file(2))?
+        s.import_act(.SetPath { text: "/in/other.json" })
+        s.import_act(.Confirm)
+        assert s.importing.plan is .None && s.pending_import is .None
+    }
+}
+
+test "the panel is asked for by the state, and Return reads a typed path" {
+    let s = live_state(1u16, "orders")
+    s.import_act(.Ask)
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, import_card().child("im_file").child("im_choose"))
+    assert s.importing.wants_panel
+    s.chose_import_file("/in/picked.json")
+    assert s.importing.path == "/in/picked.json" && s.importing.wants_read
+    s.importing.wants_read = false
+    press(mut demo_scene(s), mut s, .Enter, ui.Mods {})
+    assert s.importing.wants_read
+}
+
+test "messages are sent in batches of 50, and the status says how many" {
+    provide { std.sys.MemFs } {
+        let s = live_state(1u16, "orders")
+        s.open_import(import_file(120))?
+        s.import_act(.Confirm)
+        assert s.modal == .None && !s.can_write() && s.importing.running
+        let first = s.take_import()
+        assert first.target == "orders" && first.drafts.len() == 50 && first.drafts[0].message_id == "msg-1"
+        s.answer_import(first, .{ sent: 50 })
+        assert s.status_text == "Sending 120 messages to orders, 50 so far..."
+        let second = s.take_import()
+        assert second.drafts[0].message_id == "msg-51"
+        s.answer_import(second, .{ sent: 50 })
+        let third = s.take_import()
+        assert third.drafts.len() == 20
+        s.answer_import(third, .{ sent: 20 })
+        assert s.status_text == "Sent 120 messages to orders" && !s.status_is_error
+        assert s.can_write() && !s.importing.running
+        assert s.take_read().keep_status
+    }
+}
+
+test "an import can be stopped with the button in the status bar" {
+    provide { std.sys.MemFs } {
+        let s = live_state(1u16, "orders")
+        s.open_import(import_file(120))?
+        s.import_act(.Confirm)
+        let first = s.take_import()
+        let scene = demo_scene(s)
+        click_corner(mut scene, mut s, ui.Id.root().child("root").child("app_root").child("status_bar").child("st_stop_import"))
+        assert s.importing.stopping
+        s.answer_import(first, .{ sent: 50 })
+        assert s.pending_import is .None && s.can_write()
+        assert s.status_text == "Sent 50 of 120 messages to orders, then stopped" && !s.status_is_error
+
+        s.open_import(import_file(3))?
+        s.import_act(.Confirm)
+        s.import_act(.Stop)
+        assert s.pending_import is .None && s.can_write() && s.status_text == "Sent 0 of 3 messages to orders, then stopped"
+    }
+}
+
+test "what was refused or is unclear is named by its place in the file" {
+    provide { std.sys.MemFs } {
+        let s = live_state(1u16, "orders")
+        s.open_import(import_file(60))?
+        s.import_act(.Confirm)
+        s.answer_import(s.take_import(), .{ sent: 48, refused: [2, 6], refusal: "too large" })
+        s.answer_import(s.take_import(), .{ sent: 10 })
+        assert s.status_text == "Sent 58 of 60 messages to orders. Refused: messages 3, 7 of the file: too large" && s.status_is_error
+
+        s.open_import(r#"[{"body":"l","bodyFormat":"amqp-value"},{"body":"a"},{"body":"b"},{"body":"c"}]"#)?
+        s.import_act(.Confirm)
+        s.answer_import(s.take_import(), .{ sent: 1, uncertain: true, stopped: "no answer" })
+        assert s.status_text == "Sent 1 of 3 messages to orders, then stopped. Message 3 of the file may or may not have arrived: no answer"
+        assert s.status_is_error && s.can_write()
+
+        s.open_import(import_file(9))?
+        s.import_act(.Confirm)
+        s.answer_import(s.take_import(), .{ refused: [0, 1, 2, 3, 4, 5, 6, 7, 8], refusal: "full" })
+        assert s.status_text == "Sent 0 of 9 messages to orders. Refused: messages 1, 2, 3, 4, 5 and 4 more of the file: full"
+    }
+}
+
+test "new IDs are given where repeated ones may be discarded, and otherwise only when asked" {
+    provide { std.sys.MemFs } {
+        for (entity, fixed) in [("orders", false), ("dedup", true), ("unlisted", true)] {
+            let s = live_state(1u16, entity)
+            s.open_import(import_file(2))?
+            assert s.import_new_ids() == fixed
+            assert s.import_notes().any({ n => n.contains("new message ID") }) == fixed
+            s.import_act(.Confirm)
+            let ids = ids_of(s.take_import())
+            assert (ids == ["msg-1", "msg-2"]) == !fixed
+        }
+        let s = live_state(1u16, "orders")
+        s.open_import(import_file(2))?
+        let scene = demo_scene(s)
+        click_corner(mut scene, mut s, import_card().child("im_ids").child("im_tick"))
+        assert s.import_new_ids()
+        s.import_act(.Confirm)
+        let ids = ids_of(s.take_import())
+        assert ids[0].starts_with("import-") && ids[0] != ids[1]
+
+        let dedup = live_state(1u16, "dedup")
+        dedup.open_import(import_file(1))?
+        dedup.import_act(.ToggleNewIds)
+        assert dedup.import_new_ids()
+    }
+}
+
+test "a subscription's messages go to its topic, and sessions are pointed out" {
+    provide { std.sys.MemFs } {
+        let sub = live_state(1u16, BILLING_SUB)
+        sub.entities.push(sb_core.EntityInfo { kind: .Subscription, name: "billing-sub", path: BILLING_SUB, parent_topic: "order-events" })
+        sub.open_import(import_file(1))?
+        assert sub.importing.target == "order-events"
+        assert sub.import_notes().contains("Every subscription of order-events receives the messages.")
+
+        let s = live_state(1u16, "orders")
+        for e in mut s.entities { e.requires_session = true }
+        s.open_import(r#"[{"body":"a","sessionId":"s"},{"body":"b"},{"body":"c"}]"#)?
+        assert s.import_notes().contains("orders needs a session ID, and 2 messages have none. Those will be refused.")
+    }
+}
+
+test "the target stays when another queue or namespace is opened" {
+    provide { std.sys.MemFs } {
+        let s = live_state(1u16, "orders")
+        s.open_import(import_file(60))?
+        send_msg(mut s, .SelectEntity { path: "dedup" })
+        s.import_act(.Confirm)
+        let first = s.take_import()
+        assert first.target == "orders" && ids_of(first)[0] == "msg-1"
+        send_msg(mut s, .SelectEntity { path: "orders-retry" })
+        s.answer_import(first, .{ sent: 50 })
+        assert s.take_import().target == "orders"
+
+        let other = live_state(1u16, "orders")
+        other.open_import(import_file(60))?
+        other.import_act(.Confirm)
+        let batch = other.take_import()
+        send_msg(mut other, .ConnectEmulator)
+        other.answer_import(batch, .{ sent: 50 })
+        let next = other.take_import()
+        assert next.config == batch.config && next.target == "orders"
+
+        let open = live_state(1u16, "orders")
+        open.open_import(import_file(1))?
+        send_msg(mut open, .ConnectDemo)
+        open.read_only = false
+        open.import_act(.Confirm)
+        assert open.pending_import is .None && !open.importing.running && open.status_is_error
+    }
+}
+
+test "locking writes or closing its namespace stops an import" {
+    provide { std.sys.MemFs } {
+        let s = live_state(1u16, "orders")
+        s.open_import(import_file(120))?
+        s.import_act(.Confirm)
+        let first = s.take_import()
+        send_msg(mut s, .ToggleReadOnly)
+        s.answer_import(first, .{ sent: 50 })
+        assert s.pending_import is .None && !s.importing.running
+
+        let closed = live_state(1u16, "orders")
+        closed.open_import(import_file(120))?
+        closed.import_act(.Confirm)
+        let batch = closed.take_import()
+        let id = closed.namespace_id
+        send_msg(mut closed, .ConnectEmulator)
+        send_msg(mut closed, .InNamespace { id, act: .Close })
+        closed.answer_import(batch, .{ sent: 50 })
+        assert closed.pending_import is .None && !closed.importing.running
+    }
+}
+
+test "other changes wait for an import" {
+    provide { std.sys.MemFs } {
+        let s = live_state(1u16, "orders")
+        s.open_import(import_file(1))?
+        s.import_act(.Confirm)
+        send_msg(mut s, .AskMove)
+        assert s.modal == .None && s.status_text == "The previous change has not finished yet"
+        s.import_act(.Ask)
+        assert s.modal == .None
+    }
+}
+
+test "an import works with the sample data" {
+    provide { std.sys.MemFs } {
+        let s = demo_window()
+        s.read_only = false
+        send_msg(mut s, .SelectEntity { path: "inventory-sync" })
+        s.open_import(import_file(3))?
+        s.import_act(.Confirm)
+        assert s.status_text == "Sent 3 messages to inventory-sync" && !s.status_is_error
+        assert s.messages.len() == 4 && s.can_write()
+    }
+}
+
+test "the import dialog fits in the smallest window with every line and note" {
+    provide { std.sys.MemFs } {
+        let s = live_state(1u16, "dedup")
+        s.parked = [Namespace { id: 9, config: sb_core.ConnectionConfig.demo() }]
+        for e in mut s.entities { e.requires_session = true }
+        s.entities.push(sb_core.EntityInfo { kind: .Subscription, name: "billing-sub", path: BILLING_SUB, parent_topic: "order-events" })
+        s.selected_entity = BILLING_SUB
+        for e in mut s.entities { if e.path == "order-events" { e.duplicate_detection = .On } }
+        s.open_import(r#"[{"body":"l","bodyFormat":"amqp-value"},{"body":"y","scheduledForUtc":"2027-01-01T00:00:00Z","properties":{"due":"d"},"propertyTypes":{"due":"other"}}]"#)?
+        assert s.import_summary().len() == 4 && s.import_notes().len() == 4
+        s.importing.error = "message 1 (a-very-long-message-id-0123456789-0123456789): the value of a-long-property-name, five is not a number that can be sent"
+        let scene = ui.Scene.open<Msg>(1024, 960.0, 600.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+        let .Some(card) = scene.rect_of(import_card()) else { assert false; return }
+        assert card.y >= 0.0 && card.bottom() <= 600.0
+        let .Some(go) = scene.rect_of(import_card().child("im_btns").child("im_go")) else { assert false; return }
+        assert go.bottom() <= card.bottom()
+    }
+}

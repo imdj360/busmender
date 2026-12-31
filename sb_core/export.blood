@@ -38,6 +38,21 @@ fn write_fields(mut w: std.json.Writer, m: ServiceBusMessage) {
     w.begin_object()
     for p in m.props { w.field_str(p.key, p.value) }
     w.end_object()
+    let typed: Vec<MessageProp> = []
+    for p in m.props { if p.kind != .Text { typed.push(p.clone()) } }
+    if typed.is_empty() { return }
+    // Apart from the values, so that those stay simple text for whoever reads the file.
+    w.key("propertyTypes")
+    w.begin_object()
+    for p in typed {
+        w.field_str(p.key, match p.kind {
+            .Text => "text"
+            .Number => "number"
+            .Bool => "bool"
+            .Other => "other"
+        })
+    }
+    w.end_object()
 }
 
 /// File name for messages of `entity_path`, without an extension.

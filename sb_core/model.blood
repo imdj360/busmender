@@ -87,11 +87,22 @@ pub fn replay_message_id(source_path: str, msg: ServiceBusMessage, salt: u64) ->
     "replay-${std.enc.hex_str(digest[0..16])}"
 }
 
+/// The type of a property. `value` shows each of them as text.
+@derive(Copy, Eq, Hash, Show)
+pub enum ValueKind {
+    Text
+    Number
+    Bool
+    /// Such as a date or a UUID, which BusMender can show but not send.
+    Other
+}
+
 /// Key/value application property on a Service Bus message.
 @derive(Eq)
 pub struct MessageProp {
     key: str
     value: str
+    kind: ValueKind = .Text
 }
 
 /// How `ServiceBusMessage.body` represents the message body.
@@ -153,8 +164,15 @@ pub struct MessageDraft {
     body: str = ""
     /// Changes only: keep the original body instead of `body`.
     keep_body: bool = false
+    /// `body` holds Base64, and the bytes that it stands for are sent.
+    binary_body: bool = false
     /// Custom properties. A change keeps the original's others.
     props: Vec<DraftProp> = []
+}
+
+/// What a message that is sent with `d`'s body holds.
+pub fn MessageDraft.body_format(d: MessageDraft) -> BodyFormat {
+    if d.binary_body { .Binary } else { .Text }
 }
 
 /// Active backend connection mode.

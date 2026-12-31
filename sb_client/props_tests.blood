@@ -105,3 +105,16 @@ test "an edited replay changes the subject only when one was given" {
         }
     }
 }
+
+test "a peeked message tells the types of its properties" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 1 })
+        defer b.stop()
+        let want = [
+            sb_core.MessageProp { key: "tenant", value: "acme" }
+            sb_core.MessageProp { key: "isVip", value: "true", kind: .Bool }
+            sb_core.MessageProp { key: "retries", value: "7", kind: .Number }
+        ]
+        assert amqp_peek(broker_config(b), "orders", .Active, 0, 1, "", 1_000u32)?[0].props == want
+    }
+}

@@ -57,6 +57,8 @@ priv fn draw_window(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             .Rules => draw_rules_modal(s, mut v)
             .DeleteEntity => draw_delete_modal(s, mut v)
             .DeleteMessages => draw_delete_messages_modal(s, mut v)
+            .Import => draw_import_modal(s, mut v)
+            .CopyAcross => draw_copy_across_modal(s, mut v)
             .None => ()
         }
     }
@@ -103,8 +105,14 @@ priv fn draw_status_bar(s: AppState, mut v: ui.View<Msg>) needs { Look } {
         if s.moving.running {
             v.button_styled("st_stop_move", if s.moving.stopping { "Stopping…" } else { "Stop" }, small_button_style(mut v, !s.moving.stopping), .StopMove)
         }
+        if s.importing.running {
+            v.button_styled("st_stop_import", if s.importing.stopping { "Stopping…" } else { "Stop" }, small_button_style(mut v, !s.importing.stopping), .Import { act: .Stop })
+        }
         if s.chosen.running {
             v.button_styled("st_stop_delete", if s.chosen.stopping { "Stopping…" } else { "Stop" }, small_button_style(mut v, !s.chosen.stopping), .StopDeletion)
+        }
+        if s.across.running {
+            v.button_styled("st_stop_across", if s.across.stopping { "Stopping…" } else { "Stop" }, small_button_style(mut v, !s.across.stopping), .StopCopyAcross)
         }
         if s.purge.running {
             v.button_styled("st_stop_purge", if s.purge.stopping { "Stopping…" } else { "Stop" }, small_button_style(mut v, !s.purge.stopping), .StopPurge)

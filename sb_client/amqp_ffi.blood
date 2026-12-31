@@ -17,6 +17,25 @@ shareable extern service AmqpNative {
         mut out_len: u32,
         mut kept: u64,
     ) -> i32 = "sb_amqp_peek"
+    fn copy_to(
+        host: std.ffi.CStr,
+        port: u16,
+        use_tls: i32,
+        sas_token: std.ffi.CStr,
+        entity_path: std.ffi.CStr,
+        dead_letters: i32,
+        target_host: std.ffi.CStr,
+        target_port: u16,
+        target_use_tls: i32,
+        target_sas_token: std.ffi.CStr,
+        target_path: std.ffi.CStr,
+        seqs: [u64],
+        id_prefix: std.ffi.CStr,
+        timeout_ms: u32,
+        mut results: [u8],
+        mut err_buf: [u8],
+        mut err_len: u32,
+    ) -> i32 = "sb_amqp_copy_to"
     fn take_kept(kept: u64, mut out_buf: [u8]) = "sb_amqp_take_kept"
     fn send(
         host: std.ffi.CStr,
@@ -168,6 +187,19 @@ shareable extern service AmqpNative {
         mut err_buf: [u8],
         mut err_len: u32,
     ) -> i32 = "sb_amqp_move"
+    fn send_many(
+        host: std.ffi.CStr,
+        port: u16,
+        use_tls: i32,
+        sas_token: std.ffi.CStr,
+        entity_path: std.ffi.CStr,
+        messages: [u8],
+        count: u64,
+        timeout_ms: u32,
+        mut results: [u8],
+        mut err_buf: [u8],
+        mut err_len: u32,
+    ) -> i32 = "sb_amqp_send_many"
 }
 
 pub fn probe_proton() -> str needs { AmqpNative } {
@@ -246,7 +278,7 @@ pub fn amqp_send(
     let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
     let err_len: u32 = 0
     let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
-    let body_bytes = std.bytes.of_str(draft.body)
+    let body_bytes = draft_body(draft)?
     let props = std.bytes.of_str(sb_core.props_to_wire(draft.props))
 
     let rc = provide { std.mem.Arena } {
@@ -286,7 +318,7 @@ pub fn amqp_schedule(
     let err_len: u32 = 0
     let seq: u64 = 0
     let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
-    let body_bytes = std.bytes.of_str(draft.body)
+    let body_bytes = draft_body(draft)?
     let props = std.bytes.of_str(sb_core.props_to_wire(draft.props))
     let rc = provide { std.mem.Arena } {
         let c_host = cstr(cfg.endpoint_host)?
@@ -363,7 +395,7 @@ pub fn amqp_resend(
     let err_len: u32 = 0
     let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
     let keep_body: i32 = if change.keep_body { 1 } else { 0 }
-    let body_bytes = std.bytes.of_str(change.body)
+    let body_bytes = draft_body(change)?
     let props = std.bytes.of_str(sb_core.props_to_wire(change.props))
 
     let rc = provide { std.mem.Arena } {
@@ -412,7 +444,7 @@ pub fn amqp_replay_dlq(
     let has_ovr: i32 = if modified.is_some() { 1 } else { 0 }
     let d = modified ?? sb_core.MessageDraft {}
     let keep_body: i32 = if d.keep_body { 1 } else { 0 }
-    let body_bytes = std.bytes.of_str(d.body)
+    let body_bytes = draft_body(d)?
     let props = std.bytes.of_str(sb_core.props_to_wire(d.props))
 
     let rc = provide { std.mem.Arena } {
@@ -597,7 +629,16 @@ pub fn amqp_move(
     sb_core.MoveReport { moved, uncertain, stopped }
 }
 
-priv fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { sb_core.SbError } {
+/// The bytes of the body that `d` sends.
+fn draft_body(d: sb_core.MessageDraft) -> Vec<u8> fails { sb_core.SbError } {
+    let text = std.bytes.of_str(d.body)
+    if !d.binary_body { return text }
+    std.enc.base64_decode_vec(text.view_of(), .Standard) catch {
+        std.Malformed { .. } => fail sb_core.SbError.Protocol { detail: "the body is not Base64" }
+    }
+}
+
+fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { sb_core.SbError } {
     std.ffi.CStr.from_str(s) catch {
         _ => fail sb_core.SbError.Protocol { detail: "string contains embedded NUL byte" }
     }
@@ -622,7 +663,13 @@ priv fn decode_message(m: std.json.Cursor) -> sb_core.ServiceBusMessage fails { 
         let items = list
         while items.next_elem()? is .Some(p) {
             let key = p.str_or("key", "")?
-            if !key.is_empty() { props.push(sb_core.MessageProp { key, value: p.str_or("value", "")? }) }
+            let kind: sb_core.ValueKind = match p.str_or("kind", "")? {
+                "number" => .Number
+                "bool" => .Bool
+                "other" => .Other
+                _ => .Text
+            }
+            if !key.is_empty() { props.push(sb_core.MessageProp { key, value: p.str_or("value", "")?, kind }) }
         }
     }
     sb_core.ServiceBusMessage {

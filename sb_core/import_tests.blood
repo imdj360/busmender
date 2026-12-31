@@ -1,0 +1,182 @@
+namespace sb_core
+
+priv fn exported() -> Vec<ServiceBusMessage> {
+    [
+        ServiceBusMessage {
+            sequence_number: 41
+            message_id: "ord-1"
+            correlation_id: "corr-1"
+            session_id: "acct-7"
+            content_type: "text/plain"
+            subject: "Bestellung é 漢"
+            delivery_count: 10
+            enqueued_time_utc: "2026-12-30T15:48:12Z"
+            dead_letter_reason: "MaxDeliveryCountExceeded"
+            dead_letter_error_description: "gave up"
+            body: r#"{"total":249.50,"big":123456789012345678901234567890,"note":"é \"x\""}"#
+            props: [
+                .{ key: "tenant", value: "Zoë" },
+                .{ key: "retries", value: "-7", kind: .Number },
+                .{ key: "rate", value: "1.25", kind: .Number },
+                .{ key: "paid", value: "false", kind: .Bool },
+            ]
+        },
+        ServiceBusMessage { sequence_number: 42, message_id: "ord-2", content_type: "", body: "aGVsbG8=" },
+        ServiceBusMessage { sequence_number: 43, message_id: "ord-3", body: "AAH/", body_format: .Binary },
+    ]
+}
+
+priv fn refused_with(text: str) -> str {
+    try {
+        let _ = messages_from_json(text)?
+        ""
+    } catch { ImportError { detail } => detail.clone() }
+}
+
+test "what was exported comes back the same, without what the broker assigned" {
+    let plan = messages_from_json(messages_to_json(exported()))?
+    assert plan.drafts == [
+        MessageDraft {
+            message_id: "ord-1"
+            correlation_id: "corr-1"
+            session_id: "acct-7"
+            content_type: "text/plain"
+            subject: "Bestellung é 漢"
+            body: r#"{"total":249.50,"big":123456789012345678901234567890,"note":"é \"x\""}"#
+            props: [
+                .{ name: "tenant", value: "Zoë" },
+                .{ name: "retries", value: "-7", kind: .Number },
+                .{ name: "rate", value: "1.25", kind: .Number },
+                .{ name: "paid", value: "false", kind: .Bool },
+            ]
+        },
+        MessageDraft { message_id: "ord-2", content_type: "", body: "aGVsbG8=" },
+        MessageDraft { message_id: "ord-3", body: "AAH/", binary_body: true },
+    ]
+    assert plan.places == [1, 2, 3]
+    assert plan.skipped == 0 && plan.as_text == 0 && plan.scheduled == 0
+}
+
+test "one object is read like an array of one" {
+    let plan = messages_from_json(r#"{"body":"x","messageId":"a"}"#)?
+    assert plan.drafts == [MessageDraft { message_id: "a", content_type: "", body: "x" }]
+}
+
+test "a file from before property types has text properties" {
+    let plan = messages_from_json(r#"[{"body":"x","properties":{"amount":"5","paid":"true"}}]"#)?
+    assert plan.drafts[0].props == [DraftProp { name: "amount", value: "5" }, DraftProp { name: "paid", value: "true" }]
+}
+
+test "unknown fields and the dead-letter reason are not sent" {
+    let plan = messages_from_json(r#"[{"body":"x","made":"up","sequenceNumber":"not even a number","deadLetterReason":7,"properties":{"DeadLetterReason":"Boom","DeadLetterErrorDescription":"no","a":"b"}}]"#)?
+    assert plan.drafts[0] == MessageDraft { content_type: "", body: "x", props: [.{ name: "a", value: "b" }] }
+}
+
+test "a byte order mark is allowed" {
+    assert messages_from_json("\u{FEFF}[{\"body\":\"x\"}]")?.drafts.len() == 1
+}
+
+test "what cannot be rebuilt is skipped or becomes text, and is counted" {
+    let plan = messages_from_json(r#"[
+        {"body":"a list","bodyFormat":"amqp-value"},
+        {"body":"x","scheduledForUtc":"2027-01-01T00:00:00Z","properties":{"due":"2026-12-31T00:00:00Z","id":"5f","n":"1"},"propertyTypes":{"due":"other","id":"other","n":"text"}}
+    ]"#)?
+    assert plan.skipped == 1 && plan.as_text == 2 && plan.scheduled == 1
+    assert plan.places == [2]
+    assert plan.drafts[0].props.all { p => p.kind == .Text }
+}
+
+test "every kind of wrong file says why, and where" {
+    for (text, why) in [
+        ("", "The file is not JSON (line 1, column 1)."),
+        ("[{\"body\":\"x\"},\n}", "The file is not JSON (line 2, column 1)."),
+        (r#"[{"body":"x"}] []"#, "The file is not JSON (line 1, column 16)."),
+        (r#""hello""#, "The file holds no list of messages."),
+        ("[]", "The file holds no messages."),
+        (r#"[{"body":"x"},5]"#, "message 2: it is not a JSON object"),
+        (r#"[{"messageId":"a"}]"#, "message 1 (a): it has no body"),
+        (r#"[{"body":5}]"#, "message 1: body must be text"),
+        (r#"[{"body":"x","messageId":7}]"#, "message 1: messageId must be text"),
+        (r#"[{"body":"x","messageId":"a","sessionId":null}]"#, "message 1 (a): sessionId must be text"),
+        (r#"[{"body":"x","subject":"a\u0000b"}]"#, "message 1: subject has a character that cannot be sent"),
+        (r#"[{"body":"x","body":"y"}]"#, "message 1: body is given twice"),
+        (r#"[{"body":"x","bodyFormat":"xml"}]"#, "message 1: bodyFormat must be text, base64 or amqp-value"),
+        (r#"[{"body":"x"},{"body":"not base64!","bodyFormat":"base64","messageId":"b"}]"#, "message 2 (b): the body is not Base64"),
+        (r#"[{"body":"x","properties":[]}]"#, "message 1: properties must be a JSON object"),
+        (r#"[{"body":"x","properties":{"n":5}}]"#, "message 1: the property n must be text"),
+        (r#"[{"body":"x","properties":{"a":"1","a":"2"}}]"#, "message 1: a is given twice"),
+        (r#"[{"body":"x","properties":{"":"1"}}]"#, "message 1: a property has no name"),
+        (r#"[{"body":"x","properties":{"n":"five"},"propertyTypes":{"n":"number"}}]"#, "message 1: the value of n, five is not a number that can be sent"),
+        (r#"[{"body":"x","properties":{"b":"yes"},"propertyTypes":{"b":"bool"}}]"#, "message 1: b must be true or false"),
+        (r#"[{"body":"x","properties":{"n":"1"},"propertyTypes":{"n":"int"}}]"#, "message 1: the type of n must be text, number, bool or other"),
+        (r#"[{"body":"x","propertyTypes":{"n":"number"}}]"#, "message 1: propertyTypes names n, which is not a property"),
+    ] {
+        assert refused_with(text) == why
+    }
+}
+
+test "a file with too many messages or bytes is refused" {
+    let one = r#"{"body":""}"#
+    let list = std.bytes.Bytes.new()
+    list.push_str("[")
+    for _ in 0..IMPORT_MAX_MESSAGES {
+        list.push_str(one)
+        list.push_str(",")
+    }
+    let most = list.to_str()?
+    assert messages_from_json("${most[0..most.len() - 1]}]")?.drafts.len() == IMPORT_MAX_MESSAGES
+    assert refused_with("$most$one]") == "The file holds more than 10,000 messages."
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/in")?
+        let large = Vec.filled(IMPORT_MAX_BYTES + 1, 0u8)
+        std.sys.Fs.write("/in/large.json", large)?
+        let why = try {
+            let _ = read_import_file("/in/large.json")?
+            ""
+        } catch { ImportError { detail } => detail.clone() }
+        assert why == "/in/large.json is larger than 100 MB, or is not a file."
+    }
+}
+
+test "a file that cannot be read says why" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.Fs.write("/in/ok.json", std.bytes.of_str("[é]"))?
+        std.sys.Fs.write("/in/bytes.json", [0xFFu8, 0xFE])?
+        assert read_import_file("/in/ok.json")? == "[é]"
+        for (path, why) in [("/in/none.json", "There is no file /in/none.json."), ("/in/bytes.json", "/in/bytes.json is not UTF-8 text.")] {
+            let got = try {
+                let _ = read_import_file(path)?
+                ""
+            } catch { ImportError { detail } => detail.clone() }
+            assert got == why
+        }
+    }
+}
+
+test "new IDs differ from each other and from those of another import" {
+    let text = r#"[{"body":"x","messageId":"a"},{"body":"y"}]"#
+    let first = messages_from_json(text)?
+    first.give_new_ids("orders 1")
+    let again = messages_from_json(text)?
+    again.give_new_ids("orders 2")
+    assert first.drafts[0].message_id.starts_with("import-") && first.drafts[1].message_id.starts_with("import-")
+    assert first.drafts[0].message_id != first.drafts[1].message_id
+    assert first.drafts[0].message_id != again.drafts[0].message_id
+}
+
+test "the demo sends many, with binary bodies, and refuses one without its session" {
+    let store = MemStore.seeded()
+    let report = store.send_many("inventory-sync", messages_from_json(messages_to_json(exported()))?.drafts)
+    assert report.sent == 3 && report.refused.is_empty() && report.stopped == "" && !report.uncertain
+    let got = store.peek("inventory-sync", .Active, 2202, 10)?
+    assert got.len() == 3 && got[0].subject == "Bestellung é 漢" && got[0].dead_letter_reason == ""
+    assert got[2].body_format == .Binary && got[2].body == "AAH/"
+
+    let sessions = store.send_many("payments", [.{ body: "a", session_id: "s" }, .{ body: "b" }, .{ body: "c", session_id: "s" }])
+    assert sessions.sent == 2 && sessions.refused == [1] && sessions.refusal == "payments needs a session ID"
+
+    let nowhere = store.send_many("nope", [.{ body: "a" }])
+    assert nowhere.sent == 0 && nowhere.refused.is_empty() && nowhere.stopped == "there is no entity 'nope'"
+}

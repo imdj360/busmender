@@ -1,0 +1,26 @@
+namespace sb_core
+
+/// How copying messages to another namespace went. Those it does not name were not tried.
+@derive(std.Default)
+pub struct CopyAcrossReport {
+    copied: Vec<u64> = []
+    /// No longer in the source, or still waiting for their time.
+    gone: Vec<u64> = []
+    /// Not taken by the target.
+    refused: Vec<u64> = []
+    /// Why the first of `refused` was refused.
+    refusal: str = ""
+    /// The message whose copy may or may not have arrived, or 0.
+    uncertain: u64 = 0
+    /// Why it ended early; empty when every message was tried.
+    stopped: str = ""
+}
+
+/// Start of the message IDs that copies of `sub_queue` of `entity` of `source` get in another
+/// namespace. The same for a second try, for the reason that `replay_message_id` gives.
+pub fn copy_id_prefix(source: ConnectionConfig, entity: str, sub_queue: SubQueue) -> str {
+    let input = std.bytes.of_str("${source.display_target()}\n$entity\n${sub_queue.label()}")
+    let key = std.bytes.of_str("copy-message-id")
+    let digest = std.crypto.hmac_sha256(key.view_of(), input.view_of())
+    "copy-${std.enc.hex_str(digest[0..8])}"
+}

@@ -91,6 +91,19 @@ pub struct MoveBatch {
     new_ids: bool
 }
 
+/// Copies the messages with these sequence numbers to `target_path` of the namespace of `target`.
+@derive(Eq)
+pub struct AcrossBatch {
+    source: sb_core.ConnectionConfig
+    entity: str
+    sub_queue: sb_core.SubQueue
+    seqs: Vec<u64>
+    target: sb_core.ConnectionConfig
+    target_path: str
+    /// The copies get new message IDs.
+    new_ids: bool
+}
+
 /// Which entity to read the settings or filters of. `id` tells the answers apart.
 pub struct SettingsRequest {
     id: u64
@@ -133,8 +146,10 @@ pub struct EntityChange {
 }
 
 pub enum LiveJob {
+    CopyAcross { batch: AcrossBatch }
     Delete { batch: DeleteBatch }
     FollowCopies { request: CopyCheck }
+    Import { batch: ImportBatch }
     Manage { change: EntityChange }
     Move { batch: MoveBatch }
     Purge { batch: PurgeBatch }
@@ -148,8 +163,10 @@ pub enum LiveJob {
 }
 
 pub enum LiveResult {
+    CopyAcross { batch: AcrossBatch, report: sb_core.CopyAcrossReport }
     Delete { batch: DeleteBatch, report: sb_core.DeleteReport }
     FollowCopies { request: CopyCheck, report: sb_core.CopyReport, error: str }
+    Import { batch: ImportBatch, report: sb_core.SendReport }
     /// `error` is empty when the change succeeded.
     Manage { change: EntityChange, error: str }
     Move { batch: MoveBatch, report: sb_core.MoveReport }
@@ -226,6 +243,20 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
                 }
                 .Move { batch: batch.clone(), report }
             }
+        }
+        .Import { batch } => {
+            provide { BrokerWrite(batch.config.clone()) } {
+                let report = sb_core.ServiceBusWrite.send_many(batch.target, batch.drafts) catch {
+                    e => sb_core.SendReport { stopped: sb_core.error_text(e) }
+                }
+                .Import { batch: batch.clone(), report }
+            }
+        }
+        .CopyAcross { batch } => {
+            let report = live_copy_across(batch.source, batch.entity, batch.sub_queue, batch.seqs, batch.target, batch.target_path, batch.new_ids) catch {
+                e => sb_core.CopyAcrossReport { stopped: sb_core.error_text(e) }
+            }
+            .CopyAcross { batch: batch.clone(), report }
         }
         .Delete { batch } => {
             provide { BrokerWrite(batch.config.clone()) } {
