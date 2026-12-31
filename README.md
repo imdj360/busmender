@@ -14,7 +14,18 @@ If you need a Service Bus tool for daily work, good ones already exist: [Service
 
 ## Download
 
-Get version 0.5.0 from the [release page](https://github.com/imdj360/busmender/releases/tag/v0.5.0), which also lists the checksums:
+With [Homebrew](https://brew.sh), on a Mac or on Linux:
+
+```sh
+brew tap imdj360/busmender https://github.com/imdj360/busmender
+brew install imdj360/busmender/busmender
+```
+
+That installs the `busmender` command line, and on a Mac also the window. Open it with `open "$(brew --prefix)/opt/busmender/BusMender.app"`.
+
+Both this and the files below are version 0.5.0. This page describes the source code, which can already do more: compare two namespaces, show compressed bodies unpacked, leave properties or the subject out of a copy, `create` without `--like`, and four of the tools for AI assistants. [Build it](#build-it) to use those.
+
+Or get version 0.5.0 from the [release page](https://github.com/imdj360/busmender/releases/tag/v0.5.0), which also lists the checksums:
 
 - **Mac** (Apple Silicon, macOS 15 or later): [BusMender-0.5.0-macos-arm64.zip](https://github.com/imdj360/busmender/releases/download/v0.5.0/BusMender-0.5.0-macos-arm64.zip), about 7 MB. Unzip it and move BusMender to Applications. The command line is inside, at `BusMender.app/Contents/MacOS/busmender`.
 - **Linux** (Debian 12, Ubuntu 24.04, Fedora 41, openSUSE Leap 15.6 or newer): the `busmender` command line for [Intel and AMD](https://github.com/imdj360/busmender/releases/download/v0.5.0/busmender-0.5.0-linux-amd64.tar.gz) or [ARM](https://github.com/imdj360/busmender/releases/download/v0.5.0/busmender-0.5.0-linux-arm64.tar.gz). Unpack it and run `./busmender/busmender list --demo`. It needs the `ca-certificates` package to connect to Azure. There is no window yet, and connections cannot be saved.
@@ -307,6 +318,7 @@ sb_cli/          The busmender command line
 sb_testbroker/   A small AMQP broker in C, used only by tests
 sb_e2e/          Tests that run the app's logic against that broker
 packaging/       Builds the downloads for Mac and Linux
+Formula/         Installs those downloads with Homebrew
 emulator/        Docker setup for Microsoft's emulator
 bench/           Compares the speed with Dispatched
 docs/            The guide and its pictures
