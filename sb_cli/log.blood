@@ -51,6 +51,9 @@ fn wanted(command: Command) -> Option<Wanted> {
         .CancelAll { entity, .. } => .Some(Wanted { change: "cancel", entity: entity.clone() })
         .ChangeSettings { entity, .. } => .Some(Wanted { change: "update", entity: entity.clone() })
         .Create { path, .. } => .Some(Wanted { change: "create", entity: path.clone() })
+        .AddPolicy { entity, name, .. } => .Some(Wanted { change: "add policy", entity: entity.clone(), target: name.clone() })
+        .DeletePolicy { entity, name, .. } => .Some(Wanted { change: "delete policy", entity: entity.clone(), target: name.clone() })
+        .RenewPolicy { entity, name, .. } => .Some(Wanted { change: "renew policy", entity: entity.clone(), target: name.clone() })
         _ => .None
     }
 }

@@ -1,0 +1,146 @@
+namespace sb_app
+
+/// Reads of messages to try a filter on. Apart from the other reads, so that a try, which opens
+/// several lists, never holds up opening a queue.
+const MAX_TRIES: u32 = 1
+/// Width of each of the two lists of examples.
+const EXAMPLES_W: f32 = 294.0
+
+@derive(Copy)
+pub enum TryFilterAct {
+    Run
+}
+
+/// Trying the filter of the form on messages that are there now.
+@derive(std.Default)
+pub struct FilterTry {
+    /// Tells the answer for this dialog from late ones for earlier dialogs.
+    id: u64 = 0
+    loading: bool = false
+    /// The filter was not edited since the user asked, so the answer can be judged.
+    wanted: bool = false
+    /// The messages that were read, kept for the next try.
+    sample: Option<sb_core.FilterSample> = .None
+    result: Option<sb_core.FilterTrial> = .None
+    error: str = ""
+}
+
+/// Forgets what was said about a filter that is not the typed one any more.
+fn AppState.clear_trial(mut s: AppState) {
+    s.rules.trial.wanted = false
+    s.rules.trial.result = .None
+    s.rules.trial.error = ""
+}
+
+/// The filter of the form. One that cannot be typed again is tried as it is.
+fn RuleForm.ready(f: RuleForm) -> sb_core.ReadyFilter fails { sb_core.SbError } {
+    if !f.fixed.is_empty() && f.before is .Some(before) { return before.filter.ready()? }
+    let filter = if f.uses_match {
+        sb_core.RuleFilter.Match { conditions: sb_core.parse_match(f.filter)? }
+    } else {
+        sb_core.RuleFilter.Sql { expression: f.filter.trim() }
+    }
+    filter.ready()?
+}
+
+fn AppState.on_try_filter(mut s: AppState, move act: TryFilterAct) {
+    match move act {
+        .Run => { s.try_filter() }
+    }
+}
+
+priv fn AppState.try_filter(mut s: AppState) {
+    let .Some(form) = s.rules.form.clone() else { return }
+    s.clear_trial()
+    try { let _ = form.ready()? } catch {
+        e => {
+            s.rules.trial.error = sb_core.error_text(e)
+            return
+        }
+    }
+    s.rules.trial.wanted = true
+    // No messages at all may be a matter of timing, so they are read again.
+    if s.rules.trial.sample is .Some(sample) && !sample.messages.is_empty() {
+        s.judge_filter()
+        return
+    }
+    if s.config.mode == .Demo {
+        provide { sb_core.MemRead(s.mem_store.clone()) } {
+            try {
+                s.rules.trial.sample = .Some(sb_core.sample_for_filter(s.rules.path, sb_core.TRY_REACH)?)
+                s.judge_filter()
+            } catch { e => { s.rules.trial.error = sb_core.error_text(e) } }
+        }
+        return
+    }
+    if s.rules.trial.loading { return }
+    s.last_try_id += 1
+    s.rules.trial.id = s.last_try_id
+    s.rules.trial.loading = true
+    s.pending_try = .Some(sb_client.SettingsRequest { id: s.last_try_id, config: s.config.clone(), path: s.rules.path.clone() })
+}
+
+priv fn AppState.judge_filter(mut s: AppState) {
+    let .Some(form) = s.rules.form.clone() else { return }
+    let .Some(sample) = s.rules.trial.sample.clone() else { return }
+    if !s.rules.trial.wanted { return }
+    try { s.rules.trial.result = .Some(sb_core.try_filter(form.ready()?, sample.messages)) } catch {
+        e => { s.rules.trial.error = sb_core.error_text(e) }
+    }
+}
+
+fn AppState.take_try_job(mut s: AppState) -> Option<sb_client.LiveJob> {
+    if s.tries_running >= MAX_TRIES { return .None }
+    let .Some(r) = s.pending_try.clone() else { return .None }
+    s.pending_try = .None
+    s.tries_running += 1
+    .Some(.TryFilter { request: r.clone() })
+}
+
+fn AppState.apply_try_filter(mut s: AppState, r: sb_client.SettingsRequest, sample: sb_core.FilterSample, error: str) {
+    s.tries_running -= 1
+    if s.modal != .Rules || !s.rules.trial.loading || s.rules.trial.id != r.id || s.rules.path != r.path || r.config != s.config { return }
+    s.rules.trial.loading = false
+    if !error.is_empty() {
+        s.rules.trial.error = "Could not read the messages: $error"
+        return
+    }
+    s.rules.trial.sample = .Some(sample.clone())
+    s.judge_filter()
+}
+
+fn draw_try_outcome(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let t = s.rules.trial
+    if !t.loading && t.result is .None && t.error.is_empty() { return }
+    let note_st = text_style(mut v, col_text_muted(), font_regular(12.0))
+    v.col("rf_outcome", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        if t.loading { v.text("rf_reading", "Reading the messages...", note_st) }
+        if !t.error.is_empty() { v.text_box("rf_try_error", t.error, .Fill, .Hug, text_style(mut v, col_red(), font_regular(12.0))) }
+        let .Some(trial) = t.result else { return }
+        v.text("rf_headline", trial.headline(), text_style(mut v, col_text(), font_semibold(12.5)))
+        if trial.total > 0 {
+            v.row("rf_sides", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                draw_examples(mut v, "rf_yes", "Matching", trial.matching)
+                draw_examples(mut v, "rf_no", "Not matching", trial.others)
+            }
+        }
+        let cannot = trial.cannot_line()
+        if !cannot.is_empty() { v.text_box("rf_cannot", cannot, .Fill, .Hug, text_style(mut v, col_alert(), font_regular(12.0))) }
+        if t.sample is .Some(sample) && !sample.unread.is_empty() {
+            v.text("rf_unread", fit_text(mut v, sample.unread_line(), font_regular(12.0), 600.0), note_st)
+        }
+        if trial.total > 0 { v.text_box("rf_here", sb_core.TRIED_HERE, .Fill, .Hug, note_st) }
+    }
+}
+
+priv fn draw_examples(mut v: ui.View<Msg>, key: str, title: str, messages: Vec<sb_core.ServiceBusMessage>) needs { Look } {
+    v.col(key, ui.Box { w: ui.Sizing.fixed(EXAMPLES_W), h: .Hug, gap: 2.0 }) { mut v =>
+        if messages.is_empty() { return }
+        v.text("title", title, text_style(mut v, col_text_secondary(), font_medium(11.5)))
+        for i in 0..messages.len() {
+            v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.text("m", fit_text(mut v, sb_core.message_preview(sb_core.example_text(messages[i]), 80), font_mono(11.0), EXAMPLES_W), text_style(mut v, col_text(), font_mono(11.0)))
+            }
+        }
+    }
+}

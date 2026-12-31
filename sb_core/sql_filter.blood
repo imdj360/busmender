@@ -1,0 +1,805 @@
+namespace sb_core
+
+/// Whether a filter lets a message through, as far as BusMender can tell.
+@derive(Eq, Show)
+pub enum FilterAnswer {
+    Matches
+    DoesNot
+    CannotTell { reason: str }
+}
+
+/// Why a text is not a filter that BusMender can try, and the character where that shows.
+pub struct FilterProblem {
+    column: u64
+    detail: str
+}
+
+@derive(Copy, Eq)
+enum Calc { Add, Subtract, Multiply, Divide, Remainder }
+
+@derive(Copy, Eq)
+enum SqlComparison { Equal, NotEqual, Greater, AtLeast, Less, AtMost }
+
+enum SqlOp {
+    Or
+    And
+    Not
+    Compare { how: SqlComparison }
+    Like { escape: Option<u32> }
+    In { items: Vec<u64> }
+    IsNull
+    Exists
+    Math { how: Calc }
+    Negate
+    TextValue { text: str }
+    Whole { number: i64 }
+    Real { number: f64 }
+    Truth { value: bool }
+    NullValue
+    Property { system: bool, name: str }
+}
+
+/// One step of a filter. `left` and `right` are places of earlier steps.
+struct SqlNode {
+    op: SqlOp
+    left: u64 = 0
+    right: u64 = 0
+}
+
+/// The steps of a filter, each after the ones it uses, so that testing needs no recursion.
+pub struct SqlFilter {
+    nodes: Vec<SqlNode> = []
+}
+
+/// What a step makes of one message.
+enum SqlValue {
+    Text { text: str }
+    Whole { number: i64 }
+    Real { number: f64 }
+    Truth { value: bool }
+    /// SQL's unknown: a property that is not there, or two things that cannot be compared.
+    Unknown
+    /// There, but BusMender cannot read it.
+    Opaque { reason: str, may_be_null: bool }
+    CannotTell { reason: str }
+}
+
+@derive(Copy, Eq)
+enum TokenKind { Word, Quoted, Text, Number, Symbol, End }
+
+struct SqlToken {
+    kind: TokenKind
+    text: str
+    column: u64
+}
+
+/// The most brackets, NOTs and signs inside one another.
+const MAX_NESTING: u64 = 100
+/// Larger than any filter Azure stores, which is 1024 characters.
+const MAX_FILTER_BYTES: u64 = 200000
+/// Above this, whole number arithmetic could overflow.
+const MAX_EXACT: f64 = 4.0e18
+const KEYWORDS: [str; 10] = ["and", "or", "not", "like", "escape", "in", "is", "null", "exists", "true"]
+
+priv fn is_keyword(word: str) -> bool {
+    for k in KEYWORDS { if word == k { return true } }
+    false
+}
+
+struct SqlParser {
+    tokens: Vec<SqlToken>
+    at: u64 = 0
+    nodes: Vec<SqlNode> = []
+}
+
+pub fn parse_sql_filter(text: str) -> SqlFilter fails { FilterProblem } {
+    if text.len() > MAX_FILTER_BYTES { fail FilterProblem { column: 1, detail: "the filter is too long" } }
+    let p = SqlParser { tokens: sql_tokens(text)? }
+    if p.tokens[0].kind == .End { fail FilterProblem { column: 1, detail: "the filter is empty" } }
+    let root = p.any_of(0)?
+    if p.tokens[p.at].kind != .End { fail p.problem("'${p.tokens[p.at].text}' was not expected here") }
+    p.need_condition(root, p.tokens[p.at].column)?
+    SqlFilter { nodes: std.mem.take(mut p.nodes) }
+}
+
+fn sql_tokens(text: str) -> Vec<SqlToken> fails { FilterProblem } {
+    let out: Vec<SqlToken> = []
+    let at: u64 = 0
+    let column: u64 = 1
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        let b = text.byte(at)
+        let from = at
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            at += 1
+        } else if b == '\'' || b == '"' || b == '[' {
+            let close: u8 = if b == '[' { ']' } else { b }
+            let inside = ""
+            at += 1
+            let part = at
+            while true {
+                if at >= text.len() { fail FilterProblem { column, detail: "the closing quote or bracket is missing" } }
+                if text.byte(at) != close {
+                    at += std.text.decode_char(text, at).len
+                    continue
+                }
+                let piece: view str = text[part..at]
+                inside.push(piece.to_owned())
+                // Twice stands for itself.
+                if at + 1 < text.len() && text.byte(at + 1) == close {
+                    part = at + 1
+                    at += 2
+                    continue
+                }
+                at += 1
+                break
+            }
+            out.push(SqlToken { kind: if b == '\'' { .Text } else { .Quoted }, text: inside, column })
+        } else if std.text.is_ascii_digit(b) {
+            while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+            if at + 1 < text.len() && text.byte(at) == '.' && std.text.is_ascii_digit(text.byte(at + 1)) {
+                at += 1
+                while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+            }
+            if at < text.len() && (text.byte(at) == 'e' || text.byte(at) == 'E') {
+                let digits = at + 1
+                if digits < text.len() && (text.byte(digits) == '+' || text.byte(digits) == '-') { digits += 1 }
+                if digits < text.len() && std.text.is_ascii_digit(text.byte(digits)) {
+                    at = digits
+                    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+                }
+            }
+            if at < text.len() && starts_word(text, at) { fail FilterProblem { column, detail: "a number cannot run into a word" } }
+            let number: view str = text[from..at]
+            out.push(SqlToken { kind: .Number, text: number.to_owned(), column })
+        } else if starts_word(text, at) {
+            while at < text.len() && (starts_word(text, at) || std.text.is_ascii_digit(text.byte(at)) || text.byte(at) == '_') {
+                at += std.text.decode_char(text, at).len
+            }
+            let word: view str = text[from..at]
+            out.push(SqlToken { kind: .Word, text: word.to_owned(), column })
+        } else if b == '@' {
+            fail FilterProblem { column, detail: "BusMender cannot try parameters such as @name" }
+        } else {
+            let two: u8 = if at + 1 < text.len() { text.byte(at + 1) } else { 0 }
+            let long = (b == '<' && (two == '>' || two == '=')) || ((b == '>' || b == '!') && two == '=')
+            if !long && !"=<>(),+-*/%.".contains(symbol_text(b)) {
+                let bad: view str = text[at..at + next.len]
+                fail FilterProblem { column, detail: "'${bad.to_owned()}' is not part of a filter" }
+            }
+            at += if long { 2 } else { 1 }
+            let symbol: view str = text[from..at]
+            out.push(SqlToken { kind: .Symbol, text: symbol.to_owned(), column })
+        }
+        // Columns count characters, not bytes.
+        for i in from..at { if text.byte(i) < 0x80 || text.byte(i) >= 0xC0 { column += 1 } }
+    }
+    out.push(SqlToken { kind: .End, text: "the end", column })
+    out
+}
+
+/// A one-character string for an ASCII symbol, and one that no symbol list holds otherwise.
+priv fn symbol_text(b: u8) -> str {
+    if b >= 0x21 && b < 0x7F {
+        let out = ""
+        out.push_byte(b)
+        return out
+    }
+    "none"
+}
+
+priv fn starts_word(text: str, at: u64) -> bool {
+    let b = text.byte(at)
+    if b < 128 { return std.text.is_ascii_alnum(b) && !std.text.is_ascii_digit(b) }
+    std.text.is_alphabetic(std.text.decode_char(text, at).c)
+}
+
+fn SqlParser.problem(p: SqlParser, detail: str) -> FilterProblem {
+    FilterProblem { column: p.tokens[p.at].column, detail: detail.clone() }
+}
+
+/// Takes the next token when it is this symbol.
+fn SqlParser.symbol(mut p: SqlParser, symbol: str) -> bool {
+    if p.tokens[p.at].kind != .Symbol || p.tokens[p.at].text != symbol { return false }
+    p.at += 1
+    true
+}
+
+/// Whether the token at `at` is this keyword, which is written in lower case.
+fn SqlParser.is_word(p: SqlParser, at: u64, word: str) -> bool {
+    at < p.tokens.len() && p.tokens[at].kind == .Word && std.text.eq_ignore_ascii_case(p.tokens[at].text, word)
+}
+
+fn SqlParser.word(mut p: SqlParser, word: str) -> bool {
+    if !p.is_word(p.at, word) { return false }
+    p.at += 1
+    true
+}
+
+fn SqlParser.expect_symbol(mut p: SqlParser, symbol: str) fails { FilterProblem } {
+    if !p.symbol(symbol) { fail p.problem("'$symbol' is missing before '${p.tokens[p.at].text}'") }
+}
+
+fn SqlParser.add(mut p: SqlParser, move op: SqlOp, left: u64, right: u64) -> u64 {
+    p.nodes.push(SqlNode { op, left, right })
+    p.nodes.len() - 1
+}
+
+/// Whether the step is true or false, rather than a value.
+fn SqlParser.is_condition(p: SqlParser, at: u64) -> bool {
+    match p.nodes[at].op {
+        .Or | .And | .Not | .Compare { .. } | .Like { .. } | .In { .. } | .IsNull | .Exists => true
+        _ => false
+    }
+}
+
+fn SqlParser.need_condition(p: SqlParser, at: u64, column: u64) fails { FilterProblem } {
+    if !p.is_condition(at) { fail FilterProblem { column, detail: "a comparison is missing, such as = 'x'" } }
+}
+
+fn SqlParser.need_value(p: SqlParser, at: u64, column: u64) fails { FilterProblem } {
+    if p.is_condition(at) { fail FilterProblem { column, detail: "a value was expected here, not a comparison" } }
+}
+
+fn SqlParser.any_of(mut p: SqlParser, depth: u64) -> u64 fails { FilterProblem } {
+    let column = p.tokens[p.at].column
+    let left = p.all_of(depth)?
+    while p.is_word(p.at, "or") {
+        p.need_condition(left, column)?
+        p.at += 1
+        let at = p.tokens[p.at].column
+        let right = p.all_of(depth)?
+        p.need_condition(right, at)?
+        left = p.add(.Or, left, right)
+    }
+    left
+}
+
+fn SqlParser.all_of(mut p: SqlParser, depth: u64) -> u64 fails { FilterProblem } {
+    let column = p.tokens[p.at].column
+    let left = p.negation(depth)?
+    while p.is_word(p.at, "and") {
+        p.need_condition(left, column)?
+        p.at += 1
+        let at = p.tokens[p.at].column
+        let right = p.negation(depth)?
+        p.need_condition(right, at)?
+        left = p.add(.And, left, right)
+    }
+    left
+}
+
+fn SqlParser.deeper(p: SqlParser, depth: u64) -> u64 fails { FilterProblem } {
+    if depth >= MAX_NESTING { fail p.problem("the filter is nested too deeply") }
+    depth + 1
+}
+
+fn SqlParser.negation(mut p: SqlParser, depth: u64) -> u64 fails { FilterProblem } {
+    if !p.is_word(p.at, "not") { return p.comparison(depth)? }
+    let inner = p.deeper(depth)?
+    p.at += 1
+    let column = p.tokens[p.at].column
+    let of = p.negation(inner)?
+    p.need_condition(of, column)?
+    p.add(.Not, of, 0)
+}
+
+fn SqlParser.comparison(mut p: SqlParser, depth: u64) -> u64 fails { FilterProblem } {
+    let column = p.tokens[p.at].column
+    let left = p.sum(depth)?
+    let how: Option<SqlComparison> = .None
+    if p.tokens[p.at].kind == .Symbol {
+        how = match p.tokens[p.at].text {
+            "=" => .Some(.Equal)
+            "<>" | "!=" => .Some(.NotEqual)
+            ">" => .Some(.Greater)
+            ">=" => .Some(.AtLeast)
+            "<" => .Some(.Less)
+            "<=" => .Some(.AtMost)
+            _ => .None
+        }
+    }
+    if how is .Some(found) {
+        p.need_value(left, column)?
+        p.at += 1
+        let at = p.tokens[p.at].column
+        let right = p.sum(depth)?
+        p.need_value(right, at)?
+        return p.add(.Compare { how: found }, left, right)
+    }
+    if p.is_word(p.at, "is") {
+        if !(p.nodes[left].op is .Property { .. }) { fail p.problem("IS NULL goes after a property") }
+        p.at += 1
+        let negated = p.word("not")
+        if !p.word("null") { fail p.problem("NULL is missing after IS") }
+        let found = p.add(.IsNull, left, 0)
+        return if negated { p.add(.Not, found, 0) } else { found }
+    }
+    let negated = p.is_word(p.at, "not") && (p.is_word(p.at + 1, "like") || p.is_word(p.at + 1, "in"))
+    if negated { p.at += 1 }
+    let step: u64 = left
+    if p.is_word(p.at, "like") {
+        p.need_value(left, column)?
+        p.at += 1
+        let at = p.tokens[p.at].column
+        let pattern = p.sum(depth)?
+        p.need_value(pattern, at)?
+        let escape: Option<u32> = .None
+        if p.word("escape") {
+            let token_text = p.tokens[p.at].text.clone()
+            if p.tokens[p.at].kind != .Text || token_text.is_empty() || std.text.decode_char(token_text, 0).len != token_text.len() {
+                fail p.problem("ESCAPE takes one character in quotes")
+            }
+            let c: u32 = std.text.decode_char(token_text, 0).c
+            escape = .Some(c)
+            p.at += 1
+        }
+        step = p.add(.Like { escape }, left, pattern)
+    } else if p.is_word(p.at, "in") {
+        p.need_value(left, column)?
+        p.at += 1
+        p.expect_symbol("(")?
+        let inner = p.deeper(depth)?
+        let items: Vec<u64> = []
+        while true {
+            let at = p.tokens[p.at].column
+            let item = p.sum(inner)?
+            p.need_value(item, at)?
+            items.push(item)
+            if !p.symbol(",") { break }
+        }
+        p.expect_symbol(")")?
+        step = p.add(.In { items }, left, 0)
+    } else {
+        return left
+    }
+    if negated { p.add(.Not, step, 0) } else { step }
+}
+
+fn SqlParser.sum(mut p: SqlParser, depth: u64) -> u64 fails { FilterProblem } {
+    let column = p.tokens[p.at].column
+    let left = p.product(depth)?
+    while true {
+        let how: Calc = if p.symbol("+") { .Add } else if p.symbol("-") { .Subtract } else { break }
+        p.need_value(left, column)?
+        let at = p.tokens[p.at].column
+        let right = p.product(depth)?
+        p.need_value(right, at)?
+        left = p.add(.Math { how }, left, right)
+    }
+    left
+}
+
+fn SqlParser.product(mut p: SqlParser, depth: u64) -> u64 fails { FilterProblem } {
+    let column = p.tokens[p.at].column
+    let left = p.signed(depth)?
+    while true {
+        let how: Calc = if p.symbol("*") { .Multiply } else if p.symbol("/") { .Divide } else if p.symbol("%") { .Remainder } else { break }
+        p.need_value(left, column)?
+        let at = p.tokens[p.at].column
+        let right = p.signed(depth)?
+        p.need_value(right, at)?
+        left = p.add(.Math { how }, left, right)
+    }
+    left
+}
+
+fn SqlParser.signed(mut p: SqlParser, depth: u64) -> u64 fails { FilterProblem } {
+    let negate = p.symbol("-")
+    if !negate && !p.symbol("+") { return p.primary(depth)? }
+    let inner = p.deeper(depth)?
+    let column = p.tokens[p.at].column
+    let of = p.signed(inner)?
+    p.need_value(of, column)?
+    if negate { p.add(.Negate, of, 0) } else { of }
+}
+
+fn SqlParser.primary(mut p: SqlParser, depth: u64) -> u64 fails { FilterProblem } {
+    if p.tokens[p.at].kind == .Symbol && p.tokens[p.at].text == "(" {
+        let inner = p.deeper(depth)?
+        p.at += 1
+        let of = p.any_of(inner)?
+        p.expect_symbol(")")?
+        return of
+    }
+    let kind = p.tokens[p.at].kind
+    let text = p.tokens[p.at].text.clone()
+    match kind {
+        .Text => {
+            p.at += 1
+            p.add(.TextValue { text }, 0, 0)
+        }
+        .Number => {
+            let op = p.number(text)?
+            p.at += 1
+            p.add(op, 0, 0)
+        }
+        .Quoted => p.property()?
+        .Word => {
+            let lower = std.text.ascii_lower_str(text)
+            if lower == "true" || lower == "false" || lower == "null" {
+                p.at += 1
+                return p.add(if lower == "null" { .NullValue } else { .Truth { value: lower == "true" } }, 0, 0)
+            }
+            let call = p.tokens[p.at + 1].kind == .Symbol && p.tokens[p.at + 1].text == "("
+            if lower == "exists" && call {
+                p.at += 2
+                let of = p.property()?
+                p.expect_symbol(")")?
+                return p.add(.Exists, of, 0)
+            }
+            if call && !is_keyword(lower) { fail p.problem("BusMender cannot try the function $text()") }
+            p.property()?
+        }
+        .Symbol | .End => fail p.problem("a value is missing before '$text'")
+    }
+}
+
+fn SqlParser.number(p: SqlParser, text: str) -> SqlOp fails { FilterProblem } {
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") {
+        let number = std.num.parse_i64(text) catch { std.Malformed { .. } | std.Overflow { .. } => fail p.problem("the number is too large") }
+        return .Whole { number }
+    }
+    let number = std.num.parse_f64(text) catch { std.Malformed { .. } => fail p.problem("the number cannot be read") }
+    .Real { number }
+}
+
+/// A name, maybe after `sys.` or `user.`.
+fn SqlParser.property(mut p: SqlParser) -> u64 fails { FilterProblem } {
+    let first = p.tokens[p.at].text.clone()
+    p.check_name()?
+    p.at += 1
+    let scope = std.text.ascii_lower_str(first)
+    if p.tokens[p.at - 1].kind != .Word || (scope != "sys" && scope != "user") || !p.symbol(".") {
+        return p.add(.Property { system: false, name: first }, 0, 0)
+    }
+    let name = p.tokens[p.at].text.clone()
+    p.check_name()?
+    p.at += 1
+    p.add(.Property { system: scope == "sys", name }, 0, 0)
+}
+
+fn SqlParser.check_name(p: SqlParser) fails { FilterProblem } {
+    let token_kind = p.tokens[p.at].kind
+    let lower = std.text.ascii_lower_str(p.tokens[p.at].text)
+    if token_kind == .Quoted && !lower.is_empty() { return }
+    if token_kind != .Word || is_keyword(lower) || lower == "false" { fail p.problem("a property name is missing before '${p.tokens[p.at].text}'") }
+}
+
+pub fn SqlFilter.test(f: SqlFilter, msg: ServiceBusMessage) -> FilterAnswer {
+    let values: Vec<SqlValue> = []
+    for i in 0..f.nodes.len() {
+        let value = step_value(f.nodes[i], values, msg)
+        values.push(value)
+    }
+    if values.is_empty() { return .CannotTell { reason: "there is no filter" } }
+    match values[values.len() - 1] {
+        .Truth { value } => if value { .Matches } else { .DoesNot }
+        .CannotTell { reason } | .Opaque { reason, .. } => .CannotTell { reason: reason.clone() }
+        _ => .DoesNot
+    }
+}
+
+priv fn step_value(node: SqlNode, values: Vec<SqlValue>, msg: ServiceBusMessage) -> SqlValue {
+    match node.op {
+        .Or => either(values[node.left], values[node.right], true)
+        .And => either(values[node.left], values[node.right], false)
+        .Not => match values[node.left] {
+            .Truth { value } => .Truth { value: !value }
+            _ => unresolved(values[node.left]) ?? .Unknown
+        }
+        .Compare { how } => compare_values(how, values[node.left], values[node.right])
+        .Like { escape } => like_value(values[node.left], values[node.right], escape)
+        .In { items } => {
+            let out = SqlValue.Truth { value: false }
+            for item in items { out = either(out, compare_values(.Equal, values[node.left], values[item]), true) }
+            out
+        }
+        .IsNull => match values[node.left] {
+            .Unknown => .Truth { value: true }
+            .Opaque { reason, may_be_null } => if may_be_null { .CannotTell { reason: reason.clone() } } else { .Truth { value: false } }
+            .CannotTell { reason } => .CannotTell { reason: reason.clone() }
+            _ => .Truth { value: false }
+        }
+        .Exists => match values[node.left] {
+            .Unknown => .Truth { value: false }
+            .CannotTell { reason } => .CannotTell { reason: reason.clone() }
+            _ => .Truth { value: true }
+        }
+        .Math { how } => calculate(how, values[node.left], values[node.right])
+        .Negate => match values[node.left] {
+            .Whole { number } => calculate(.Subtract, .Whole { number: 0 }, .Whole { number })
+            .Real { number } => .Real { number: 0.0 - number }
+            _ => unresolved(values[node.left]) ?? .Unknown
+        }
+        .TextValue { text } => .Text { text: text.clone() }
+        .Whole { number } => .Whole { number }
+        .Real { number } => .Real { number }
+        .Truth { value } => .Truth { value }
+        .NullValue => .Unknown
+        .Property { system, name } => if system { system_value(msg, name) } else { user_value(msg, name) }
+    }
+}
+
+/// What `value` makes of a whole step when BusMender cannot read it.
+priv fn unresolved(value: SqlValue) -> Option<SqlValue> {
+    match value {
+        .CannotTell { reason } | .Opaque { reason, .. } => .Some(.CannotTell { reason: reason.clone() })
+        _ => .None
+    }
+}
+
+/// `a OR b` when `settles` is true, and `a AND b` when it is false.
+priv fn either(a: SqlValue, b: SqlValue, settles: bool) -> SqlValue {
+    if a is .Truth { value } && value == settles { return .Truth { value: settles } }
+    if b is .Truth { value } && value == settles { return .Truth { value: settles } }
+    if unresolved(a) is .Some(cannot) { return cannot }
+    if unresolved(b) is .Some(cannot) { return cannot }
+    if a is .Truth { .. } && b is .Truth { .. } { return .Truth { value: !settles } }
+    .Unknown
+}
+
+priv fn as_real(value: SqlValue) -> Option<f64> {
+    match value {
+        .Whole { number } => .Some(number.to_f64())
+        .Real { number } => .Some(number)
+        _ => .None
+    }
+}
+
+/// -1, 0 or 1.
+priv fn order_of<T: std.Ord>(a: T, b: T) -> i64 { if a < b { -1 } else if b < a { 1 } else { 0 } }
+
+priv fn compare_values(how: SqlComparison, a: SqlValue, b: SqlValue) -> SqlValue {
+    if unresolved(a) is .Some(cannot) { return cannot }
+    if unresolved(b) is .Some(cannot) { return cannot }
+    let order: i64 = 0
+    match (a, b) {
+        (.Text { text: x }, .Text { text: y }) => {
+            order = match x.cmp(y) {
+                .Less => -1
+                .Equal => 0
+                .Greater => 1
+            }
+        }
+        (.Truth { value: x }, .Truth { value: y }) => {
+            if how != .Equal && how != .NotEqual { return .Unknown }
+            order = if x == y { 0 } else { 1 }
+        }
+        (.Whole { number: x }, .Whole { number: y }) => { order = order_of(x, y) }
+        _ => {
+            let .Some(x) = as_real(a) else { return .Unknown }
+            let .Some(y) = as_real(b) else { return .Unknown }
+            order = order_of(x, y)
+        }
+    }
+    .Truth {
+        value: match how {
+            .Equal => order == 0
+            .NotEqual => order != 0
+            .Greater => order > 0
+            .AtLeast => order >= 0
+            .Less => order < 0
+            .AtMost => order <= 0
+        }
+    }
+}
+
+priv fn calculate(how: Calc, a: SqlValue, b: SqlValue) -> SqlValue {
+    if unresolved(a) is .Some(cannot) { return cannot }
+    if unresolved(b) is .Some(cannot) { return cannot }
+    if a is .Unknown || b is .Unknown { return .Unknown }
+    if a is .Text { .. } && b is .Text { .. } { return .CannotTell { reason: "BusMender does not add or join text" } }
+    let .Some(x) = as_real(a) else { return .Unknown }
+    let .Some(y) = as_real(b) else { return .Unknown }
+    if (how == .Divide || how == .Remainder) && y == 0.0 { return .CannotTell { reason: "it divides by zero" } }
+    let real = match how {
+        .Add => x + y
+        .Subtract => x - y
+        .Multiply => x * y
+        .Divide => x / y
+        .Remainder => x - y * (x / y).to_i64().to_f64()
+    }
+    match (a, b) {
+        (.Whole { number: m }, .Whole { number: n }) => {
+            let size = std.num.max(x, 0.0 - x) + std.num.max(y, 0.0 - y)
+            if size > MAX_EXACT || (how == .Multiply && (real > MAX_EXACT || real < 0.0 - MAX_EXACT)) { return .CannotTell { reason: "a number is too large to calculate with" } }
+            .Whole {
+                number: match how {
+                    .Add => m + n
+                    .Subtract => m - n
+                    .Multiply => m * n
+                    .Divide => m / n
+                    .Remainder => m % n
+                }
+            }
+        }
+        _ => .Real { number: real }
+    }
+}
+
+priv fn like_value(text: SqlValue, pattern: SqlValue, escape: Option<u32>) -> SqlValue {
+    if unresolved(text) is .Some(cannot) { return cannot }
+    if unresolved(pattern) is .Some(cannot) { return cannot }
+    match (text, pattern) {
+        (.Text { text: t }, .Text { text: p }) => .Truth { value: like(t, p, escape) }
+        _ => .Unknown
+    }
+}
+
+@derive(Copy)
+enum LikePart {
+    Any
+    One
+    Exactly { c: u32 }
+}
+
+priv fn code_points(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let next = std.text.decode_char(s, at)
+        let c: u32 = next.c
+        out.push(c)
+        at += next.len
+    }
+    out
+}
+
+/// SQL's LIKE: `%` stands for any text and `_` for one character.
+priv fn like(text: str, pattern: str, escape: Option<u32>) -> bool {
+    let chars = code_points(pattern)
+    let parts: Vec<LikePart> = []
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if escape is .Some(e) && c == e && i + 1 < chars.len() {
+            i += 1
+            parts.push(.Exactly { c: chars[i] })
+        } else if c == 37 {
+            parts.push(.Any)
+        } else if c == 95 {
+            parts.push(.One)
+        } else {
+            parts.push(.Exactly { c })
+        }
+        i += 1
+    }
+    let letters = code_points(text)
+    let t: u64 = 0
+    let p: u64 = 0
+    // Where to resume when a later part does not fit: after the last `%`, one character further.
+    let any_at: Option<u64> = .None
+    let resume: u64 = 0
+    while t < letters.len() {
+        let fits = p < parts.len() && match parts[p] {
+            .Any => false
+            .One => true
+            .Exactly { c } => c == letters[t]
+        }
+        if p < parts.len() && parts[p] is .Any {
+            any_at = .Some(p)
+            resume = t
+            p += 1
+        } else if fits {
+            t += 1
+            p += 1
+        } else {
+            let .Some(back) = any_at else { return false }
+            p = back + 1
+            resume += 1
+            t = resume
+        }
+    }
+    while p < parts.len() && parts[p] is .Any { p += 1 }
+    p == parts.len()
+}
+
+priv fn text_or_unknown(text: str) -> SqlValue { if text.is_empty() { .Unknown } else { .Text { text: text.clone() } } }
+
+priv fn system_value(msg: ServiceBusMessage, name: str) -> SqlValue {
+    match std.text.ascii_lower_str(name) {
+        "label" => text_or_unknown(msg.subject)
+        "correlationid" => text_or_unknown(msg.correlation_id)
+        "messageid" => text_or_unknown(msg.message_id)
+        "sessionid" => text_or_unknown(msg.session_id)
+        "contenttype" => text_or_unknown(msg.content_type)
+        "enqueuedtimeutc" => if msg.enqueued_time_utc.is_empty() {
+            .CannotTell { reason: "BusMender does not know sys.$name for these messages" }
+        } else {
+            .Opaque { reason: "BusMender cannot compare times, such as sys.$name", may_be_null: false }
+        }
+        _ => .CannotTell { reason: "BusMender does not know sys.$name for these messages" }
+    }
+}
+
+/// The property with exactly this name, else the first that differs only in case.
+priv fn named_prop(msg: ServiceBusMessage, name: str) -> Option<MessageProp> {
+    for p in msg.props { if p.key == name { return .Some(p.clone()) } }
+    for p in msg.props { if std.text.eq_ignore_ascii_case(p.key, name) { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn user_value(msg: ServiceBusMessage, name: str) -> SqlValue {
+    let .Some(p) = named_prop(msg, name) else { return .Unknown }
+    let other = "BusMender cannot compare the type of the property $name"
+    match p.kind {
+        .Text => .Text { text: p.value.clone() }
+        .Bool => .Truth { value: p.value == "true" }
+        .Number => {
+            let whole: Option<i64> = try std.num.parse_i64(p.value)
+            if whole is .Some(number) { return .Whole { number } }
+            if (try std.num.parse_f64(p.value)) is .Ok(number) { return .Real { number } }
+            .Opaque { reason: other, may_be_null: false }
+        }
+        .Other => .Opaque { reason: other, may_be_null: true }
+    }
+}
+
+/// A filter that can be tried on messages.
+pub enum ReadyFilter {
+    Sql { filter: SqlFilter }
+    Match { conditions: Vec<MessageProp> }
+}
+
+pub fn RuleFilter.ready(f: RuleFilter) -> ReadyFilter fails { SbError } {
+    match f {
+        .Sql { expression } => {
+            let filter = parse_sql_filter(expression) catch {
+                p => fail SbError.Unsupported { detail: "This filter cannot be tried here: ${p.detail} (column ${p.column})." }
+            }
+            .Sql { filter }
+        }
+        .Match { conditions } => .Match { conditions: conditions.clone() }
+        .Other { kind } => fail SbError.Unsupported { detail: "This filter cannot be tried here: BusMender does not know the filter type $kind." }
+    }
+}
+
+pub fn ReadyFilter.test(f: ReadyFilter, msg: ServiceBusMessage) -> FilterAnswer {
+    match f {
+        .Sql { filter } => filter.test(msg)
+        .Match { conditions } => match_answer(conditions, msg)
+    }
+}
+
+/// Every condition must hold. A condition that is surely false settles it.
+priv fn match_answer(conditions: Vec<MessageProp>, msg: ServiceBusMessage) -> FilterAnswer {
+    let unsure = ""
+    for c in conditions {
+        let system = c.key.starts_with("sys.")
+        let found = if system {
+            let name: view str = c.key[4..c.key.len()]
+            system_value(msg, name.to_owned())
+        } else {
+            user_value(msg, c.key)
+        }
+        match found {
+            .Text { text } => { if text != c.value { return .DoesNot } }
+            .Unknown => return .DoesNot
+            .Whole { .. } | .Real { .. } | .Truth { .. } => {
+                // The condition holds text, and Azure may not see a number with the same digits as equal.
+                let same = named_prop(msg, c.key) is .Some(p) && p.value == c.value
+                if !same { return .DoesNot }
+                unsure = "the property ${c.key} is not text"
+            }
+            .Opaque { reason, .. } | .CannotTell { reason } => { unsure = reason.clone() }
+        }
+    }
+    if unsure.is_empty() { .Matches } else { .CannotTell { reason: unsure } }
+}
+
+/// Whether a subscription with these filters receives the message: one that matches is enough.
+pub fn rules_answer(rules: Vec<SubscriptionRule>, msg: ServiceBusMessage) -> FilterAnswer {
+    let unsure = ""
+    for r in rules {
+        let answer: FilterAnswer = try {
+            r.filter.ready()?.test(msg)
+        } catch { e => .CannotTell { reason: error_text(e) } }
+        match answer {
+            .Matches => return .Matches
+            .DoesNot => ()
+            .CannotTell { reason } => { unsure = reason.clone() }
+        }
+    }
+    if unsure.is_empty() { .DoesNot } else { .CannotTell { reason: unsure } }
+}

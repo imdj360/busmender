@@ -1,0 +1,56 @@
+namespace sb_cli
+
+const TRIED_SUB: str = "order-events/Subscriptions/shipping-sub"
+
+priv fn tried(args: Vec<str>) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError, UsageError } {
+    let call = parse_args(args)?
+    assert !call.command.manages() && !call.command.changes()
+    run_command(call, true)?
+}
+
+test "try-filter says how many messages match, with examples" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let out = tried(["try-filter", TRIED_SUB, "--sql", "sys.MessageId = 'evt-4990'"])?
+        assert out.text == "Matches 1 of 2 messages\nMatching:\n  evt-4990  OrderCreated\nNot matching:\n  evt-5012  OrderCreated"
+        assert out.note == sb_core.TRIED_HERE && !out.failed
+        let matched = tried(["try-filter", TRIED_SUB, "--match", "sys.subject=OrderCreated"])?
+        assert matched.text.starts_with("Matches 2 of 2 messages") && !matched.text.contains("Not matching")
+        let unsure = tried(["try-filter", TRIED_SUB, "--sql", "sys.To = 'x'"])?
+        assert unsure.text == "Matches 0 of 2 messages\nCannot tell for 2: BusMender does not know sys.To for these messages"
+    }
+}
+
+test "try-filter reads only as many messages as it is told" {
+    let store = demo_store()
+    for i in 0..5 { let _ = store.send("order-events", sb_core.MessageDraft { message_id: "n$i" })? }
+    provide { sb_core.MemRead(store.clone()) } {
+        assert tried(["try-filter", TRIED_SUB, "--sql", "1=1", "--max", "2"])?.text.starts_with("Matches 3 of 3 messages")
+    }
+}
+
+test "try-filter can print JSON" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let text = tried(["try-filter", TRIED_SUB, "--sql", "sys.MessageId = 'evt-4990'", "--json"])?.text
+        for part in ["\"total\": 2", "\"matched\": 1", "\"notMatched\": 1", "\"cannotTell\": 0", "\"messageId\": \"evt-4990\"", "\"subject\": \"OrderCreated\"", "\"sequenceNumber\": 5012"] {
+            assert text.contains(part)
+        }
+    }
+}
+
+test "a filter that cannot be tried fails the command" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let call = parse_args(["try-filter", TRIED_SUB, "--sql", "newid() = 1"])?
+        let .Err(e) = try run_command(call, true) else { assert false; return }
+        assert sb_core.error_text(e) == "This filter cannot be tried here: BusMender cannot try the function newid() (column 1)."
+    }
+}
+
+test "unclear try-filter commands are refused" {
+    for pair in [
+        ("try-filter s", "--sql or --match"), ("try-filter s --sql a --match b=c", "one of"), ("try-filter s --sql a=1 --yes", "does not apply"),
+        ("try-filter s --sql a=1 --action SET", "does not apply"),
+    ] {
+        let (line, reason) = pair
+        assert usage_error(line).contains(reason)
+    }
+}

@@ -110,10 +110,18 @@ priv fn AppState.change_in(s: AppState, result: sb_client.LiveResult) -> Option<
             }
             noted(c.config, change, c.path, target, if error.is_empty() { 1 } else { 0 }, error, false, true)
         }
+        .ChangePolicy { change: c, error } => {
+            let change = match c.edit {
+                .Add { .. } => "add policy"
+                .Delete => "delete policy"
+                .Renew => "renew policy"
+            }
+            noted(c.config, change, c.path, c.name, if error.is_empty() { 1 } else { 0 }, error, false, true)
+        }
         .CancelScheduled { batch: b, report: r } => {
             noted(b.config, "cancel", b.entity, "", r.cancelled.len(), r.stopped, r.uncertain != 0, s.cancel_all.done + b.seqs.len() >= s.cancel_all.found.seqs.len())
         }
-        .FindScheduled { .. } | .FollowCopies { .. } | .Read { .. } | .ReadRules { .. } | .ReadSettings { .. } | .Trace { .. } | .TracePlaces { .. } => .None
+        .ReadPolicies { .. } | .PolicyKey { .. } | .FindScheduled { .. } | .FollowCopies { .. } | .Read { .. } | .ReadRules { .. } | .ReadSettings { .. } | .Trace { .. } | .TracePlaces { .. } | .TryFilter { .. } => .None
     }
 }
 

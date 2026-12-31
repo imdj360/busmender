@@ -1,0 +1,264 @@
+namespace sb_app
+
+const WATCH_EVERY_NS: i64 = 5_000_000_000
+const WATCH_AFTER_ERROR_NS: i64 = 30_000_000_000
+const WATCH_ERRORS: u32 = 5
+/// So that a forgotten window does not ask Azure forever.
+const WATCH_FOR_NS: i64 = 1_800_000_000_000
+const WATCH_MAX_MESSAGES: u64 = 1000
+const NEW_FOR_NS: i64 = 30_000_000_000
+
+@derive(Copy)
+pub enum WatchAct {
+    Toggle
+}
+
+/// A message that the watch found, marked until it is clicked or old.
+@derive(Copy)
+pub struct NewMark {
+    seq: u64
+    /// 0 until the window's loop tells the time.
+    until_ns: i64 = 0
+}
+
+/// Peeks the open queue now and then for messages that arrived.
+@derive(std.Default)
+pub struct Watch {
+    on: bool = false
+    /// What is watched. It ends when something else is opened.
+    config: sb_core.ConnectionConfig = sb_core.ConnectionConfig {}
+    namespace_id: u64 = 0
+    entity: str = ""
+    sub_queue: sb_core.SubQueue = .DeadLetter
+    /// 0 until the window's loop tells the time, like `next_ns`.
+    started_ns: i64 = 0
+    next_ns: i64 = 0
+    /// The next read waits for its turn.
+    due: bool = false
+    /// The ID of the read that is on its way, or 0.
+    reading: u64 = 0
+    /// Reads without an answer, also those of a watch that was stopped.
+    flying: u32 = 0
+    failures: u32 = 0
+    marks: Vec<NewMark> = []
+}
+
+priv fn AppState.watch_fits(s: AppState) -> bool {
+    s.watch.namespace_id == s.namespace_id && s.watch.config == s.config && s.watch.entity == s.selected_entity && s.watch.sub_queue == s.sub_queue
+}
+
+pub fn AppState.is_watching(s: AppState) -> bool { s.watch.on && s.watch_fits() }
+
+pub fn AppState.is_new(s: AppState, seq: u64) -> bool {
+    s.is_watching() && s.watch.marks.any({ n => n.seq == seq })
+}
+
+fn AppState.watch_note(s: AppState) -> str {
+    "Watching ${s.selected_entity}. Messages that are taken stay listed until you refresh."
+}
+
+priv fn AppState.watch_says(mut s: AppState, text: str, is_error: bool) {
+    s.status_text = text.clone()
+    s.status_is_error = is_error
+}
+
+priv fn AppState.end_watch(mut s: AppState) {
+    let flying = s.watch.flying
+    s.watch = Watch { flying }
+}
+
+fn AppState.on_watch(mut s: AppState, move act: WatchAct) {
+    match act {
+        .Toggle => {
+            if s.is_watching() {
+                s.end_watch()
+                s.watch_says("Stopped watching.", false)
+                return
+            }
+            s.end_watch()
+            if s.selected_entity.is_empty() {
+                s.watch_says("Open a queue to watch it.", true)
+                return
+            }
+            if s.selected_entity_info() is .Some(e) && e.kind == .Topic {
+                s.watch_says("A topic holds no messages. Open a subscription to watch.", true)
+                return
+            }
+            s.watch.on = true
+            s.watch.config = s.config.clone()
+            s.watch.namespace_id = s.namespace_id
+            s.watch.entity = s.selected_entity.clone()
+            s.watch.sub_queue = s.sub_queue
+            s.watch_says(s.watch_note(), false)
+        }
+    }
+}
+
+fn AppState.unmark_new(mut s: AppState, seq: u64) {
+    let kept: Vec<NewMark> = []
+    for n in s.watch.marks { if n.seq != seq { kept.push(n) } }
+    s.watch.marks = kept
+}
+
+priv fn AppState.age_marks(mut s: AppState, now_ns: i64) -> bool {
+    let kept: Vec<NewMark> = []
+    for n in s.watch.marks {
+        if n.until_ns == 0 {
+            kept.push(NewMark { seq: n.seq, until_ns: now_ns + NEW_FOR_NS })
+        } else if now_ns < n.until_ns {
+            kept.push(n)
+        }
+    }
+    let gone = kept.len() < s.watch.marks.len()
+    s.watch.marks = kept
+    gone
+}
+
+/// Ends the watch or asks for its next read when the time has come. Returns whether anything on
+/// screen may have changed.
+pub fn AppState.pump_watch(mut s: AppState, now_ns: i64) -> bool {
+    if !s.watch.on { return false }
+    if !s.watch_fits() {
+        s.end_watch()
+        return true
+    }
+    let changed = s.age_marks(now_ns)
+    if s.watch.started_ns == 0 { s.watch.started_ns = now_ns }
+    if now_ns - s.watch.started_ns >= WATCH_FOR_NS {
+        s.end_watch()
+        s.watch_says("Stopped watching after 30 minutes", false)
+        return true
+    }
+    if s.watch.reading != 0 || s.watch.due { return changed }
+    if s.watch.next_ns == 0 {
+        s.watch.next_ns = now_ns + if s.watch.failures > 0 { WATCH_AFTER_ERROR_NS } else { WATCH_EVERY_NS }
+        return changed
+    }
+    if now_ns < s.watch.next_ns { return changed }
+    if s.config.mode != .Demo {
+        s.watch.due = true
+        return changed
+    }
+    s.watch.next_ns = now_ns + WATCH_EVERY_NS
+    s.watch_demo()
+    true
+}
+
+priv fn AppState.after_loaded(s: AppState) -> u64 {
+    if s.messages.is_empty() { 0 } else { s.messages[s.messages.len() - 1].sequence_number + 1 }
+}
+
+priv fn AppState.watch_demo(mut s: AppState) {
+    s.reload_demo_entities()
+    let found = s.mem_store.peek(s.selected_entity, s.sub_queue, s.after_loaded(), sb_client.PEEK_LIMIT) catch {
+        e => {
+            s.watch_failed("Could not peek ${s.selected_entity}: ${sb_core.error_text(e)}")
+            return
+        }
+    }
+    s.add_found(found)
+}
+
+/// The next read of the watch, once no other read is running or waiting.
+fn AppState.take_watch_job(mut s: AppState) -> Option<sb_client.LiveJob> {
+    if !s.watch.due || !s.is_watching() || s.reads_running > 0 || s.pending_read != .None { return .None }
+    s.last_read_id += 1
+    s.watch.due = false
+    s.watch.next_ns = 0
+    s.watch.reading = s.last_read_id
+    s.watch.flying += 1
+    s.reads_running += 1
+    .Some(.Read { request: sb_client.ReadRequest {
+        id: s.last_read_id
+        namespace_id: s.namespace_id
+        config: s.config.clone()
+        entity: s.selected_entity.clone()
+        sub_queue: s.sub_queue
+        list_entities: false
+        keep_status: true
+        // Only Azure has counts to ask for.
+        recount: if s.config.mode == .AzureCloud { [s.selected_entity.clone()] } else { [] }
+        from_seq: s.after_loaded()
+        watch: true
+    } })
+}
+
+fn AppState.apply_watch_read(mut s: AppState, r: sb_client.ReadResult) {
+    s.watch.flying -= 1
+    if r.request.id != s.watch.reading { return }
+    s.watch.reading = 0
+    // A newer read of the user has replaced the list since.
+    if !s.is_watching() || r.request.id < s.first_wanted_read { return }
+    if !r.error.is_empty() {
+        s.watch_failed(r.error)
+        return
+    }
+    if s.watch.failures > 0 {
+        s.watch.failures = 0
+        s.watch_says(s.watch_note(), false)
+    }
+    s.has_more = r.messages.len() >= r.request.wanted.to_u64()
+    s.add_found(r.messages)
+}
+
+priv fn AppState.watch_failed(mut s: AppState, error: str) {
+    s.watch.failures += 1
+    if s.watch.failures >= WATCH_ERRORS {
+        s.end_watch()
+        s.watch_says("Stopped watching after 5 errors in a row. $error", true)
+        return
+    }
+    s.watch_says("$error. Watching again in 30 seconds.", true)
+}
+
+/// Adds the messages that are not listed yet, which is all after the last one.
+fn AppState.append_newer(mut s: AppState, found: Vec<sb_core.ServiceBusMessage>) -> Vec<u64> {
+    let from = s.after_loaded()
+    let added: Vec<u64> = []
+    for m in found {
+        if m.sequence_number < from { continue }
+        added.push(m.sequence_number)
+        s.messages.push(m.clone())
+    }
+    added
+}
+
+priv fn AppState.add_found(mut s: AppState, found: Vec<sb_core.ServiceBusMessage>) {
+    let added = s.append_newer(found)
+    if added.is_empty() { return }
+    for seq in added { s.watch.marks.push(NewMark { seq }) }
+    s.drop_oldest()
+    s.ensure_selection_valid()
+}
+
+priv fn AppState.drop_oldest(mut s: AppState) {
+    if s.messages.len() <= WATCH_MAX_MESSAGES { return }
+    let excess = s.messages.len() - WATCH_MAX_MESSAGES
+    let kept: Vec<sb_core.ServiceBusMessage> = []
+    let dropped: u64 = 0
+    for m in s.messages {
+        if dropped < excess && m.sequence_number != s.selected_seq && !s.ticked.contains(m.sequence_number) {
+            dropped += 1
+        } else {
+            kept.push(m.clone())
+        }
+    }
+    s.messages = kept
+    s.watch_says("Watching ${s.selected_entity}. The oldest messages left the list, to keep 1,000.", false)
+}
+
+/// How long the window may sleep: `base`, or less when the watch has something to do sooner.
+pub fn AppState.idle_wait_ms(s: AppState, now_ns: i64, base: u64) -> u64 {
+    if !s.is_watching() { return base }
+    let wait = base
+    // While a read is due or on its way, the window polls for work anyway.
+    if s.watch.reading == 0 && !s.watch.due { wait = std.num.min(wait, ms_until(s.watch.next_ns, now_ns)) }
+    for n in s.watch.marks { wait = std.num.min(wait, ms_until(n.until_ns, now_ns)) }
+    wait
+}
+
+/// At least 1, which is also for a time that has yet to be set.
+priv fn ms_until(at_ns: i64, now_ns: i64) -> u64 {
+    if at_ns <= now_ns { return 1 }
+    ((at_ns - now_ns + 999_999) / 1_000_000).to_u64()
+}

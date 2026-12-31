@@ -1,0 +1,107 @@
+namespace sb_core
+
+/// Waiting and failed messages of the subscription that are read, each.
+pub const TRY_REACH: u32 = 100
+/// The other subscriptions of the topic that are read too, and how far.
+const TRY_NEIGHBOURS: u64 = 5
+const NEIGHBOUR_REACH: u32 = 50
+const TRY_EXAMPLES: u64 = 3
+
+pub const NOTHING_TO_TRY: str = "There are no messages to try it with."
+pub const TRIED_HERE: str = "Checked on this Mac with messages that are still in Azure. Azure decides what is really delivered."
+
+/// Messages to try a filter on.
+pub struct FilterSample {
+    messages: Vec<ServiceBusMessage> = []
+    /// Other subscriptions that could not be read.
+    unread: Vec<str> = []
+}
+
+/// What a filter makes of those messages.
+pub struct FilterTrial {
+    total: u64 = 0
+    matched: u64 = 0
+    unmatched: u64 = 0
+    /// The first few of each.
+    matching: Vec<ServiceBusMessage> = []
+    others: Vec<ServiceBusMessage> = []
+    /// Why the first message cannot be judged.
+    reason: str = ""
+}
+
+/// Reads up to `max` waiting and `max` failed messages of `subscription`. Its filters hide
+/// others, so those of the topic's other subscriptions are read as well.
+pub fn sample_for_filter(subscription: str, max: u32) -> FilterSample needs { ServiceBusRead } fails { SbError } {
+    let topic = send_target(subscription)
+    if topic == subscription { fail SbError.Unsupported { detail: "$subscription is not a subscription. Filters belong to subscriptions." } }
+    let out = FilterSample {}
+    let seen: Set<str> = Set.new<str>()
+    add_messages(mut out, mut seen, subscription, max)?
+    let listed: Vec<EntityInfo> = []
+    try { listed = ServiceBusRead.list_entities()? } catch { e => out.unread.push("the other subscriptions of $topic (${error_text(e)})") }
+    let read: u64 = 0
+    for e in listed {
+        if read == TRY_NEIGHBOURS { break }
+        if e.kind != .Subscription || !std.text.eq_ignore_ascii_case(e.parent_topic, topic) || std.text.eq_ignore_ascii_case(e.path, subscription) { continue }
+        read += 1
+        try { add_messages(mut out, mut seen, e.path, std.num.min(max, NEIGHBOUR_REACH))? } catch { failure => out.unread.push("${e.name} (${error_text(failure)})") }
+    }
+    out
+}
+
+/// Adds those that are not in `out` yet: a message of a topic is in several subscriptions.
+priv fn add_messages(mut out: FilterSample, mut seen: Set<str>, path: str, max: u32) needs { ServiceBusRead } fails { SbError } {
+    for sub_queue in [SubQueue.Active, SubQueue.DeadLetter] {
+        for m in peek_up_to(path, sub_queue, 0, max)? {
+            let key = if m.message_id.is_empty() {
+                "0:${m.subject}\n${m.enqueued_time_utc}\n${m.body}"
+            } else {
+                "${m.message_id.len()}:${m.message_id}${m.body}"
+            }
+            if seen.insert(key) { out.messages.push(m.clone()) }
+        }
+    }
+}
+
+pub fn try_filter(filter: ReadyFilter, messages: Vec<ServiceBusMessage>) -> FilterTrial {
+    let out = FilterTrial { total: messages.len() }
+    for m in messages {
+        match filter.test(m) {
+            .Matches => {
+                out.matched += 1
+                if out.matching.len() < TRY_EXAMPLES { out.matching.push(m.clone()) }
+            }
+            .DoesNot => {
+                out.unmatched += 1
+                if out.others.len() < TRY_EXAMPLES { out.others.push(m.clone()) }
+            }
+            .CannotTell { reason } => { if out.reason.is_empty() { out.reason = reason.clone() } }
+        }
+    }
+    out
+}
+
+pub fn FilterTrial.unsure(t: FilterTrial) -> u64 { t.total - t.matched - t.unmatched }
+
+pub fn FilterTrial.headline(t: FilterTrial) -> str {
+    if t.total == 0 { return NOTHING_TO_TRY.clone() }
+    "Matches ${t.matched} of ${t.total} ${if t.total == 1 { "message" } else { "messages" }}"
+}
+
+/// Empty when every message could be judged.
+pub fn FilterTrial.cannot_line(t: FilterTrial) -> str {
+    if t.unsure() == 0 { return "" }
+    "Cannot tell for ${t.unsure()}: ${t.reason}"
+}
+
+/// What could not be read; empty when everything was.
+pub fn FilterSample.unread_line(s: FilterSample) -> str {
+    if s.unread.is_empty() { return "" }
+    "Could not read ${std.text.join(s.unread, ", ")}."
+}
+
+/// Names a message by its ID and subject.
+pub fn example_text(m: ServiceBusMessage) -> str {
+    let id = if m.message_id.is_empty() { "#${m.sequence_number}" } else { m.message_id.clone() }
+    if m.subject.is_empty() { id } else { "$id  ${m.subject}" }
+}

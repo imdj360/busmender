@@ -6,6 +6,7 @@ const ROW_H: f32 = 28.0
 const COLUMN_GAP: f32 = 10.0
 const TIME_W: f32 = 104.0
 const TRIES_W: f32 = 62.0
+const NEW_W: f32 = 26.0
 /// Below this, the message ID gets the room of the subject as well.
 const SUBJECT_FROM: f32 = 260.0
 
@@ -85,7 +86,9 @@ fn draw_message_list(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look 
             if ticked.is_empty() {
                 v.text("msg_count", "${s.shown_label(filtered.len())}$scheduled", note_st)
             } else {
-                v.text("tick_count", "${ticked.len()} selected", text_style(mut v, col_text(), font_medium(12.0)))
+                // A narrow list has no room for the number next to four buttons, and Compare implies it.
+                if ticked.len() != 2 || width >= 360.0 { v.text("tick_count", "${ticked.len()} selected", text_style(mut v, col_text(), font_medium(12.0))) }
+                if ticked.len() == 2 { v.button_styled("tick_compare", "Compare", quiet_button_style(mut v, true), .Compare { act: .Open }) }
                 if s.can_copy_across() { v.button_styled("tick_copy", "Copy to…", quiet_button_style(mut v, !s.write_is_busy()), .AskCopyAcross) }
                 v.button_styled("tick_delete", "Delete…", danger_st, .AskDeleteTicked)
                 v.button_styled("tick_clear", "Clear", quiet_button_style(mut v, true), .ClearTicks)
@@ -149,7 +152,13 @@ priv fn draw_message_row(s: AppState, m: sb_core.ServiceBusMessage, cols: TableW
             draw_tick(mut v, "tick", s.ticked.contains(seq), ROW_H, "Select this message", .TickMessage { seq })
         }
         v.text_box("mr_time", fit_text(mut v, friendly_time(m.enqueued_time_utc, s.clock_secs), time_font, TIME_W), ui.Sizing.fixed(TIME_W), .Hug, text_style(mut v, col_text_secondary(), time_font))
-        v.text_box("mr_id", fit_text(mut v, if m.message_id.is_empty() { "(no message id)" } else { m.message_id }, id_font, cols.id), ui.Sizing.fixed(cols.id), .Hug, text_style(mut v, col_text(), id_font))
+        let id_w = if s.is_new(seq) {
+            v.text_box("mr_new", "New", ui.Sizing.fixed(NEW_W), .Hug, text_style(mut v, col_accent(), font_semibold(11.0)))
+            cols.id - NEW_W - COLUMN_GAP
+        } else {
+            cols.id
+        }
+        v.text_box("mr_id", fit_text(mut v, if m.message_id.is_empty() { "(no message id)" } else { m.message_id }, id_font, id_w), ui.Sizing.fixed(id_w), .Hug, text_style(mut v, col_text(), id_font))
         if cols.subject > 0.0 {
             v.text_box("mr_about", fit_text(mut v, about, text_font, cols.subject), ui.Sizing.fixed(cols.subject), .Hug, text_style(mut v, if is_scheduled { col_alert() } else { col_text_secondary() }, text_font))
         }

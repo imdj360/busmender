@@ -1,0 +1,125 @@
+namespace sb_app
+
+/// Lines of a comparison that are drawn, so that a long one does not slow the window down.
+const COMPARE_ROWS: u64 = 2000
+/// How much of a line or value is shown.
+const COMPARE_CHARS: u64 = 400
+const COMPARE_W: f32 = 900.0
+
+@derive(Copy)
+pub enum CompareAct {
+    /// Compares the two messages with a tick.
+    Open
+    Copy
+}
+
+fn AppState.on_compare(mut s: AppState, move act: CompareAct) {
+    match act {
+        .Open => {
+            let ticked = s.ticked_messages()
+            if ticked.len() != 2 { return }
+            let two: Vec<sb_core.ServiceBusMessage> = []
+            for m in s.messages { if ticked.contains(m.sequence_number) { two.push(m.clone()) } }
+            if two.len() != 2 { return }
+            two.sort_by { a, b =>
+                if a.enqueued_time_utc != b.enqueued_time_utc {
+                    a.enqueued_time_utc.cmp(b.enqueued_time_utc)
+                } else {
+                    a.sequence_number.cmp(b.sequence_number)
+                }
+            }
+            s.compared = .Some(sb_core.compare_messages(two[0], two[1]))
+            s.modal = .Compare
+        }
+        .Copy => {
+            if s.compared is .Some(c) { s.copy_text(c.report(), "the differences") }
+        }
+    }
+}
+
+/// The two columns of a dialog row. An empty side stays empty, without a colour.
+priv fn draw_sides(mut v: ui.View<Msg>, key: str, left: Option<str>, right: Option<str>, changed: bool) needs { Look } {
+    let (a, b) = sb_core.clip_pair(left ?? "", right ?? "", COMPARE_CHARS)
+    let font = font_mono(11.5)
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }) { mut v =>
+        draw_side(mut v, "left", if left is .Some(_) { .Some(a.clone()) } else { .None }, if changed { "− " } else { "  " }, changed, col_red_soft(), font)
+        draw_side(mut v, "right", if right is .Some(_) { .Some(b.clone()) } else { .None }, if changed { "+ " } else { "  " }, changed, col_accent_soft(), font)
+    }
+}
+
+priv fn draw_side(mut v: ui.View<Msg>, key: str, text: Option<str>, sign: str, changed: bool, tint: ui.Color, font: ui.Font) needs { Look } {
+    let shown = changed && text is .Some(_)
+    let cell = v.style(ui.Style { bg: .Some(if shown { tint } else { col_clear() }), radius: 3.0, pad: ui.Insets.xy(6.0, 1.0) })
+    let line = if text is .Some(t) { "$sign$t" } else { " " }
+    v.row(key, ui.Box { w: ui.Sizing.fixed((COMPARE_W - 48.0) / 2.0), h: .Hug, style: cell }) { mut v =>
+        v.text_box("text", line, .Fill, .Hug, text_style(mut v, col_text(), font))
+    }
+}
+
+priv fn draw_heading(mut v: ui.View<Msg>, key: str, text: str) needs { Look } {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, right: 0.0, top: 8.0, bottom: 2.0 } }) { mut v =>
+        v.text("label", text, text_style(mut v, col_text_secondary(), font_semibold(12.0)))
+    }
+}
+
+fn draw_compare_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let .Some(c) = s.compared else { return }
+    // What the title, the names of the sides and the buttons leave over.
+    let list_h = std.num.max(std.num.min(v.height() - 190.0, 620.0), 200.0)
+    let muted_st = text_style(mut v, col_text_muted(), font_regular(11.5))
+    let note_st = text_style(mut v, col_alert(), font_regular(12.0))
+
+    v.col("cmp_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
+        v.col("cmp_card", ui.Box { w: ui.Sizing.fixed(COMPARE_W), h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+            v.text("cmp_title", "Compare Messages", text_style(mut v, col_text(), font_bold(15.0)))
+            draw_where(s, mut v)
+            v.row("cmp_sides", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.text_box("older", "Older  •  #${c.apart[0].left}", ui.Sizing.fixed((COMPARE_W - 48.0) / 2.0), .Hug, muted_st)
+                v.text_box("newer", "Newer  •  #${c.apart[0].right}", ui.Sizing.fixed((COMPARE_W - 48.0) / 2.0), .Hug, muted_st)
+            }
+            v.scroll("cmp_list", ui.Box { w: .Fill, h: ui.Sizing.fixed(list_h), gap: 2.0 }) { mut v =>
+                if c.same { v.text("cmp_none", "No differences", text_style(mut v, col_text(), font_semibold(13.0))) }
+                for i in 0..c.fields.len() {
+                    let f = c.fields[i]
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("name", f.name, muted_st)
+                        draw_sides(mut v, "values", .Some(f.left.clone()), .Some(f.right.clone()), true)
+                    }
+                }
+                draw_heading(mut v, "cmp_body", "Body")
+                if !c.body_note.is_empty() {
+                    v.text_box("cmp_note", c.body_note, .Fill, .Hug, note_st)
+                } else if c.rows.is_empty() {
+                    v.text("cmp_equal", "The bodies are the same.", muted_st)
+                }
+                for i in 0..std.num.min(c.rows.len(), COMPARE_ROWS) {
+                    let r = c.rows[i]
+                    v.row_ix(1000 + i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        if r.hidden > 0 {
+                            v.text("hidden", "… ${r.hidden} equal lines …", muted_st)
+                        } else {
+                            draw_sides(mut v, "line", r.left.clone(), r.right.clone(), r.changed)
+                        }
+                    }
+                }
+                if c.rows.len() > COMPARE_ROWS { v.text("cmp_capped", "Only the first 2,000 lines are shown. Copy Differences has them all.", note_st) }
+                draw_heading(mut v, "cmp_seq", "Always different")
+                for i in 0..c.apart.len() {
+                    let f = c.apart[i]
+                    v.row_ix(5000 + i, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        v.text_box("name", f.name, ui.Sizing.fixed(120.0), .Hug, muted_st)
+                        v.text_box("left", f.left, ui.Sizing.fixed(280.0), .Hug, muted_st)
+                        v.text_box("right", f.right, ui.Sizing.fixed(280.0), .Hug, muted_st)
+                    }
+                }
+            }
+            v.row("cmp_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("cmp_sp", .Fill, .Hug)
+                v.button_styled("cmp_copy", "Copy Differences", btn_secondary_style(mut v), .Compare { act: .Copy })
+                v.button_styled("cmp_close", "Close", btn_secondary_style(mut v), .CloseModal)
+            }
+        }
+    }
+}

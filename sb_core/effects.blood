@@ -76,6 +76,7 @@ pub struct DemoBucket {
     /// Settings that differ from Azure's defaults.
     settings: Vec<EntitySetting> = []
     rules: Vec<SubscriptionRule> = []
+    policies: Vec<Policy> = []
     next_seq: u64 = 100
 }
 
@@ -209,6 +210,10 @@ pub fn MemStore.seeded() -> MemStore {
         }
         active: orders_active
         dlq: orders_dlq
+        policies: [
+            Policy { name: "app", rights: PolicyRights { receive: true, send: true } },
+            Policy { name: "reporting", rights: PolicyRights { receive: true } },
+        ]
         next_seq: 1046
     })
 
@@ -305,6 +310,7 @@ pub fn MemStore.seeded() -> MemStore {
         }
         active: []
         dlq: []
+        policies: [Policy { name: "publisher", rights: PolicyRights { send: true } }]
         next_seq: 1
     })
 
@@ -465,7 +471,8 @@ pub fn MemStore.cancel_scheduled(mut s: MemStore, target_path: str, seq: u64) fa
     fail SbError.EntityNotFound { path: target_path.clone() }
 }
 
-/// Enqueues `msg` on a queue, or on every subscription of a topic, like the real service.
+/// Enqueues `msg` on a queue, or on the subscriptions of a topic whose filters do not rule it out,
+/// like the real service. The actions of filters are not applied.
 priv fn MemStore.deliver(mut s: MemStore, target_path: str, msg: ServiceBusMessage) -> u64 fails { SbError } {
     let known = false
     for b in s.buckets {
@@ -480,7 +487,7 @@ priv fn MemStore.deliver(mut s: MemStore, target_path: str, msg: ServiceBusMessa
         fail SbError.EntityNotFound { path: target_path.clone() }
     }
     let last_seq: u64 = 0
-    for at in s.destinations(target_path, 0) {
+    for at in s.destinations(target_path, msg, 0) {
         for b in mut s.buckets {
             if b.entity.path != at { continue }
             let copy = msg.clone()
@@ -503,19 +510,20 @@ priv fn MemStore.deliver(mut s: MemStore, target_path: str, msg: ServiceBusMessa
 const MAX_HOPS: u32 = 4
 
 /// Where a message sent to `target` ends up.
-priv fn MemStore.destinations(s: MemStore, target: str, hops: u32) -> Vec<str> {
+priv fn MemStore.destinations(s: MemStore, target: str, msg: ServiceBusMessage, hops: u32) -> Vec<str> {
     let out: Vec<str> = []
     for b in s.buckets {
         let receives = (b.entity.path == target && b.entity.kind == .Queue)
             || (b.entity.kind == .Subscription && b.entity.parent_topic == target)
         if !receives { continue }
+        if b.entity.kind == .Subscription && rules_answer(b.rules, msg) == .DoesNot { continue }
         let next = ""
         for x in b.settings { if x.name == "ForwardTo" { next = x.value.clone() } }
         if next.is_empty() || hops == MAX_HOPS || !s.buckets.any({ other => other.entity.path == next }) {
             out.push(b.entity.path.clone())
             continue
         }
-        for p in s.destinations(next, hops + 1) { out.push(p.clone()) }
+        for p in s.destinations(next, msg, hops + 1) { out.push(p.clone()) }
     }
     out
 }

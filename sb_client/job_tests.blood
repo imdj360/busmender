@@ -39,7 +39,7 @@ test "a read starts and ends where it was asked to" {
 }
 
 test "a failed read is explained in words" {
-    provide { AmqpNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, FixedToken("eyJ.end") } {
+    provide { AmqpNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, FixedToken("eyJ.end") } {
         http.ClientStubCtrl.on_get("/$$Resources/Queues", 401, "")
         let request = ReadRequest { id: 1, namespace_id: 1, config: entra_config(), entity: "", sub_queue: .Active, list_entities: true, keep_status: false }
         let .Read { result } = run_live_job(.Read { request }) else { assert false; return }

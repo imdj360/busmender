@@ -43,6 +43,8 @@ pub struct ReadRequest {
     from_seq: u64 = 0
     /// 0 reads no messages.
     wanted: u32 = PEEK_LIMIT
+    /// Read by the watch for new messages, whose answer only adds to the list.
+    watch: bool = false
 }
 
 pub struct EntityRecount {
@@ -126,6 +128,23 @@ pub struct TraceRequest {
     wanted: str
 }
 
+/// One change of the policies of a queue or topic.
+@derive(Eq)
+pub struct PolicyChange {
+    config: sb_core.ConnectionConfig
+    path: str
+    name: str
+    edit: sb_core.PolicyEdit
+}
+
+/// Which policy to make the connection string of. `id` tells the answers apart.
+pub struct PolicyKeyRequest {
+    id: u64
+    config: sb_core.ConnectionConfig
+    path: str
+    name: str
+}
+
 @derive(Eq)
 pub enum EntityAction {
     Create { kind: sb_core.EntityKind, settings: Vec<sb_core.EntitySetting> }
@@ -147,6 +166,7 @@ pub struct EntityChange {
 
 pub enum LiveJob {
     CancelScheduled { batch: CancelBatch }
+    ChangePolicy { change: PolicyChange }
     CopyAcross { batch: AcrossBatch }
     Delete { batch: DeleteBatch }
     FindScheduled { request: ScheduledRequest }
@@ -156,11 +176,15 @@ pub enum LiveJob {
     Move { batch: MoveBatch }
     Purge { batch: PurgeBatch }
     Read { request: ReadRequest }
+    ReadPolicies { request: SettingsRequest }
+    ReadPolicyKey { request: PolicyKeyRequest }
     ReadRules { request: SettingsRequest }
     ReadSettings { request: SettingsRequest }
     Trace { request: TraceRequest, place: sb_core.TracePlace }
     /// Asks where the trace has to look.
     TracePlaces { request: TraceRequest }
+    /// Reads messages to try a filter of the subscription on.
+    TryFilter { request: SettingsRequest }
     Write { write: LiveWrite }
 }
 
@@ -170,6 +194,10 @@ pub enum LiveResult {
     CopyAcross { batch: AcrossBatch, report: sb_core.CopyAcrossReport }
     Delete { batch: DeleteBatch, report: sb_core.DeleteReport }
     FollowCopies { request: CopyCheck, report: sb_core.CopyReport, error: str }
+    ChangePolicy { change: PolicyChange, error: str }
+    ReadPolicies { request: SettingsRequest, policies: Vec<sb_core.Policy>, error: str }
+    /// `connection` holds a key: it goes to the clipboard at once and nowhere else.
+    PolicyKey { request: PolicyKeyRequest, connection: str, error: str }
     Import { batch: ImportBatch, report: sb_core.SendReport }
     /// `error` is empty when the change succeeded.
     Manage { change: EntityChange, error: str }
@@ -180,12 +208,13 @@ pub enum LiveResult {
     ReadSettings { request: SettingsRequest, settings: Vec<sb_core.EntitySetting>, error: str }
     Trace { request: TraceRequest, place: sb_core.TracePlace, find: sb_core.TraceFind, error: str }
     TracePlaces { request: TraceRequest, places: Vec<sb_core.TracePlace>, error: str }
+    TryFilter { request: SettingsRequest, sample: sb_core.FilterSample, error: str }
     /// `error` is empty when the write succeeded. `report` is only about `write.items`.
     Write { write: LiveWrite, error: str, report: sb_core.ReplayReport }
 }
 
 /// Runs a job on the calling thread, which blocks until the network answers or times out.
-pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, AccessTokens } {
+pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, AccessTokens } {
     match job {
         .CancelScheduled { batch } => {
             provide { BrokerWrite(batch.config.clone()) } { run_cancel_batch(batch) }
@@ -238,6 +267,14 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
                 } catch { e => .TracePlaces { request: request.clone(), places: [], error: sb_core.error_text(e) } }
             }
         }
+        .TryFilter { request } => {
+            provide { BrokerRead(request.config.clone()) } {
+                try {
+                    let sample = sb_core.sample_for_filter(request.path, sb_core.TRY_REACH)?
+                    .TryFilter { request: request.clone(), sample, error: "" }
+                } catch { e => .TryFilter { request: request.clone(), sample: sb_core.FilterSample {}, error: sb_core.error_text(e) } }
+            }
+        }
         .Manage { change } => {
             provide { BrokerAdmin(change.config.clone()) } {
                 try {
@@ -245,6 +282,24 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
                     .Manage { change: change.clone(), error: "" }
                 } catch { e => .Manage { change: change.clone(), error: sb_core.error_text(e) } }
             }
+        }
+        .ReadPolicies { request } => {
+            try {
+                let policies = live_policies(request.config, request.path)?
+                .ReadPolicies { request: request.clone(), policies, error: "" }
+            } catch { e => .ReadPolicies { request: request.clone(), policies: [], error: sb_core.error_text(e) } }
+        }
+        .ChangePolicy { change } => {
+            try {
+                live_change_policy(change.config, change.path, change.name, change.edit)?
+                .ChangePolicy { change: change.clone(), error: "" }
+            } catch { e => .ChangePolicy { change: change.clone(), error: sb_core.error_text(e) } }
+        }
+        .ReadPolicyKey { request } => {
+            try {
+                let connection = live_policy_connection(request.config, request.path, request.name)?
+                .PolicyKey { request: request.clone(), connection, error: "" }
+            } catch { e => .PolicyKey { request: request.clone(), connection: "", error: sb_core.error_text(e) } }
         }
         .Move { batch } => {
             provide { BrokerWrite(batch.config.clone()) } {
@@ -382,7 +437,7 @@ priv fn run_change(c: EntityChange) needs { sb_core.ServiceBusAdmin } fails { sb
 pub fn serve_live_jobs(
     jobs: std.sync.Channel<LiveJob>,
     results: std.sync.Channel<LiveResult>,
-) needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, AccessTokens } {
+) needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, AccessTokens } {
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed => break }
         let _ = results.try_send(run_live_job(job))

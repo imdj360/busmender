@@ -20,6 +20,7 @@ pub struct RulesDialog {
     /// The filter the user asked to delete, until they confirm.
     deleting: str = ""
     form: Option<RuleForm> = .None
+    trial: FilterTry = FilterTry {}
 }
 
 /// One filter as the user types it.
@@ -80,6 +81,7 @@ fn AppState.new_rule(mut s: AppState) {
     s.rules.error = ""
     s.rules.deleting = ""
     s.rules.form = .Some(RuleForm {})
+    s.clear_trial()
 }
 
 fn AppState.edit_rule(mut s: AppState, name: str) {
@@ -95,6 +97,7 @@ fn AppState.edit_rule(mut s: AppState, name: str) {
         }
         s.rules.error = ""
         s.rules.deleting = ""
+        s.clear_trial()
         s.rules.form = .Some(RuleForm { before: .Some(r.clone()), name: r.name.clone(), uses_match, filter: r.filter.text(), action: r.action.clone(), fixed })
         return
     }
@@ -106,7 +109,10 @@ fn AppState.set_rule_field(mut s: AppState, field: RuleField, text: str) {
     match field {
         // Azure cannot rename a filter.
         .Name => { if form.before is .None { form.name = text.clone() } }
-        .Filter => form.filter = text.clone()
+        .Filter => {
+            if form.filter != text { s.clear_trial() }
+            form.filter = text.clone()
+        }
         .Action => form.action = text.clone()
     }
     s.rules.form = .Some(form)
@@ -115,6 +121,7 @@ fn AppState.set_rule_field(mut s: AppState, field: RuleField, text: str) {
 fn AppState.set_rule_kind(mut s: AppState, uses_match: bool) {
     let .Some(f) = s.rules.form.clone() else { return }
     let form = f.clone()
+    if form.uses_match != uses_match { s.clear_trial() }
     form.uses_match = uses_match
     s.rules.form = .Some(form)
 }

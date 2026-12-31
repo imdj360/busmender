@@ -17,7 +17,7 @@ pub struct Output {
 pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let json = call.json
     match call.command {
-        .Help | .Saved | .Templates | .Log { .. } | .Mcp { .. } | .Send { .. } | .Import { .. } | .AddFilter { .. } | .ChangeFilter { .. } | .CopyAcross { .. } | .Create { .. } => Output { text: "" }
+        .Help | .Saved | .Templates | .Log { .. } | .Mcp { .. } | .Send { .. } | .Import { .. } | .AddFilter { .. } | .ChangeFilter { .. } | .CopyAcross { .. } | .Create { .. } | .Policies { .. } | .AddPolicy { .. } | .DeletePolicy { .. } | .RenewPolicy { .. } | .PolicyConnection { .. } => Output { text: "" }
         .Replay { entity, pick, first, .. } => preview_replay(plan_replay(entity, pick, first)?, json)
         .Purge { entity, sub_queue, seqs, .. } if !seqs.is_empty() => preview_chosen(entity, sub_queue, seqs, json)?
         .Purge { entity, sub_queue: .DeadLetter, .. } => preview_purge(entity, json)?
@@ -26,6 +26,7 @@ pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_co
         .Cancel { entity, seqs, .. } => preview_cancel(entity, seqs, json)
         .CancelAll { entity, .. } => preview_cancel_all(entity, json)?
         .Filters { entity } => list_filters(entity, json)?
+        .TryFilter { entity, filter, max } => run_try_filter(entity, filter, max, json)?
         .DeleteFilter { entity, name, .. } => preview_delete_filter(entity, name, json)?
         .Delete { entity, .. } => preview_delete(entity, json)?
         .Settings { entity } => show_settings(entity, json)?

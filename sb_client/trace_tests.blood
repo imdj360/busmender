@@ -5,7 +5,7 @@ fn trace_request(b: sb_testbroker.Broker, wanted: str) -> TraceRequest {
 }
 
 test "a trace first lists the queues, then searches one list at a time" {
-    provide { AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, FixedToken("unused") } {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 4, active_messages: 3 })
         defer b.stop()
         let request = trace_request(b, "corr-3")
@@ -24,7 +24,7 @@ test "a trace first lists the queues, then searches one list at a time" {
 }
 
 test "a list that cannot be read says why" {
-    provide { AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, FixedToken("unused") } {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{})
         let request = trace_request(b, "corr-1")
         b.stop()

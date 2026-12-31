@@ -1,0 +1,111 @@
+namespace sb_cli
+
+pub fn Command.is_policy(c: Command) -> bool {
+    match c {
+        .Policies { .. } | .AddPolicy { .. } | .DeletePolicy { .. } | .RenewPolicy { .. } | .PolicyConnection { .. } => true
+        _ => false
+    }
+}
+
+/// Runs a command for which `Command.is_policy` holds. `terminal` says that standard output is a screen.
+fn run_policy(call: Invocation, cfg: sb_core.ConnectionConfig, terminal: bool) -> Output needs { http.Client, std.sys.Clock, std.sys.Random, sb_client.AccessTokens } fails { sb_core.SbError } {
+    match call.command {
+        .Policies { entity } => list_policies(read_policies(cfg, entity)?, call.json)
+        .AddPolicy { entity, name, rights } => change_policy(cfg, entity, name, .Add { rights }, call.json)?
+        .DeletePolicy { entity, name, confirmed } => {
+            if !confirmed { return preview_policy(cfg, entity, name, .Delete, call.json)? }
+            change_policy(cfg, entity, name, .Delete, call.json)?
+        }
+        .RenewPolicy { entity, name, confirmed } => {
+            if !confirmed { return preview_policy(cfg, entity, name, .Renew, call.json)? }
+            change_policy(cfg, entity, name, .Renew, call.json)?
+        }
+        .PolicyConnection { entity, name } => {
+            // A screen is read by others, recorded and scrolled back to.
+            if terminal {
+                return Output {
+                    text: ""
+                    note: "A connection string holds a key, so it is not shown on the terminal. Send it to a file or another program, such as: busmender policy-connection ${printable(entity)} --name ${printable(name)} | pbcopy"
+                    failed: true
+                }
+            }
+            let text = if cfg.mode == .Demo {
+                sb_core.MemStore.seeded().policy_connection(cfg.endpoint_host, entity, name)?
+            } else {
+                sb_client.live_policy_connection(cfg, entity, name)?
+            }
+            Output { text, note: "The connection string holds a key. Treat it like a password." }
+        }
+        _ => Output { text: "" }
+    }
+}
+
+priv fn read_policies(cfg: sb_core.ConnectionConfig, entity: str) -> Vec<sb_core.Policy> needs { http.Client, std.sys.Clock, sb_client.AccessTokens } fails { sb_core.SbError } {
+    if cfg.mode == .Demo { return sb_core.MemStore.seeded().policies(entity)? }
+    sb_client.live_policies(cfg, entity)?
+}
+
+priv fn list_policies(policies: Vec<sb_core.Policy>, json: bool) -> Output {
+    if json {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for p in policies {
+            w.begin_object()
+            w.field_str("name", p.name)
+            w.key("rights")
+            w.begin_array()
+            if p.rights.receive { w.str("receive") }
+            if p.rights.send { w.str("send") }
+            if p.rights.manage { w.str("manage") }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+        return Output { text: pretty(w.finish()) }
+    }
+    if policies.is_empty() { return Output { text: "", note: "No access policies. Those of the whole namespace are in the Azure portal." } }
+    let rows: Vec<Vec<str>> = [["NAME", "RIGHTS"]]
+    for p in policies { rows.push([printable(p.name), p.rights.words()]) }
+    Output { text: table(rows) }
+}
+
+/// Warns when the policy is the one that this command signs in with.
+priv fn own_warning(cfg: sb_core.ConnectionConfig, entity: str, name: str) -> str {
+    let own = !cfg.uses_entra && cfg.shared_access_key_name == name && std.text.eq_ignore_ascii_case(cfg.entity_path, entity)
+    if own { "BusMender is connected with this policy, so it will stop working too." } else { "" }
+}
+
+priv fn policy_json(done: str, name: str, entity: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str(done, name)
+    w.field_str("entity", entity)
+    w.end_object()
+    pretty(w.finish())
+}
+
+priv fn preview_policy(cfg: sb_core.ConnectionConfig, entity: str, name: str, edit: sb_core.PolicyEdit, json: bool) -> Output needs { http.Client, std.sys.Clock, sb_client.AccessTokens } fails { sb_core.SbError } {
+    if !read_policies(cfg, entity)?.any({ p => p.name == name }) {
+        fail sb_core.SbError.Refused { detail: "there is no policy named '$name'" }
+    }
+    let own = own_warning(cfg, entity, name)
+    let note = if own.is_empty() { ASK_CONFIRMATION.clone() } else { "$own\n$ASK_CONFIRMATION" }
+    if json { return Output { text: policy_json(if edit == .Delete { "wouldDelete" } else { "wouldRenew" }, name, entity), note } }
+    let text = if edit == .Delete {
+        "Would delete the policy ${printable(name)} of ${printable(entity)}. Apps that use its keys stop working."
+    } else {
+        "Would replace both keys of the policy ${printable(name)} of ${printable(entity)}. Apps that use the old keys stop working."
+    }
+    Output { text, note }
+}
+
+priv fn change_policy(cfg: sb_core.ConnectionConfig, entity: str, name: str, edit: sb_core.PolicyEdit, json: bool) -> Output needs { http.Client, std.sys.Clock, std.sys.Random, sb_client.AccessTokens } fails { sb_core.SbError } {
+    sb_client.live_change_policy(cfg, entity, name, edit)?
+    let (done, sentence) = match edit {
+        .Add { .. } => ("added", "Added the policy ${printable(name)} on ${printable(entity)}.")
+        .Delete => ("deleted", "Deleted the policy ${printable(name)} of ${printable(entity)}.")
+        .Renew => ("renewed", "Made new keys for the policy ${printable(name)} on ${printable(entity)}.")
+    }
+    let note = if edit is .Add { .. } { "" } else { own_warning(cfg, entity, name) }
+    Output { text: if json { policy_json(done, name, entity) } else { sentence }, note, tally: .Some(Tally { count: 1 }) }
+}

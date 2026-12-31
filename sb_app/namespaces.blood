@@ -106,6 +106,8 @@ priv fn AppState.use_namespace(mut s: AppState, n: Namespace) {
     s.pending_recount = []
     s.pending_settings = .None
     s.pending_rules = .None
+    s.pending_policies = .None
+    s.pending_policy_key = .None
     s.trace = Trace {}
     s.namespace_id = n.id
     s.config = n.config.clone()

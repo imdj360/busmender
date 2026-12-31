@@ -1,0 +1,195 @@
+namespace sb_core
+
+priv fn prop(key: str, value: str, kind: ValueKind) -> MessageProp { MessageProp { key: key.clone(), value: value.clone(), kind } }
+
+priv fn sample() -> ServiceBusMessage {
+    ServiceBusMessage {
+        sequence_number: 1
+        message_id: "m-1"
+        correlation_id: "c-1"
+        subject: "OrderCreated"
+        enqueued_time_utc: "2026-12-30T10:00:00Z"
+        props: [
+            prop("region", "eu", .Text),
+            prop("amount", "150", .Number),
+            prop("rate", "2.5", .Number),
+            prop("code", "5", .Text),
+            prop("express", "true", .Bool),
+            prop("due", "2026-12-31T00:00:00Z", .Other),
+            prop("Two Words", "it's", .Text),
+            prop("path", "50%_done", .Text),
+        ]
+    }
+}
+
+priv fn answer(sql: str) -> str {
+    let filter = parse_sql_filter(sql) catch { p => return "refused at ${p.column}: ${p.detail}" }
+    match filter.test(sample()) {
+        .Matches => "yes"
+        .DoesNot => "no"
+        .CannotTell { .. } => "?"
+    }
+}
+
+priv fn expect(cases: Vec<(str, str)>) {
+    for c in cases {
+        let (sql, wanted) = c
+        let got = answer(sql)
+        if got != wanted { dbg("$sql => $got, not $wanted") }
+        assert got == wanted
+    }
+}
+
+test "comparisons with text, numbers and true or false" {
+    expect([
+            ("region = 'eu'", "yes"), ("region = 'EU'", "no"), ("REGION = 'eu'", "yes"), ("region <> 'us'", "yes"), ("region != 'eu'", "no"),
+            ("amount > 100", "yes"), ("amount >= 150", "yes"), ("amount < 150", "no"), ("amount <= 149.5", "no"), ("amount = 150.0", "yes"),
+            ("amount = 1.5E2", "yes"), ("rate * 2 = 5", "yes"), ("express = TRUE", "yes"), ("express = false", "no"),
+            ("region > 'dz'", "yes"), ("code = '5'", "yes"), ("user.region = 'eu'", "yes"), ("USER.region = 'eu'", "yes"),
+            ("[Two Words] = 'it''s'", "yes"), ("\"Two Words\" = 'it''s'", "yes"), ("user.[region] = 'eu'", "yes"), ("1=1", "yes"), ("1 = 0", "no"),
+        ])
+}
+
+test "numbers and text never compare equal, and neither side of that matches" {
+    expect([
+            ("amount = '150'", "no"), ("amount <> '150'", "no"), ("NOT amount = '150'", "no"), ("code = 5", "no"), ("NOT code = 5", "no"),
+            ("express = 'true'", "no"), ("express > false", "no"), ("amount + region = 1", "no"),
+        ])
+}
+
+test "a property that is not there makes the answer unknown" {
+    expect([
+            ("missing = 1", "no"), ("NOT missing = 1", "no"), ("missing <> 1", "no"), ("missing = 1 OR region = 'eu'", "yes"),
+            ("missing = 1 AND region = 'eu'", "no"), ("NOT (missing = 1 AND region = 'us')", "yes"), ("NOT (missing = 1 OR region = 'us')", "no"),
+            ("missing IS NULL", "yes"), ("region IS NULL", "no"), ("region IS NOT NULL", "yes"), ("EXISTS(missing)", "no"),
+            ("NOT EXISTS(missing)", "yes"), ("exists (region)", "yes"), ("missing + 1 > 0", "no"), ("-missing = 1", "no"),
+            ("missing LIKE 'a%'", "no"), ("missing NOT LIKE 'a%'", "no"), ("missing IN (1)", "no"), ("missing NOT IN (1)", "no"),
+            ("region = NULL", "no"), ("sys.SessionId IS NULL", "yes"),
+        ])
+}
+
+test "like, in and their opposites" {
+    expect([
+            ("sys.Label LIKE 'Order%'", "yes"), ("sys.Label like '%Created'", "yes"), ("sys.Label LIKE 'order%'", "no"), ("region LIKE '_u'", "yes"),
+            ("region LIKE '_'", "no"), ("region NOT LIKE 'u%'", "yes"), ("path LIKE '50!%!_%' ESCAPE '!'", "yes"), ("path LIKE '5!%%' ESCAPE '!'", "no"),
+            ("path LIKE '%done'", "yes"), ("amount LIKE '1%'", "no"), ("region IN ('us', 'eu')", "yes"), ("region NOT IN ('us', 'de')", "yes"),
+            ("amount IN (1, 150)", "yes"), ("amount IN ('150')", "no"), ("amount NOT IN ('150')", "no"), ("region IN ('us')", "no"),
+        ])
+}
+
+test "arithmetic follows the usual order" {
+    expect([
+            ("1 + 2 * 3 = 7", "yes"), ("(1 + 2) * 3 = 9", "yes"), ("7 / 2 = 3", "yes"), ("7.0 / 2 = 3.5", "yes"), ("7 % 3 = 1", "yes"),
+            ("-amount = -150", "yes"), ("+amount = 150", "yes"), ("amount - -1 = 151", "yes"), ("(amount) > 1", "yes"), ("((amount > 1))", "yes"),
+            ("NOT region = 'us' AND amount > 1", "yes"), ("region = 'us' AND amount > 1 OR express = TRUE", "yes"),
+        ])
+}
+
+test "what BusMender cannot know gives cannot tell" {
+    expect([
+            ("sys.To = 'x'", "?"), ("sys.ReplyTo IS NULL", "?"), ("sys.Nonsense = 1", "?"), ("sys.EnqueuedTimeUtc > '2020'", "?"),
+            ("sys.EnqueuedTimeUtc IS NOT NULL", "yes"), ("due = 'x'", "?"), ("EXISTS(due)", "yes"), ("due IS NULL", "?"),
+            ("1 / 0 = 1", "?"), ("9223372036854775807 + 1 > 0", "?"), ("region + 'x' = 'eux'", "?"),
+            ("sys.To = 'x' AND region = 'us'", "no"), ("sys.To = 'x' OR region = 'eu'", "yes"), ("sys.To = 'x' AND region = 'eu'", "?"),
+            ("NOT sys.To = 'x'", "?"),
+        ])
+}
+
+test "system properties are read from the message" {
+    expect([
+            ("sys.Label = 'OrderCreated'", "yes"), ("SYS.label = 'OrderCreated'", "yes"), ("sys.CorrelationId = 'c-1'", "yes"),
+            ("sys.MessageId = 'm-1'", "yes"), ("sys.ContentType = 'application/json'", "yes"), ("sys.[Label] = 'OrderCreated'", "yes"),
+        ])
+}
+
+test "text outside the grammar is refused where it goes wrong" {
+    for c in [
+        ("newid() = 1", 1u64), ("property(name) = 1", 1u64), ("a = @x", 5u64), ("a = 'open", 5u64), ("[a = 1", 1u64), ("a >> 1", 4u64),
+        ("a = 1 b", 7u64), ("", 1u64), ("a", 2u64), ("TRUE AND", 1u64), ("a = 1 = 2", 7u64), ("(a = 1", 7u64), ("a IN ()", 7u64),
+        ("a LIKE 'x' ESCAPE 'ab'", 19u64), ("1 IS NULL", 3u64), ("(a = 1) + 1 = 2", 1u64), ("a = (b = 1)", 5u64), ("é = 1 ^", 7u64),
+        ("99999999999999999999 = 1", 1u64), ("a = 1a", 5u64),
+    ] {
+        let (sql, column) = c
+        let got = answer(sql)
+        if !got.starts_with("refused at $column:") { dbg("$sql => $got") }
+        assert got.starts_with("refused at $column:")
+    }
+}
+
+test "a filter that nests too deeply is refused, and a long one is not" {
+    let deep = ""
+    for _ in 0..101 { deep.push("(") }
+    deep.push("1=1")
+    for _ in 0..101 { deep.push(")") }
+    assert answer(deep).contains("too deeply")
+    for start in ["NOT ", "- ", "("] {
+        let text = ""
+        for _ in 0..50000 { text.push(start) }
+        assert answer(text).starts_with("refused")
+    }
+    let long = "1"
+    for _ in 0..20000 { long.push("+1") }
+    long.push(" = 20001")
+    assert answer(long) == "yes"
+}
+
+test "random input never crashes the parser" {
+    let pieces: Vec<str> = ["a", "sys", ".", "Label", " ", "=", "<", ">", "!", "(", ")", ",", "'", "\"", "[", "]", "1", "9", "e", "+", "-", "*", "/", "%", "_", "é", "𝄞", "@", " AND ", " OR ", "NOT ", " LIKE ", " ESCAPE ", " IN ", " IS ", "NULL", "EXISTS", "TRUE", "\n", "\\"]
+    let seed: u64 = 12345
+    let parsed: u64 = 0
+    for _ in 0..4000 {
+        let text = ""
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let length = seed % 24
+        for _ in 0..length {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            text.push(pieces[(seed / 65536) % pieces.len()])
+        }
+        if (try parse_sql_filter(text)) is .Ok(filter) {
+            let _ = filter.test(sample())
+            parsed += 1
+        }
+    }
+    // Most of it is nonsense, but some must reach the evaluator.
+    assert parsed > 0 && parsed < 4000
+}
+
+priv fn check(conditions: str) -> str fails { SbError } {
+    let ready = RuleFilter.Match { conditions: parse_match(conditions)? }.ready()?
+    match ready.test(sample()) {
+        .Matches => "yes"
+        .DoesNot => "no"
+        .CannotTell { .. } => "?"
+    }
+}
+
+test "a match filter needs every condition" {
+    assert check("sys.Label=OrderCreated, region=eu")? == "yes"
+    assert check("sys.subject=ordercreated")? == "no"
+    assert check("sys.Label=OrderCreated, region=us")? == "no"
+    assert check("missing=1")? == "no"
+    assert check("REGION=eu")? == "yes"
+    assert check("sys.To=x")? == "?"
+    assert check("sys.To=x, region=us")? == "no"
+    assert check("amount=150")? == "?"
+    assert check("amount=151")? == "no"
+    assert check("sys.MessageId=m-1, sys.CorrelationId=c-1")? == "yes"
+}
+
+priv fn sql_of(name: str, expression: str) -> SubscriptionRule { SubscriptionRule { name: name.clone(), filter: .Sql { expression: expression.clone() } } }
+
+test "a subscription receives a message that any of its filters matches" {
+    let m = sample()
+    assert rules_answer([], m) == .DoesNot
+    assert rules_answer([sql_of("a", "1=0"), sql_of("b", "region='eu'")], m) == .Matches
+    assert rules_answer([sql_of("a", "1=0"), sql_of("b", "region='us'")], m) == .DoesNot
+    assert rules_answer([sql_of("a", "newid()=1"), sql_of("b", "region='eu'")], m) == .Matches
+    assert rules_answer([sql_of("a", "newid()=1"), sql_of("b", "1=0")], m) is .CannotTell { .. }
+    assert rules_answer([SubscriptionRule { name: "o", filter: .Other { kind: "X" } }], m) is .CannotTell { .. }
+}
+
+test "a refused filter says why and where" {
+    let e = try RuleFilter.Sql { expression: "a = newid()" }.ready()
+    let .Err(error) = e else { assert false; return }
+    assert error_text(error) == "This filter cannot be tried here: BusMender cannot try the function newid() (column 5)."
+}

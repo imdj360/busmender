@@ -1,0 +1,103 @@
+namespace sb_client
+
+const RULE_APP: str = r#"<AuthorizationRule i:type="SharedAccessAuthorizationRule"><ClaimType>SharedAccessKey</ClaimType><ClaimValue>None</ClaimValue><Rights><AccessRights>Listen</AccessRights></Rights><KeyName>app</KeyName><PrimaryKey>made-up-primary</PrimaryKey><SecondaryKey>made-up-secondary</SecondaryKey></AuthorizationRule>"#
+const POLICY_TARGET: str = "/orders?api-version=2021-05"
+
+priv fn with_policies() -> str { ENTRY.replace("<UserMetadata>", "<AuthorizationRules>$RULE_APP</AuthorizationRules><UserMetadata>") }
+
+test "policies are read without their keys" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused") } {
+        http.ClientStubCtrl.on_get("/orders", 200, with_policies())
+        let listed = live_policies(cloud_config(""), "orders")?
+        assert listed.len() == 1 && listed[0].name == "app" && listed[0].rights.words() == "Receive"
+        assert !"$listed".contains("made-up")
+        assert (try live_policies(cloud_config(""), "t/Subscriptions/s")) is .Err(.Refused { .. })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a new policy is put with the rest of the description as it was" {
+    let entry = with_policies().replace("<UserMetadata>", "<ForwardTo>sb://test-ns.servicebus.windows.net/other</ForwardTo><UserMetadata>")
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), std.sys.Random.Fixed } {
+        http.ClientStubCtrl.on_get("/orders", 200, entry)
+        http.ClientStubCtrl.on(.Put, .Target { target: POLICY_TARGET }, 200, entry)
+        live_change_policy(cloud_config(""), "orders", "worker", .Add { rights: sb_core.PolicyRights { send: true } })?
+        let sent = http.ClientStubCtrl.requests()[1].clone()
+        assert sent.headers.get("If-Match") is .Some("*")
+        assert (sent.headers.get("ServiceBusSupplementaryAuthorization") ?? "").contains("%2Fother&")
+        let body = sent_body(sent)
+        let cut = body.find("<AuthorizationRule i:type=\"SharedAccessAuthorizationRule\" xmlns:i") catch { NotFound => 0 }
+        assert cut > 0 && "${body[0..cut]}</AuthorizationRules>" == "${entry[0..cut]}</AuthorizationRules>"
+        assert body.ends_with(entry[cut..].clone())
+        assert sb_core.parse_policies(body).len() == 2
+        let keys = sb_core.policy_keys(body)
+        assert keys.len() == 4 && keys[2].len() == 44 && keys[3].len() == 44 && keys[2] != keys[3]
+    }
+}
+
+test "a change that may not have arrived says so, and no error holds a key" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), std.sys.Random.Fixed } {
+        http.ClientStubCtrl.on_get("/orders", 200, with_policies())
+        http.ClientStubCtrl.on(.Put, .Target { target: POLICY_TARGET }, 500, "")
+        let r = try live_change_policy(cloud_config(""), "orders", "app", .Renew)
+        let .Err(e) = r else { assert false; return }
+        assert sb_core.change_outcome(sb_core.error_text(e), false) == "unclear"
+    }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), std.sys.Random.Fixed } {
+        http.ClientStubCtrl.on_get("/orders", 200, with_policies())
+        http.ClientStubCtrl.on(.Put, .Target { target: POLICY_TARGET }, 400, "<Error><Detail>SubCode=40000. The key made-up-primary is bad, and made-up-secondary too.</Detail></Error>")
+        let refused = try live_change_policy(cloud_config(""), "orders", "app", .Delete)
+        let .Err(why) = refused else { assert false; return }
+        let text = sb_core.error_text(why)
+        assert text.contains("is bad") && !text.contains("made-up")
+        assert sb_core.change_outcome(text, false) == "failed"
+    }
+}
+
+test "an echoed new key is taken out of the reason" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), std.sys.Random.Fixed } {
+        http.ClientStubCtrl.on_get("/orders", 200, with_policies())
+        http.ClientStubCtrl.on(.Put, .Target { target: POLICY_TARGET }, 400, "<Error><Detail>SubCode=40000. No.</Detail></Error>")
+        let _ = try live_change_policy(cloud_config(""), "orders", "app", .Renew)
+        let made = sb_core.policy_keys(sent_body(http.ClientStubCtrl.requests()[1]))
+        assert made.len() == 2
+        assert scrubbed("is ${made[0]} or ${made[1]}", made) == "is *** or ***"
+    }
+}
+
+test "the connection string of a policy is made from its key" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused") } {
+        http.ClientStubCtrl.on_get("/orders", 200, with_policies())
+        let text = live_policy_connection(cloud_config(""), "orders", "app")?
+        assert text == "Endpoint=sb://test-ns.servicebus.windows.net/;SharedAccessKeyName=app;SharedAccessKey=made-up-primary;EntityPath=orders"
+        let gone = try live_policy_connection(cloud_config(""), "orders", "gone")
+        let .Err(e) = gone else { assert false; return }
+        assert !sb_core.error_text(e).contains("made-up")
+    }
+}
+
+test "the window's jobs read, change and copy policies" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), std.sys.Random.Fixed, AmqpNative, std.sys.MemFs } {
+        http.ClientStubCtrl.on_get("/orders", 200, with_policies())
+        http.ClientStubCtrl.on(.Put, .Target { target: POLICY_TARGET }, 200, with_policies())
+        let request = SettingsRequest { id: 3, config: cloud_config(""), path: "orders" }
+        let .ReadPolicies { policies, error, .. } = run_live_job(.ReadPolicies { request }) else { assert false; return }
+        assert policies.len() == 1 && error.is_empty()
+        let change = PolicyChange { config: cloud_config(""), path: "orders", name: "app", edit: .Delete }
+        let .ChangePolicy { error: failed, .. } = run_live_job(.ChangePolicy { change }) else { assert false; return }
+        assert failed.is_empty()
+        let wanted = PolicyKeyRequest { id: 4, config: cloud_config(""), path: "orders", name: "app" }
+        let .PolicyKey { connection, error: none, .. } = run_live_job(.ReadPolicyKey { request: wanted }) else { assert false; return }
+        assert connection.ends_with("SharedAccessKey=made-up-primary;EntityPath=orders") && none.is_empty()
+    }
+}
+
+test "a change of a policy ends once Azure shows it, so that the next change does not undo it" {
+    provide { http.Client.Stub(.empty()), FixedToken("unused"), std.sys.Random.Fixed } {
+        http.ClientStubCtrl.on_get("/orders", 200, with_policies())
+        http.ClientStubCtrl.on(.Put, .Target { target: POLICY_TARGET }, 200, with_policies())
+        let new = with_policies().replace("<AuthorizationRules>$RULE_APP</AuthorizationRules>", "<AuthorizationRules />")
+        provide { LateAzure(new) } { live_change_policy(cloud_config(""), "orders", "app", .Delete)? }
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}

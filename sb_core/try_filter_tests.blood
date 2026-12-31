@@ -1,0 +1,73 @@
+namespace sb_core
+
+const SHIPPING_SUB: str = "order-events/Subscriptions/shipping-sub"
+const BILLING: str = "order-events/Subscriptions/billing-sub"
+
+priv fn waiting(s: MemStore, path: str) -> u64 fails { SbError } { s.peek(path, .Active, 0, 100)?.len() }
+
+test "the demo delivers a message only where a filter matches it" {
+    let s = MemStore.seeded()
+    let _ = s.send("order-events", MessageDraft { subject: "OrderShipped", message_id: "a" })?
+    assert waiting(s, BILLING)? == 2 && waiting(s, SHIPPING_SUB)? == 0
+    let _ = s.send("order-events", MessageDraft { subject: "OrderCreated", message_id: "b" })?
+    assert waiting(s, BILLING)? == 3 && waiting(s, SHIPPING_SUB)? == 1
+    // The action of a filter is not applied.
+    let _ = s.send("order-events", MessageDraft { message_id: "c", props: [DraftProp { name: "priority", value: "urgent" }] })?
+    let got = s.peek(SHIPPING_SUB, .Active, 0, 100)?
+    assert got.len() == 2 && got[1].props.len() == 1
+}
+
+test "a subscription without filters receives nothing in the demo" {
+    let s = MemStore.seeded()
+    s.delete_rule(BILLING, "$$Default")?
+    let _ = s.send("order-events", MessageDraft { message_id: "a" })?
+    assert waiting(s, BILLING)? == 1
+}
+
+test "a filter is tried on the messages of the subscription and of its neighbours, each once" {
+    let s = MemStore.seeded()
+    // Reaches both subscriptions, so it is read twice.
+    let _ = s.send("order-events", MessageDraft { subject: "OrderCreated", message_id: "both", body: "x" })?
+    let _ = s.send("order-events", MessageDraft { subject: "OrderPaid", message_id: "both", body: "y" })?
+    provide { MemRead(s.clone()) } {
+        let sample = sample_for_filter(SHIPPING_SUB, 100)?
+        assert sample.messages.map { m => m.message_id.clone() } == ["both", "evt-4990", "evt-5012", "both"]
+        assert sample.messages[3].body == "y" && sample.unread.is_empty()
+    }
+}
+
+test "only so many messages are read" {
+    let s = MemStore.seeded()
+    for i in 0..60 { let _ = s.send("order-events", MessageDraft { message_id: "n$i" })? }
+    provide { MemRead(s.clone()) } {
+        // Its own dead letter, and 10 of the 61 that wait on billing.
+        assert sample_for_filter(SHIPPING_SUB, 10)?.messages.len() == 11
+    }
+}
+
+test "a queue or topic has no filter to try" {
+    provide { MemRead(MemStore.seeded()) } {
+        for path in ["orders", "order-events"] {
+            let .Err(e) = try sample_for_filter(path, 100) else { assert false; return }
+            assert error_text(e) == "$path is not a subscription. Filters belong to subscriptions."
+        }
+    }
+}
+
+test "the outcome counts both sides and gives three examples of each" {
+    let msgs: Vec<ServiceBusMessage> = []
+    for i in 0..9 { msgs.push(ServiceBusMessage { sequence_number: i, message_id: "m$i", subject: if i < 4 { "yes" } else { "no" } }) }
+    let trial = try_filter(RuleFilter.Sql { expression: "sys.Label = 'yes'" }.ready()?, msgs)
+    assert trial.headline() == "Matches 4 of 9 messages"
+    assert trial.matching.map { m => m.message_id.clone() } == ["m0", "m1", "m2"]
+    assert trial.others.len() == 3 && trial.unmatched == 5 && trial.cannot_line() == ""
+    let unsure = try_filter(RuleFilter.Sql { expression: "sys.To = 'x'" }.ready()?, msgs.slice(0, 1))
+    assert unsure.headline() == "Matches 0 of 1 message"
+    assert unsure.cannot_line() == "Cannot tell for 1: BusMender does not know sys.To for these messages"
+    assert try_filter(RuleFilter.Sql { expression: "1=1" }.ready()?, []).headline() == NOTHING_TO_TRY
+}
+
+test "an example names the message" {
+    assert example_text(ServiceBusMessage { sequence_number: 4, message_id: "a", subject: "Paid" }) == "a  Paid"
+    assert example_text(ServiceBusMessage { sequence_number: 4 }) == "#4"
+}

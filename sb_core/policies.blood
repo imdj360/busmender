@@ -1,0 +1,259 @@
+namespace sb_core
+
+@derive(Copy, Eq, Show)
+pub struct PolicyRights {
+    receive: bool = false
+    send: bool = false
+    manage: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum PolicyRight {
+    Receive
+    Send
+    Manage
+}
+
+@derive(Eq, Show)
+pub struct Policy {
+    name: str
+    rights: PolicyRights
+}
+
+@derive(Copy, Eq, Show)
+pub enum PolicyEdit {
+    Add { rights: PolicyRights }
+    Delete
+    Renew
+}
+
+/// How many a queue or topic can have.
+pub const POLICY_MAX: u64 = 12
+const POLICY_NAME_MAX: u64 = 256
+const KEY_BYTES: u64 = 32
+
+pub fn PolicyRights.words(r: PolicyRights) -> str {
+    let words: Vec<str> = []
+    if r.receive { words.push("Receive") }
+    if r.send { words.push("Send") }
+    if r.manage { words.push("Manage") }
+    let out = ""
+    for w in words { out = if out.is_empty() { w.clone() } else { "$out, $w" } }
+    out
+}
+
+/// `r` with all that it needs: Azure gives Manage only together with the other two.
+priv fn PolicyRights.completed(r: PolicyRights) -> PolicyRights {
+    if r.manage { PolicyRights { receive: true, send: true, manage: true } } else { r }
+}
+
+/// `r` after a click on the tick of `right`.
+pub fn PolicyRights.toggled(r: PolicyRights, right: PolicyRight) -> PolicyRights {
+    match right {
+        .Receive => PolicyRights { receive: !r.receive, send: r.send, manage: r.manage && !r.receive }
+        .Send => PolicyRights { receive: r.receive, send: !r.send, manage: r.manage && !r.send }
+        .Manage => PolicyRights { receive: r.receive, send: r.send, manage: !r.manage }.completed()
+    }
+}
+
+/// `receive,send` as typed on the command line.
+pub fn parse_rights(typed: str) -> Option<PolicyRights> {
+    let out = PolicyRights {}
+    for word in typed.split(",") {
+        match std.text.ascii_lower_str(word.trim()) {
+            "receive" => { out.receive = true }
+            "send" => { out.send = true }
+            "manage" => { out.manage = true }
+            _ => return .None
+        }
+    }
+    .Some(out.completed())
+}
+
+pub fn check_policy_path(path: str) fails { SbError } {
+    if !is_entity_path(path) || send_target(path) != path {
+        fail SbError.Refused { detail: "only queues and topics have access policies" }
+    }
+}
+
+/// Where each policy of `entry` is written, from its first to past its last character.
+priv fn rule_spans(entry: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    loop {
+        let rest = entry[from..].clone()
+        let .Some((at, end)) = element_span(rest, "AuthorizationRule") else { return out }
+        out.push((from + at, from + end))
+        from += end
+    }
+}
+
+priv fn policy_of(rule: str) -> Policy {
+    Policy {
+        name: setting_value(rule, "KeyName") ?? ""
+        rights: PolicyRights {
+            receive: rule.contains("<AccessRights>Listen</AccessRights>")
+            send: rule.contains("<AccessRights>Send</AccessRights>")
+            manage: rule.contains("<AccessRights>Manage</AccessRights>")
+        }
+    }
+}
+
+/// Names and rights only, never a key.
+pub fn parse_policies(entry: str) -> Vec<Policy> {
+    let out: Vec<Policy> = []
+    for span in rule_spans(entry) {
+        let (from, to) = span
+        out.push(policy_of(entry[from..to].clone()))
+    }
+    out
+}
+
+priv fn span_of(entry: str, name: str) -> (u64, u64) fails { SbError } {
+    for span in rule_spans(entry) {
+        let (from, to) = span
+        if policy_of(entry[from..to].clone()).name == name { return span }
+    }
+    fail no_policy(name)
+}
+
+priv fn no_policy(name: str) -> SbError { SbError.Refused { detail: "there is no policy named '$name'" } }
+
+priv fn check_new_policy(existing: Vec<Policy>, name: str, rights: PolicyRights) fails { SbError } {
+    if name.is_empty() || name.len() > POLICY_NAME_MAX || !has_only(name, "._-") {
+        fail SbError.Refused { detail: "a policy's name is 1 to $POLICY_NAME_MAX letters, digits, and . _ -" }
+    }
+    if !rights.receive && !rights.send && !rights.manage { fail SbError.Refused { detail: "give the policy at least one right" } }
+    if existing.any({ p => std.text.eq_ignore_ascii_case(p.name, name) }) {
+        fail SbError.Refused { detail: "there is already a policy named '$name'" }
+    }
+    if existing.len() >= POLICY_MAX { fail SbError.Refused { detail: "a queue or topic can have $POLICY_MAX policies" } }
+}
+
+/// Two keys in Base64, from the random bytes that are passed in.
+priv fn two_keys(random: Vec<u8>) -> (str, str) fails { SbError } {
+    if random.len() != 2 * KEY_BYTES { fail SbError.Unsupported { detail: "could not make the keys" } }
+    let first = random.slice(0, KEY_BYTES)
+    let second = random.slice(KEY_BYTES, 2 * KEY_BYTES)
+    (std.enc.base64_str(first.view_of(), .Standard), std.enc.base64_str(second.view_of(), .Standard))
+}
+
+priv fn new_rule(name: str, rights: PolicyRights, random: Vec<u8>) -> str fails { SbError } {
+    let (primary, secondary) = two_keys(random)?
+    let listed = ""
+    if rights.receive { listed.push("<AccessRights>Listen</AccessRights>") }
+    if rights.send { listed.push("<AccessRights>Send</AccessRights>") }
+    if rights.manage { listed.push("<AccessRights>Manage</AccessRights>") }
+    "<AuthorizationRule i:type=\"SharedAccessAuthorizationRule\" xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\"><ClaimType>SharedAccessKey</ClaimType><ClaimValue>None</ClaimValue><Rights>$listed</Rights><KeyName>$name</KeyName><PrimaryKey>$primary</PrimaryKey><SecondaryKey>$secondary</SecondaryKey></AuthorizationRule>"
+}
+
+priv fn with_rule_added(entry: str, rule: str) -> str fails { SbError } {
+    let block = "<AuthorizationRules>$rule</AuthorizationRules>"
+    if element_span(entry, "AuthorizationRules") is .Some((from, to)) {
+        let closing = "</AuthorizationRules>"
+        if !entry[from..to].ends_with(closing) { return "${entry[0..from]}$block${entry[to..]}" }
+        return "${entry[0..to - closing.len()]}$rule${entry[to - closing.len()..]}"
+    }
+    let kind: EntityKind = if entry.contains("<TopicDescription") { .Topic } else { .Queue }
+    let .Some(at) = insert_at(entry, kind, "AuthorizationRules") else {
+        fail SbError.Protocol { detail: "Service Bus did not return the description of the entity" }
+    }
+    "${entry[0..at]}$block${entry[at..]}"
+}
+
+priv fn with_keys(rule: str, random: Vec<u8>) -> str fails { SbError } {
+    let (primary, secondary) = two_keys(random)?
+    let out = rule.clone()
+    for pair in [("PrimaryKey", primary), ("SecondaryKey", secondary)] {
+        let (element, key) = pair
+        let .Some((from, to)) = element_span(out, element) else { fail SbError.Protocol { detail: "Service Bus did not return the keys of the policy" } }
+        out = "${out[0..from]}<$element>$key</$element>${out[to..]}"
+    }
+    out
+}
+
+/// The description of a queue or topic with one change of its policies, and all else byte for byte
+/// as it was. `random` holds two keys' worth of bytes to add or renew one.
+pub fn edit_policies(entry: str, name: str, edit: PolicyEdit, random: Vec<u8>) -> str fails { SbError } {
+    match edit {
+        .Add { rights } => {
+            let wanted = rights.completed()
+            check_new_policy(parse_policies(entry), name, wanted)?
+            with_rule_added(entry, new_rule(name, wanted, random)?)?
+        }
+        .Delete => {
+            let (from, to) = span_of(entry, name)?
+            let out = "${entry[0..from]}${entry[to..]}"
+            out.replace("<AuthorizationRules></AuthorizationRules>", "<AuthorizationRules />")
+        }
+        .Renew => {
+            let (from, to) = span_of(entry, name)?
+            "${entry[0..from]}${with_keys(entry[from..to].clone(), random)?}${entry[to..]}"
+        }
+    }
+}
+
+/// The primary key of a policy. A secret: put it on the clipboard or print it at once, and keep it
+/// nowhere else.
+pub fn policy_key(entry: str, name: str) -> str fails { SbError } {
+    let (from, to) = span_of(entry, name)?
+    let key = setting_value(entry[from..to].clone(), "PrimaryKey") ?? ""
+    if key.is_empty() { fail SbError.Refused { detail: "Service Bus did not give the key of '$name'; that takes the right to manage" } }
+    key
+}
+
+/// Every key that `entry` holds, to take them out of anything that is shown.
+pub fn policy_keys(entry: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for span in rule_spans(entry) {
+        let (from, to) = span
+        for element in ["PrimaryKey", "SecondaryKey"] {
+            if setting_value(entry[from..to].clone(), element) is .Some(key) && !key.is_empty() { out.push(key.clone()) }
+        }
+    }
+    out
+}
+
+/// What a connection string of a policy is made of. It holds a key, so it has no `Show`.
+pub struct PolicyAccess {
+    host: str
+    entity: str
+    name: str
+    key: str
+}
+
+pub fn PolicyAccess.connection_string(a: PolicyAccess) -> str {
+    "Endpoint=sb://${a.host}/;SharedAccessKeyName=${a.name};SharedAccessKey=${a.key};EntityPath=${a.entity}"
+}
+
+priv fn MemStore.policy_bucket(s: MemStore, path: str) -> u64 fails { SbError } {
+    check_policy_path(path)?
+    for i in 0..s.buckets.len() { if s.buckets[i].entity.path == path { return i } }
+    fail SbError.EntityNotFound { path: path.clone() }
+}
+
+pub fn MemStore.policies(s: MemStore, path: str) -> Vec<Policy> fails { SbError } {
+    s.buckets[s.policy_bucket(path)?].policies.clone()
+}
+
+/// The sample data holds no keys, so renewing changes nothing.
+pub fn MemStore.edit_policies(mut s: MemStore, path: str, name: str, edit: PolicyEdit) fails { SbError } {
+    let at = s.policy_bucket(path)?
+    let old = s.buckets[at].policies.clone()
+    let new: Vec<Policy> = []
+    if edit is .Add { rights } {
+        let wanted = rights.completed()
+        check_new_policy(old, name, wanted)?
+        new = old.clone()
+        new.push(Policy { name: name.clone(), rights: wanted })
+    } else {
+        if !old.any({ p => p.name == name }) { fail no_policy(name) }
+        for p in old { if edit == .Renew || p.name != name { new.push(p.clone()) } }
+    }
+    s.buckets[at].policies = new
+}
+
+pub fn MemStore.policy_connection(s: MemStore, host: str, path: str, name: str) -> str fails { SbError } {
+    if !s.policies(path)?.any({ p => p.name == name }) { fail no_policy(name) }
+    PolicyAccess { host: host.clone(), entity: path.clone(), name: name.clone(), key: "made-up-key-not-a-real-key" }.connection_string()
+}

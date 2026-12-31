@@ -27,13 +27,13 @@ fn send_msg(mut s: sb_app.AppState, move msg: sb_app.Msg) {
     sb_app.apply_msg(mut s, move msg, mut cmds)
 }
 
-fn run_pending(mut s: sb_app.AppState) needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, sb_client.AccessTokens } {
+fn run_pending(mut s: sb_app.AppState) needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, sb_client.AccessTokens } {
     let .Some(job) = s.take_live_job() else { assert false; return }
     s.apply_live_result(sb_client.run_live_job(job))
 }
 
 test "edited live replay goes to the typed target and removes the original" {
-    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{})
         defer b.stop()
         let s = live_state(b.port, "orders")
@@ -53,7 +53,7 @@ test "edited live replay goes to the typed target and removes the original" {
 }
 
 test "live subscription replay goes to the topic" {
-    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{})
         defer b.stop()
         let s = live_state(b.port, "order-events/Subscriptions/billing-sub")
@@ -67,7 +67,7 @@ test "live subscription replay goes to the topic" {
 }
 
 test "replay never loses a message to duplicate detection" {
-    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{ detect_duplicates: true })
         defer b.stop()
         let s = live_state(b.port, "dedup")
@@ -85,7 +85,7 @@ test "replay never loses a message to duplicate detection" {
 }
 
 test "live edit of an active message keeps what was not edited and leaves the original" {
-    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{ active_messages: 1 })
         defer b.stop()
         let s = live_state(b.port, "orders")
@@ -111,7 +111,7 @@ test "live edit of an active message keeps what was not edited and leaves the or
 }
 
 test "a whole group is replayed to a queue that detects duplicates" {
-    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 60, detect_duplicates: true, short_peeks: true })
         defer b.stop()
         let s = live_state(b.port, "dedup")
@@ -138,7 +138,7 @@ test "a whole group is replayed to a queue that detects duplicates" {
 }
 
 test "a purge empties a large dead-letter queue" {
-    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 510 })
         defer b.stop()
         let s = live_state(b.port, "orders")
@@ -156,7 +156,7 @@ test "a purge empties a large dead-letter queue" {
 }
 
 test "emptying a live queue leaves the scheduled message and the dead letters" {
-    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, active_messages: 6, second_scheduled: true })
         defer b.stop()
         let s = live_state(b.port, "orders")
@@ -176,7 +176,7 @@ test "emptying a live queue leaves the scheduled message and the dead letters" {
 }
 
 test "a trial replays five, looks for the copies, and then replays the rest" {
-    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 30 })
         defer b.stop()
         let s = live_state(b.port, "orders")
@@ -200,7 +200,7 @@ test "a trial replays five, looks for the copies, and then replays the rest" {
 }
 
 test "all failed messages move to another queue" {
-    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 230, active_messages: 2 })
         defer b.stop()
         let s = live_state(b.port, "orders")
@@ -219,7 +219,7 @@ test "all failed messages move to another queue" {
 }
 
 test "a message is found in every queue, and opens from the trace" {
-    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 90, active_messages: 2 })
         defer b.stop()
         std.sys.write_text("Config.json", r#"{"UserConfig":{"Namespaces":[{"Name":"n","Queues":[{"Name":"orders"},{"Name":"dedup"}]}]}}"#)?

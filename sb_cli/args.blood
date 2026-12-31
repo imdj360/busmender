@@ -62,6 +62,8 @@ pub enum Command {
     CancelAll { entity: str, confirmed: bool }
     /// The filters of a subscription.
     Filters { entity: str }
+    /// Says which messages that are there now a filter would match; changes nothing.
+    TryFilter { entity: str, filter: sb_core.RuleFilter, max: u32 }
     AddFilter { entity: str, name: str, filter: sb_core.RuleFilter, action: str }
     /// Keeps the parts that are `.None`.
     ChangeFilter { entity: str, name: str, filter: Option<sb_core.RuleFilter>, action: Option<str> }
@@ -75,6 +77,15 @@ pub enum Command {
     ChangeSettings { entity: str, changes: Vec<sb_core.EntitySetting>, confirmed: bool }
     /// Creates `path` with the settings of `like`.
     Create { path: str, like: str }
+    /// The names and rights of the access policies of a queue or topic.
+    Policies { entity: str }
+    AddPolicy { entity: str, name: str, rights: sb_core.PolicyRights }
+    /// Without `confirmed`, only tells what it would do.
+    DeletePolicy { entity: str, name: str, confirmed: bool }
+    /// Replaces both keys. Without `confirmed`, only tells what it would do.
+    RenewPolicy { entity: str, name: str, confirmed: bool }
+    /// Prints the connection string of a policy, which holds its key.
+    PolicyConnection { entity: str, name: str }
     /// Names of the templates that the app saved.
     Templates
     /// The newest `max` lines of the log of changes.
@@ -110,7 +121,7 @@ const FLAGS: [str; 11] = ["--new-ids", "--help", "--json", "--demo", "--emulator
 /// Whether running `c` changes entities or filters.
 pub fn Command.manages(c: Command) -> bool {
     match c {
-        .AddFilter { .. } | .ChangeFilter { .. } | .DeleteFilter { confirmed: true, .. } | .Delete { confirmed: true, .. } | .ChangeSettings { confirmed: true, .. } | .Create { .. } => true
+        .AddFilter { .. } | .ChangeFilter { .. } | .DeleteFilter { confirmed: true, .. } | .Delete { confirmed: true, .. } | .ChangeSettings { confirmed: true, .. } | .Create { .. } | .AddPolicy { .. } | .DeletePolicy { confirmed: true, .. } | .RenewPolicy { confirmed: true, .. } => true
         _ => false
     }
 }
@@ -153,6 +164,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let action: Option<str> = .None
     let changes: Vec<sb_core.EntitySetting> = []
     let like = ""
+    let rights = ""
 
     if args.is_empty() { return Invocation { command: .Help } }
     refuse_connection_strings(args)?
@@ -236,6 +248,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             "--body" => { draft.body = value_of(args, a, inline, mut i)? }
             "--at" => { at = .Some(value_of(args, a, inline, mut i)?) }
             "--name" => { filter_name = value_of(args, a, inline, mut i)? }
+            "--rights" => { rights = value_of(args, a, inline, mut i)? }
             "--sql" => { sql = .Some(value_of(args, a, inline, mut i)?) }
             "--match" => {
                 let typed = value_of(args, a, inline, mut i)?
@@ -382,11 +395,40 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
                 Command.ChangeFilter { entity, name: filter_name, filter: wanted, action }
             }
         }
+        "try-filter" => {
+            max_words = 2
+            for o in ["--sql", "--match", "--max"] { options.push(o.clone()) }
+            let .Some(f) = filter_of(sql, conditions)? else { fail UsageError { detail: "give the filter to try with --sql or --match" } }
+            Command.TryFilter { entity, filter: f, max: (max ?? sb_core.TRY_REACH.to_u64()).to_u32() }
+        }
         "delete-filter" => {
             max_words = 2
             for o in ["--name", "--yes"] { options.push(o.clone()) }
             need_name(filter_name)?
             Command.DeleteFilter { entity, name: filter_name, confirmed }
+        }
+        "policies" => {
+            max_words = 2
+            Command.Policies { entity }
+        }
+        "add-policy" => {
+            max_words = 2
+            for o in ["--name", "--rights"] { options.push(o.clone()) }
+            need_policy_name(filter_name)?
+            let allowed = sb_core.parse_rights(rights) ?? fail UsageError { detail: "--rights takes receive, send and manage, separated by commas" }
+            Command.AddPolicy { entity, name: filter_name, rights: allowed }
+        }
+        "delete-policy" | "renew-policy" => {
+            max_words = 2
+            for o in ["--name", "--yes"] { options.push(o.clone()) }
+            need_policy_name(filter_name)?
+            if name == "delete-policy" { Command.DeletePolicy { entity, name: filter_name, confirmed } } else { Command.RenewPolicy { entity, name: filter_name, confirmed } }
+        }
+        "policy-connection" => {
+            max_words = 2
+            options = ["--demo", "--emulator", "--saved", "--name"]
+            need_policy_name(filter_name)?
+            Command.PolicyConnection { entity, name: filter_name }
         }
         "delete" => {
             max_words = 2
@@ -464,6 +506,10 @@ priv fn namespace_address(text: str) -> str fails { UsageError } {
     text.clone()
 }
 
+priv fn need_policy_name(name: str) fails { UsageError } {
+    if name.is_empty() { fail UsageError { detail: "--name is missing; 'busmender policies' lists the names" } }
+}
+
 priv fn need_name(name: str) fails { UsageError } {
     if name.is_empty() { fail UsageError { detail: "--name is missing; 'busmender filters' lists the names" } }
 }
@@ -520,12 +566,18 @@ pub fn with_entity(command: Command, fallback: str) -> Command fails { UsageErro
         .Cancel { entity, seqs, confirmed } => .Cancel { entity: entity_or(entity, fallback)?, seqs: seqs.clone(), confirmed }
         .CancelAll { entity, confirmed } => .CancelAll { entity: entity_or(entity, fallback)?, confirmed }
         .Filters { entity } => .Filters { entity: entity_or(entity, fallback)? }
+        .TryFilter { entity, filter, max } => .TryFilter { entity: entity_or(entity, fallback)?, filter: filter.clone(), max }
         .Settings { entity } => .Settings { entity: entity_or(entity, fallback)? }
         .ChangeSettings { entity, changes, confirmed } => .ChangeSettings { entity: entity_or(entity, fallback)?, changes: changes.clone(), confirmed }
         .AddFilter { entity, name, filter, action } => .AddFilter { entity: entity_or(entity, fallback)?, name: name.clone(), filter: filter.clone(), action: action.clone() }
         .ChangeFilter { entity, name, filter, action } => .ChangeFilter { entity: entity_or(entity, fallback)?, name: name.clone(), filter: filter.clone(), action: action.clone() }
         .DeleteFilter { entity, name, confirmed } => .DeleteFilter { entity: entity_or(entity, fallback)?, name: name.clone(), confirmed }
         .Reasons { entity, max } => .Reasons { entity: entity_or(entity, fallback)?, max }
+        .Policies { entity } => .Policies { entity: entity_or(entity, fallback)? }
+        .AddPolicy { entity, name, rights } => .AddPolicy { entity: entity_or(entity, fallback)?, name: name.clone(), rights }
+        .DeletePolicy { entity, name, confirmed } => .DeletePolicy { entity: entity_or(entity, fallback)?, name: name.clone(), confirmed }
+        .RenewPolicy { entity, name, confirmed } => .RenewPolicy { entity: entity_or(entity, fallback)?, name: name.clone(), confirmed }
+        .PolicyConnection { entity, name } => .PolicyConnection { entity: entity_or(entity, fallback)?, name: name.clone() }
         _ => command.clone()
     }
 }

@@ -1,0 +1,80 @@
+namespace sb_cli
+
+const POLICY_RULE: str = r#"<AuthorizationRule i:type="SharedAccessAuthorizationRule"><ClaimType>SharedAccessKey</ClaimType><ClaimValue>None</ClaimValue><Rights><AccessRights>Listen</AccessRights><AccessRights>Send</AccessRights></Rights><KeyName>app</KeyName><PrimaryKey>made-up-primary</PrimaryKey><SecondaryKey>made-up-secondary</SecondaryKey></AuthorizationRule>"#
+
+priv fn description() -> str {
+    "<entry xmlns=\"http://www.w3.org/2005/Atom\"><content type=\"application/xml\"><QueueDescription xmlns=\"x\"><LockDuration>PT1M</LockDuration><AuthorizationRules>$POLICY_RULE</AuthorizationRules><Status>Active</Status></QueueDescription></content></entry>"
+}
+
+priv fn namespace_config() -> sb_core.ConnectionConfig {
+    sb_core.ConnectionConfig { mode: .AzureCloud, endpoint_host: "test-ns.servicebus.windows.net", shared_access_key_name: "app", shared_access_key: "made-up-own", entity_path: "orders" }
+}
+
+priv fn policy_line(line: str, terminal: bool) -> Output needs { http.Client, std.sys.Clock, std.sys.Random, sb_client.AccessTokens } fails { sb_core.SbError, UsageError } {
+    run_policy(parse_args(line.split(" "))?, namespace_config(), terminal)?
+}
+
+priv fn no_key(out: Output) -> bool { !out.text.contains("made-up") && !out.note.contains("made-up") }
+
+test "the policy commands are read from their words" {
+    assert parse_args(["policies", "orders", "--json"])?.command == .Policies { entity: "orders" }
+    assert parse_args(["add-policy", "orders", "--name", "w", "--rights", "receive,send"])?.command == .AddPolicy { entity: "orders", name: "w", rights: sb_core.PolicyRights { receive: true, send: true } }
+    assert parse_args(["delete-policy", "--name", "w"])?.command == .DeletePolicy { entity: "", name: "w", confirmed: false }
+    assert parse_args(["renew-policy", "orders", "--name", "w", "--yes"])?.command == .RenewPolicy { entity: "orders", name: "w", confirmed: true }
+    assert parse_args(["policy-connection", "orders", "--name", "w"])?.command == .PolicyConnection { entity: "orders", name: "w" }
+    assert with_entity(.Policies { entity: "" }, "orders")? == .Policies { entity: "orders" }
+    assert with_entity(.PolicyConnection { entity: "", name: "w" }, "orders")? == .PolicyConnection { entity: "orders", name: "w" }
+    for line in ["add-policy orders --rights send", "add-policy orders --name w", "add-policy orders --name w --rights read", "delete-policy orders", "renew-policy orders", "policy-connection orders", "policies orders --name w", "add-policy orders --name w --rights send --demo", "delete-policy orders --name w --yes --demo"] {
+        assert (try parse_args(line.split(" "))) is .Err(_)
+    }
+}
+
+test "the policies are listed without a key" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
+        http.ClientStubCtrl.on_get("/orders", 200, description())
+        let out = policy_line("policies orders", true)?
+        assert out.text.contains("NAME") && out.text.contains("app") && out.text.contains("Receive, Send") && no_key(out)
+        let json = policy_line("policies orders --json", true)?
+        assert json.text.contains("\"name\": \"app\"") && json.text.contains("\"receive\"") && no_key(json)
+    }
+}
+
+test "a policy is added, and deleted or renewed only with yes" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
+        http.ClientStubCtrl.on_get("/orders", 200, description())
+        http.ClientStubCtrl.on(.Put, .Target { target: "/orders?api-version=2021-05" }, 200, description())
+        for line in ["delete-policy orders --name app", "renew-policy orders --name app"] {
+            let preview = policy_line(line, true)?
+            assert preview.text.starts_with("Would ") && preview.note.contains("--yes") && preview.note.contains("BusMender is connected with this policy")
+            assert preview.tally is .None && no_key(preview)
+        }
+        for r in http.ClientStubCtrl.requests() { assert r.method == .Get }
+        let gone = parse_args(["delete-policy", "orders", "--name", "gone"])?
+        assert (try run_policy(gone, namespace_config(), true)) is .Err(_)
+        let added = policy_line("add-policy orders --name worker --rights manage", true)?
+        assert added.text == "Added the policy worker on orders." && added.tally == .Some(Tally { count: 1 }) && no_key(added)
+        let renewed = policy_line("renew-policy orders --name app --yes", true)?
+        assert renewed.text == "Made new keys for the policy app on orders." && renewed.note.contains("connected with this policy") && no_key(renewed)
+        let deleted = policy_line("delete-policy orders --name app --yes --json", true)?
+        assert deleted.text.contains("\"deleted\": \"app\"") && deleted.tally == .Some(Tally { count: 1 })
+    }
+}
+
+test "the connection string is printed to a file or a program, not to the screen" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
+        http.ClientStubCtrl.on_get("/orders", 200, description())
+        let screen = policy_line("policy-connection orders --name app", true)?
+        assert screen.failed && screen.text.is_empty() && screen.note.contains("terminal") && no_key(screen)
+        assert http.ClientStubCtrl.request_count() == 0
+        let piped = policy_line("policy-connection orders --name app", false)?
+        assert !piped.failed && piped.text == "Endpoint=sb://test-ns.servicebus.windows.net/;SharedAccessKeyName=app;SharedAccessKey=made-up-primary;EntityPath=orders"
+        assert piped.note.contains("password") && !piped.note.contains("made-up") && piped.tally is .None
+    }
+}
+
+test "the policies of the sample data are listed" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
+        let out = run_policy(parse_args(["policies", "orders", "--demo"])?, sb_core.ConnectionConfig.demo(), true)?
+        assert out.text.contains("reporting") && http.ClientStubCtrl.request_count() == 0
+    }
+}

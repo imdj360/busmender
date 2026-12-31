@@ -1,7 +1,7 @@
 namespace sb_e2e
 
 test "a message scheduled in the window can be cancelled there" {
-    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
         let b = sb_testbroker.Broker.start(.{})
         defer b.stop()
         let s = live_state(b.port, "orders")

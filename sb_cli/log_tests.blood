@@ -126,13 +126,23 @@ test "every command that changes something is logged" {
         "add-filter t/Subscriptions/s --name n --sql a=1", "change-filter t/Subscriptions/s --name n --sql a=1",
         "delete-filter t/Subscriptions/s --name n --yes", "delete orders --yes", "change-settings orders --status paused --yes",
         "create b --like orders",
+        "add-policy orders --name n --rights send", "delete-policy orders --name n --yes", "renew-policy orders --name n --yes",
     ]
     for line in changing {
         let command = parse_args(line.split(" "))?.command
         assert command.changes() || command.manages()
         assert wanted(command) is .Some(_)
     }
-    for line in ["cancel orders --all", "change-settings orders --status paused", "settings orders", "peek orders"] {
+    for line in ["policies orders", "policy-connection orders --name n", "delete-policy orders --name n", "cancel orders --all", "change-settings orders --status paused", "settings orders", "peek orders"] {
         assert wanted(parse_args(line.split(" "))?.command) is .None
+    }
+}
+
+test "a change of a policy is logged with the name of the policy" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let command = parse_args(["renew-policy", "orders", "--name", "app", "--yes"])?.command
+        assert record_change(to_log("command line"), command, .Ok(Output { text: "", tally: .Some(Tally { count: 1 }) })) == ""
+        let lines = sb_core.read_changes(CLI_LOG, 5)
+        assert lines.len() == 1 && lines[0].change == "renew policy" && lines[0].entity == "orders" && lines[0].target == "app"
     }
 }

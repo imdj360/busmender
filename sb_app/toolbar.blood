@@ -68,7 +68,7 @@ fn draw_queue_bar(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
     if s.has_several_namespaces() { note = "In ${namespace_name(s.namespace_label, s.config)}" }
     if !topic.is_empty() { note = if note.is_empty() { "Subscription of $topic" } else { "$note, subscription of $topic" } }
     // What the buttons to the right leave over.
-    let name_w = std.num.max(width - 460.0, 120.0)
+    let name_w = std.num.max(width - 535.0, 120.0)
 
     v.row("queue_bar", ui.Box { w: .Fill, h: ui.Sizing.fixed(QUEUE_BAR_H), gap: 8.0, align: .Center, style: bar_st }) { mut v =>
         v.col("ent_names", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
@@ -82,6 +82,9 @@ fn draw_queue_bar(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
             v.button_styled("tab_dlq", "Failed $failed", segment_style(mut v, s.sub_queue.is_dlq()), .SelectSubQueue { sq: .DeadLetter })
         }
         v.spacer("qb_sp", .Fill, .Hug)
+        let watching = s.is_watching()
+        v.button_styled("btn_watch", if watching { "Watching" } else { "Watch" }, if watching { btn_primary_style(mut v, true) } else { btn_secondary_style(mut v) }, .Watch { act: .Toggle })
+        v.describe_label(if watching { s.watch_note() } else { "Watch for new messages" })
         v.button_styled("btn_refresh", "Refresh", btn_secondary_style(mut v), .Refresh)
         v.button_styled("btn_send", "+ Send", if s.can_write() { btn_secondary_style(mut v) } else { btn_primary_style(mut v, false) }, .OpenSendModal)
         v.button_styled("btn_more", "···", btn_secondary_style(mut v), .OpenMenu)

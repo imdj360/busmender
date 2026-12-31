@@ -1,0 +1,149 @@
+namespace sb_app
+
+const TRY_SUB: str = "events/Subscriptions/billing"
+const DEMO_SUB: str = "order-events/Subscriptions/shipping-sub"
+
+fn try_it(mut s: AppState) { send_msg(mut s, .TryFilter { act: .Run }) }
+
+/// A new filter with this SQL, on a live subscription.
+fn typing_state(sql: str) -> AppState {
+    let s = live_state(1u16, TRY_SUB)
+    send_msg(mut s, .OpenRules { path: TRY_SUB })
+    let .Some(.ReadRules { request }) = s.take_live_job() else { assert false; return s }
+    s.apply_live_result(.ReadRules { request, rules: [], error: "" })
+    send_msg(mut s, .NewRule)
+    send_msg(mut s, .SetRuleField { field: .Filter, text: sql.clone() })
+    s
+}
+
+fn AppState.take_try(mut s: AppState) -> sb_client.SettingsRequest {
+    if s.take_live_job() is .Some(.TryFilter { request }) { return request.clone() }
+    assert false
+    sb_client.SettingsRequest { id: 0, config: s.config.clone(), path: "" }
+}
+
+fn two_messages() -> sb_core.FilterSample {
+    sb_core.FilterSample {
+        messages: [
+            sb_core.ServiceBusMessage { sequence_number: 1, message_id: "a", subject: "OrderCreated" },
+            sb_core.ServiceBusMessage { sequence_number: 2, message_id: "b", subject: "OrderPaid" },
+        ]
+    }
+}
+
+fn AppState.outcome(s: AppState) -> str {
+    if s.rules.trial.result is .Some(t) { return t.headline() }
+    ""
+}
+
+fn form_card() -> ui.Id { ui.Id.root().child("root").child("rul_backdrop").child("rul_card") }
+
+test "Try It reads the messages in the background and says what matches" {
+    let s = typing_state("sys.Label = 'OrderCreated'")
+    s.read_only = true
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, form_card().child("rf_btns").child("rf_try"))
+    let request = s.take_try()
+    assert request.path == TRY_SUB && s.rules.trial.loading && s.is_working()
+    try_it(mut s)
+    assert s.take_live_job() is .None
+    s.apply_live_result(.TryFilter { request, sample: two_messages(), error: "" })
+    assert !s.rules.trial.loading && s.outcome() == "Matches 1 of 2 messages" && !s.is_working()
+}
+
+test "an edit clears the outcome and the next try reads nothing again" {
+    let s = typing_state("sys.Label = 'OrderCreated'")
+    try_it(mut s)
+    let request = s.take_try()
+    s.apply_live_result(.TryFilter { request, sample: two_messages(), error: "" })
+    send_msg(mut s, .SetRuleField { field: .Filter, text: "sys.Label LIKE 'Order%'" })
+    assert s.outcome() == ""
+    try_it(mut s)
+    assert s.take_live_job() is .None && s.outcome() == "Matches 2 of 2 messages"
+    send_msg(mut s, .SetRuleKind { uses_match: true })
+    assert s.outcome() == ""
+    send_msg(mut s, .SetRuleField { field: .Filter, text: "sys.Label=OrderPaid" })
+    try_it(mut s)
+    assert s.outcome() == "Matches 1 of 2 messages"
+    send_msg(mut s, .LeaveRuleForm)
+    send_msg(mut s, .NewRule)
+    assert s.outcome() == "" && s.rules.trial.sample.is_some()
+}
+
+test "a filter edited while the messages are read is not judged" {
+    let s = typing_state("1=1")
+    try_it(mut s)
+    let request = s.take_try()
+    send_msg(mut s, .SetRuleField { field: .Filter, text: "1=0" })
+    s.apply_live_result(.TryFilter { request, sample: two_messages(), error: "" })
+    assert s.outcome() == "" && s.rules.trial.sample.is_some()
+}
+
+test "a filter that cannot be tried says where, and reads nothing" {
+    let s = typing_state("sys.Label = newid()")
+    try_it(mut s)
+    assert s.rules.trial.error == "This filter cannot be tried here: BusMender cannot try the function newid() (column 13)."
+    assert s.take_live_job() is .None
+    send_msg(mut s, .SetRuleField { field: .Filter, text: " " })
+    try_it(mut s)
+    assert s.rules.trial.error.contains("empty") && s.take_live_job() is .None
+}
+
+test "a read that fails says why, and can be tried again" {
+    let s = typing_state("1=1")
+    try_it(mut s)
+    let request = s.take_try()
+    s.apply_live_result(.TryFilter { request, sample: sb_core.FilterSample {}, error: "timed out" })
+    assert s.rules.trial.error == "Could not read the messages: timed out"
+    try_it(mut s)
+    let _ = s.take_try()
+}
+
+test "messages that arrive late do not fill another dialog" {
+    let s = typing_state("1=1")
+    try_it(mut s)
+    let request = s.take_try()
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .OpenRules { path: "events/Subscriptions/other" })
+    s.apply_live_result(.TryFilter { request, sample: two_messages(), error: "" })
+    assert s.rules.trial.sample is .None && s.tries_running == 0
+}
+
+test "no messages to try with says so" {
+    let s = typing_state("1=1")
+    try_it(mut s)
+    let request = s.take_try()
+    s.apply_live_result(.TryFilter { request, sample: sb_core.FilterSample {}, error: "" })
+    assert s.outcome() == "There are no messages to try it with."
+}
+
+test "demo mode tries a filter at once" {
+    let s = AppState.initial(sb_core.ConnectionConfig {}, false, "test")
+    send_msg(mut s, .OpenRules { path: DEMO_SUB })
+    send_msg(mut s, .EditRule { name: "created-orders" })
+    try_it(mut s)
+    assert s.outcome() == "Matches 2 of 2 messages" && s.take_live_job() is .None
+}
+
+test "the filter dialog with an outcome fits in the smallest window" {
+    let s = typing_state("sys.To = 'x' OR sys.Label = 'OrderCreated'")
+    send_msg(mut s, .SetRuleKind { uses_match: true })
+    send_msg(mut s, .SetRuleField { field: .Filter, text: "sys.Label=OrderCreated" })
+    try_it(mut s)
+    let request = s.take_try()
+    let msgs: Vec<sb_core.ServiceBusMessage> = []
+    for i in 0..10 { msgs.push(sb_core.ServiceBusMessage { sequence_number: i, message_id: "a-very-long-message-id-0123456789-0123456789-$i", subject: if i < 5 { "OrderCreated" } else { "AnotherRatherLongSubjectOfAMessage" } }) }
+    for i in 10..13 { msgs.push(sb_core.ServiceBusMessage { sequence_number: i }) }
+    s.apply_live_result(.TryFilter { request, sample: sb_core.FilterSample { messages: msgs, unread: ["audit", "shipping"] }, error: "" })
+    s.rules.error = "Service Bus refused: there was an error parsing the SQL expression"
+    s.read_only = true
+    let scene = ui.Scene.open<Msg>(1024, 960.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let .Some(card) = scene.rect_of(form_card()) else { assert false; return }
+    assert card.y >= 0.0 && card.bottom() <= 600.0
+    let .Some(go) = scene.rect_of(form_card().child("rf_btns").child("rf_try")) else { assert false; return }
+    assert go.bottom() <= card.bottom()
+    let .Some(note) = scene.rect_of(form_card().child("rf_outcome")) else { assert false; return }
+    assert note.bottom() <= go.y
+}

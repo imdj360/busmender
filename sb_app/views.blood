@@ -64,6 +64,8 @@ priv fn draw_window(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             .CopyAcross => draw_copy_across_modal(s, mut v)
             .CancelAll => draw_cancel_all_modal(s, mut v)
             .Log => draw_log_modal(s, mut v)
+            .Policies => draw_policies_modal(s, mut v)
+            .Compare => draw_compare_modal(s, mut v)
             .None => ()
         }
     }
@@ -407,6 +409,7 @@ priv fn draw_entity_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
                 }
                 v.text("ef_fixed", if f.is_new() { "Sessions and duplicate detection cannot be changed later." } else { "Azure cannot change sessions and duplicate detection of an existing entity." }, note_st)
             }
+            if !f.is_new() && !f.loading && f.kind != .Subscription { draw_entity_policies(mut v, f) }
             let copy_note = s.copy_note()
             if !copy_note.is_empty() { v.text_box("ef_copied", copy_note, .Fill, .Hug, note_st) }
             if !f.error.is_empty() { v.text_box("ef_error", f.error, .Fill, .Hug, text_style(mut v, col_red(), font_regular(12.0))) }

@@ -1,0 +1,57 @@
+namespace sb_cli
+
+/// Reads messages of the subscription and says which of them `filter` would match.
+fn run_try_filter(entity: str, filter: sb_core.RuleFilter, max: u32, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    // Before reading: a filter that cannot be tried needs no messages.
+    let ready = filter.ready()?
+    let sample = sb_core.sample_for_filter(entity, max)?
+    let trial = sb_core.try_filter(ready, sample.messages)
+    if json { return Output { text: trial_to_json(trial, sample) } }
+    let text = trial.headline()
+    if trial.total > 0 {
+        add_examples(mut text, "Matching", trial.matching)
+        add_examples(mut text, "Not matching", trial.others)
+    }
+    let cannot = trial.cannot_line()
+    if !cannot.is_empty() { text.push("\n${printable(cannot)}") }
+    let note = if trial.total > 0 { sb_core.TRIED_HERE.clone() } else { "" }
+    if !sample.unread.is_empty() { note = "${printable(sample.unread_line())}\n$note" }
+    Output { text, note }
+}
+
+priv fn add_examples(mut text: str, title: str, messages: Vec<sb_core.ServiceBusMessage>) {
+    if messages.is_empty() { return }
+    text.push("\n$title:")
+    for m in messages { text.push("\n  ${printable(sb_core.example_text(m))}") }
+}
+
+priv fn trial_to_json(trial: sb_core.FilterTrial, sample: sb_core.FilterSample) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("total", trial.total)
+    w.field_u64("matched", trial.matched)
+    w.field_u64("notMatched", trial.unmatched)
+    w.field_u64("cannotTell", trial.unsure())
+    w.field_str("reason", trial.reason)
+    write_examples(mut w, "matching", trial.matching)
+    write_examples(mut w, "notMatching", trial.others)
+    w.key("unread")
+    w.begin_array()
+    for name in sample.unread { w.str(name) }
+    w.end_array()
+    w.end_object()
+    pretty(w.finish())
+}
+
+priv fn write_examples(mut w: std.json.Writer, key: str, messages: Vec<sb_core.ServiceBusMessage>) {
+    w.key(key)
+    w.begin_array()
+    for m in messages {
+        w.begin_object()
+        w.field_u64("sequenceNumber", m.sequence_number)
+        w.field_str("messageId", m.message_id)
+        w.field_str("subject", m.subject)
+        w.end_object()
+    }
+    w.end_array()
+}

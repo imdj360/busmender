@@ -18,7 +18,11 @@ pub fn live_entity_settings(
     cfg: sb_core.ConnectionConfig,
     path: str,
 ) -> Vec<sb_core.EntitySetting> needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
-    let out = sb_core.parse_settings(read_entry(cfg, path)?)
+    shown_settings(cfg, read_entry(cfg, path)?)
+}
+
+priv fn shown_settings(cfg: sb_core.ConnectionConfig, entry: str) -> Vec<sb_core.EntitySetting> {
+    let out = sb_core.parse_settings(entry)
     for s in mut out {
         if !sb_core.is_forwarding(s.name) { continue }
         // One of another namespace stays a whole address.
@@ -58,19 +62,22 @@ pub fn live_update_entity(
         sb_core.SbError.Refused { detail } if detail == CONFLICT => fail sb_core.SbError.Refused { detail: "another change to $path is still running" }
         e => fail explain_refusal(cfg, e)
     }
-    wait_until_shown(cfg, path, changes)
+    wait_until(cfg, path) { now =>
+        let settings = shown_settings(cfg, now)
+        !changes.any({ c => !is_shown(settings, c) })
+    }
 }
 
 const SHOWN_TRIES: u32 = 12
 
 /// Azure goes on describing an entity as it was for a moment. The next change would start from that
 /// description, and so undo this one.
-priv fn wait_until_shown(cfg: sb_core.ConnectionConfig, path: str, changes: Vec<sb_core.EntitySetting>) needs { http.Client, std.sys.Clock, AccessTokens } {
+fn wait_until(cfg: sb_core.ConnectionConfig, path: str, shows: |str| -> bool) needs { http.Client, std.sys.Clock, AccessTokens } {
     for i in 0..SHOWN_TRIES {
         if i > 0 { std.time.sleep(std.time.millis(400)) }
-        let now: Option<Vec<sb_core.EntitySetting>> = try live_entity_settings(cfg, path)
-        let .Some(settings) = now else { return }
-        if !changes.any({ c => !is_shown(settings, c) }) { return }
+        let now: Option<str> = try read_entry(cfg, path)
+        let .Some(entry) = now else { return }
+        if shows(entry) { return }
     }
 }
 
@@ -156,7 +163,7 @@ priv fn rules_url(cfg: sb_core.ConnectionConfig, path: str, name: str) -> str fa
     "${management_base(cfg)}/$path/Rules$rule?api-version=2021-05"
 }
 
-priv fn read_entry(cfg: sb_core.ConnectionConfig, path: str) -> str needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+fn read_entry(cfg: sb_core.ConnectionConfig, path: str) -> str needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     let request = http.ClientRequest.get(entity_url(cfg, path)?)
     request = with_header(move request, "Authorization", authorization_for(cfg, path)?)?
     let entry = send_management(request) catch { e => fail explain_refusal(cfg, e) }
@@ -165,7 +172,7 @@ priv fn read_entry(cfg: sb_core.ConnectionConfig, path: str) -> str needs { http
     entry
 }
 
-priv fn put_entry(cfg: sb_core.ConnectionConfig, path: str, entry: str) -> http.ClientRequest needs { std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+fn put_entry(cfg: sb_core.ConnectionConfig, path: str, entry: str) -> http.ClientRequest needs { std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     let request = http.ClientRequest.put(entity_url(cfg, path)?).with_text_body(entry)
     request = with_header(move request, "Content-Type", ENTRY_TYPE)?
     with_header(move request, "Authorization", authorization_for(cfg, path)?)?
@@ -188,7 +195,7 @@ priv fn addressed(cfg: sb_core.ConnectionConfig, settings: Vec<sb_core.EntitySet
 }
 
 /// Azure wants proof that the user may also write to where the entity forwards its messages.
-priv fn with_proof(cfg: sb_core.ConnectionConfig, move request: http.ClientRequest, entry: str) -> http.ClientRequest needs { std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+fn with_proof(cfg: sb_core.ConnectionConfig, move request: http.ClientRequest, entry: str) -> http.ClientRequest needs { std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     for pair in [("ForwardTo", "ServiceBusSupplementaryAuthorization"), ("ForwardDeadLetteredMessagesTo", "ServiceBusDlqSupplementaryAuthorization")] {
         let (setting, header) = pair
         let target = sb_core.setting_value(entry, setting) ?? ""

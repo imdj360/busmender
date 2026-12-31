@@ -1,0 +1,336 @@
+namespace sb_app
+
+pub enum PolicyAct {
+    Open { path: str }
+    SetName { text: str }
+    Toggle { right: sb_core.PolicyRight }
+    Add
+    AskDelete { name: str }
+    AskRenew { name: str }
+    Keep
+    Confirm
+    Copy { name: str }
+}
+
+/// The dialog with the access policies of one queue or topic.
+@derive(std.Default)
+pub struct PolicyDialog {
+    config: sb_core.ConnectionConfig = sb_core.ConnectionConfig {}
+    path: str = ""
+    policies: Vec<sb_core.Policy> = []
+    /// Tell the answers for this dialog from late ones for earlier dialogs.
+    read_id: u64 = 0
+    key_id: u64 = 0
+    loading: bool = false
+    saving: bool = false
+    error: str = ""
+    name: str = ""
+    rights: sb_core.PolicyRights = sb_core.PolicyRights {}
+    /// The change the user was asked to confirm, and the policy it is about.
+    asked: Option<sb_core.PolicyEdit> = .None
+    asked_name: str = ""
+    /// The policy whose connection string was copied last.
+    copied: str = ""
+}
+
+fn AppState.on_policy(mut s: AppState, move act: PolicyAct) {
+    match move act {
+        .Open { path } => { s.open_policies(path) }
+        .SetName { text } => { s.policy.name = text.clone() }
+        .Toggle { right } => { s.policy.rights = s.policy.rights.toggled(right) }
+        .Add => { s.add_policy() }
+        .AskDelete { name } => { s.ask_policy_change(.Delete, name) }
+        .AskRenew { name } => { s.ask_policy_change(.Renew, name) }
+        .Keep => { s.policy.asked = .None }
+        .Confirm => { s.confirm_policy_change() }
+        .Copy { name } => { s.copy_policy(name) }
+    }
+}
+
+fn AppState.can_change_policies(s: AppState) -> bool { s.can_write() && !s.policy.loading && !s.policy.saving }
+
+priv fn AppState.open_policies(mut s: AppState, path: str) {
+    s.modal = .Policies
+    s.policy = PolicyDialog { config: s.config.clone(), path: path.clone(), read_id: s.policy.read_id, key_id: s.policy.key_id + 1 }
+    s.read_policies()
+}
+
+priv fn AppState.read_policies(mut s: AppState) {
+    if s.config.mode == .Demo {
+        s.policy.policies = s.mem_store.policies(s.policy.path) catch {
+            e => {
+                s.policy.error = sb_core.error_text(e)
+                []
+            }
+        }
+        return
+    }
+    s.policy.read_id += 1
+    s.policy.loading = true
+    s.pending_policies = .Some(sb_client.SettingsRequest { id: s.policy.read_id, config: s.config.clone(), path: s.policy.path.clone() })
+}
+
+fn AppState.apply_policies(mut s: AppState, r: sb_client.SettingsRequest, policies: Vec<sb_core.Policy>, error: str) {
+    s.reads_running -= 1
+    if s.modal != .Policies || !s.policy.loading || s.policy.read_id != r.id { return }
+    if !error.is_empty() {
+        s.policy.error = "Could not read the policies: $error"
+        return
+    }
+    s.policy.loading = false
+    s.policy.policies = policies.clone()
+}
+
+priv fn AppState.add_policy(mut s: AppState) {
+    if !s.can_change_policies() { return }
+    let name = s.policy.name.trim()
+    let rights = s.policy.rights
+    if name.is_empty() {
+        s.policy.error = "Enter a name for the new policy"
+        return
+    }
+    if !rights.receive && !rights.send && !rights.manage {
+        s.policy.error = "Tick at least one right"
+        return
+    }
+    s.change_policy(name, .Add { rights })
+}
+
+priv fn AppState.ask_policy_change(mut s: AppState, edit: sb_core.PolicyEdit, name: str) {
+    if !s.can_change_policies() { return }
+    s.policy.error = ""
+    s.policy.asked = .Some(edit)
+    s.policy.asked_name = name.clone()
+}
+
+priv fn AppState.confirm_policy_change(mut s: AppState) {
+    if !s.can_change_policies() { return }
+    let .Some(edit) = s.policy.asked else { return }
+    s.policy.asked = .None
+    s.change_policy(s.policy.asked_name.clone(), edit)
+}
+
+priv fn AppState.change_policy(mut s: AppState, name: str, edit: sb_core.PolicyEdit) {
+    s.policy.error = ""
+    s.policy.copied = ""
+    s.policy.saving = true
+    let change = sb_client.PolicyChange { config: s.policy.config.clone(), path: s.policy.path.clone(), name: name.clone(), edit }
+    if s.config.mode != .Demo {
+        s.pending_policy_change = .Some(change)
+        return
+    }
+    let error = try {
+        s.mem_store.edit_policies(change.path, change.name, edit)?
+        ""
+    } catch { e => sb_core.error_text(e) }
+    s.finish_policy_change(change, error)
+}
+
+fn AppState.apply_policy_change(mut s: AppState, c: sb_client.PolicyChange, error: str) {
+    s.write_running = false
+    s.finish_policy_change(c, error)
+}
+
+/// Says how a change went, and reads the policies again when the dialog still shows them.
+priv fn AppState.finish_policy_change(mut s: AppState, c: sb_client.PolicyChange, error: str) {
+    let open = s.modal == .Policies && s.policy.path == c.path && c.config == s.config
+    if s.policy.path == c.path && c.config == s.policy.config { s.policy.saving = false }
+    let name = c.name
+    let (done, failed, unknown) = match c.edit {
+        .Add { .. } => ("Added the policy $name on ${c.path}", "add the policy $name", "the policy $name was added")
+        .Delete => ("Deleted the policy $name on ${c.path}", "delete the policy $name", "the policy $name was deleted")
+        .Renew => ("Made new keys for the policy $name on ${c.path}", "make new keys for $name", "new keys were made for $name")
+    }
+    s.status_is_error = !error.is_empty()
+    s.status_text = if error.is_empty() {
+        done
+    } else if sb_core.change_outcome(error, false) == "unclear" {
+        "It is not known whether $unknown: $error"
+    } else {
+        "Could not $failed: $error"
+    }
+    if !open { return }
+    if !error.is_empty() {
+        s.policy.error = s.status_text.clone()
+    } else if c.edit is .Add { .. } {
+        s.policy.name = ""
+        s.policy.rights = sb_core.PolicyRights {}
+    }
+    // Also after a failure, as Azure may have made the change before the connection broke.
+    s.read_policies()
+}
+
+/// A connection string is as good as a password, so it is not given out while read-only.
+priv fn AppState.copy_policy(mut s: AppState, name: str) {
+    if s.read_only || s.policy.loading || s.policy.saving { return }
+    s.policy.error = ""
+    s.policy.copied = ""
+    if s.config.mode == .Demo {
+        let text = s.mem_store.policy_connection(s.config.endpoint_host, s.policy.path, name) catch {
+            e => {
+                s.policy.error = sb_core.error_text(e)
+                return
+            }
+        }
+        s.copy_text(text, "the connection string of $name")
+        s.policy.copied = name.clone()
+        return
+    }
+    s.policy.key_id += 1
+    s.pending_policy_key = .Some(sb_client.PolicyKeyRequest { id: s.policy.key_id, config: s.config.clone(), path: s.policy.path.clone(), name: name.clone() })
+    s.status_text = "Reading the key of $name..."
+    s.status_is_error = false
+}
+
+/// The connection string to put on the clipboard, or nothing.
+fn AppState.take_policy_key(mut s: AppState, r: sb_client.PolicyKeyRequest, connection: str, error: str) -> str {
+    s.reads_running -= 1
+    if s.policy.key_id != r.id { return "" }
+    if s.modal != .Policies || s.policy.path != r.path || r.config != s.config || s.read_only {
+        s.status_text = "Nothing was copied, as the policies were closed"
+        s.status_is_error = false
+        return ""
+    }
+    if !error.is_empty() {
+        s.policy.error = "Could not copy the connection string: $error"
+        s.status_text = s.policy.error.clone()
+        s.status_is_error = true
+        return ""
+    }
+    s.policy.copied = r.name.clone()
+    s.status_text = "Copied the connection string of ${r.name}"
+    s.status_is_error = false
+    connection.clone()
+}
+
+fn AppState.put_secret_on_clipboard(mut s: AppState, window: ui.Window, text: str) needs { ui.WindowHost } {
+    if window.clipboard_write(text) { return }
+    s.policy.copied = ""
+    s.status_text = "Could not copy the connection string"
+    s.status_is_error = true
+}
+
+/// Whether BusMender signs in with this policy of the open queue or topic.
+priv fn AppState.signs_in_with(s: AppState, name: str) -> bool {
+    let cfg = s.policy.config
+    cfg.mode != .Demo && !cfg.uses_entra && cfg.shared_access_key_name == name && std.text.eq_ignore_ascii_case(cfg.entity_path, s.policy.path)
+}
+
+/// What to say before the change the user asked for is made.
+fn AppState.policy_warning(s: AppState) -> Vec<str> {
+    let lines: Vec<str> = []
+    let .Some(edit) = s.policy.asked else { return lines }
+    let name = sb_core.message_preview(s.policy.asked_name, 40)
+    lines.push(if edit == .Delete {
+        "Delete the policy $name? Apps that use its keys stop working."
+    } else {
+        "Make new keys for $name? Apps that use the old keys stop working. Both keys are replaced."
+    })
+    if s.signs_in_with(s.policy.asked_name) { lines.push("BusMender is connected with this policy, so it will stop working too.") }
+    lines
+}
+
+fn draw_entity_policies(mut v: ui.View<Msg>, f: EntityForm) needs { Look } {
+    v.row("ef_policies", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.button_styled("ef_access", "Access Policies…", small_button_style(mut v, true), .Policy { act: .Open { path: f.path.clone() } })
+    }
+}
+
+/// The list scrolls once it is taller than this.
+const POLICIES_MAX_H: f32 = 180.0
+const POLICY_ROW_H: f32 = 52.0
+
+fn draw_policies_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let title_st = text_style(mut v, col_text(), font_bold(15.0))
+    let note_st = text_style(mut v, col_text_muted(), font_regular(12.0))
+    let d = s.policy
+    v.col("pol_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
+        v.col("pol_card", ui.Box { w: ui.Sizing.fixed(640.0), h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.text("pol_title", fit_text(mut v, "Access Policies of ${d.path}", font_bold(15.0), 600.0), title_st)
+            draw_where(s, mut v)
+            v.text("pol_sub", "Policies of the whole namespace are in the Azure portal.", note_st)
+            if d.loading {
+                if d.error.is_empty() { v.text("pol_loading", "Reading the policies...", note_st) }
+            } else if d.policies.is_empty() {
+                v.text("pol_none", "No policies yet.", note_st)
+            } else {
+                draw_policy_list(s, mut v)
+            }
+            let secret = if d.copied.is_empty() { "A connection string holds a key. Treat it like a password." } else { "Copied. It holds a key. Treat it like a password." }
+            v.text("pol_secret", secret, note_st)
+            if d.asked is .Some(edit) {
+                draw_policy_question(s, edit, mut v)
+            } else {
+                draw_new_policy(s, mut v)
+            }
+            if !d.error.is_empty() { v.text_box("pol_error", d.error, .Fill, .Hug, text_style(mut v, col_red(), font_regular(12.0))) }
+            if s.read_only { v.text("pol_ro", "Read-Only is on, so nothing can be copied or changed.", note_st) }
+            v.row("pol_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("pol_sp", .Fill, .Hug)
+                v.button_styled("pol_close", "Close", btn_secondary_style(mut v), .CloseModal)
+            }
+        }
+    }
+}
+
+priv fn draw_policy_list(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let row_st = v.style(ui.Style {
+        bg: .Some(col_card())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let wanted = POLICY_ROW_H * s.policy.policies.len().to_f32()
+    let height = if wanted > POLICIES_MAX_H { POLICIES_MAX_H } else { wanted }
+    let may_copy = !s.read_only && !s.policy.loading && !s.policy.saving
+    v.scroll("pol_scroll", ui.Box { w: .Fill, h: ui.Sizing.fixed(height), gap: 6.0 }) { mut v =>
+        for i in 0..s.policy.policies.len() {
+            let p = s.policy.policies[i]
+            v.row_ix(i, ui.Box { w: .Fill, h: ui.Sizing.fixed(POLICY_ROW_H - 6.0), gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                v.col("p_texts", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("p_name", fit_text(mut v, p.name, font_semibold(12.0), 240.0), text_style(mut v, col_text(), font_semibold(12.0)))
+                    v.text("p_rights", p.rights.words(), text_style(mut v, col_text_secondary(), font_regular(11.0)))
+                }
+                v.button_styled("p_copy", "Copy Connection String", small_button_style(mut v, may_copy), .Policy { act: .Copy { name: p.name.clone() } })
+                v.button_styled("p_renew", "New Keys…", small_button_style(mut v, s.can_change_policies()), .Policy { act: .AskRenew { name: p.name.clone() } })
+                v.button_styled("p_del", "Delete…", small_button_style(mut v, s.can_change_policies()), .Policy { act: .AskDelete { name: p.name.clone() } })
+            }
+        }
+    }
+}
+
+priv fn draw_policy_question(s: AppState, edit: sb_core.PolicyEdit, mut v: ui.View<Msg>) needs { Look } {
+    let warn_st = text_style(mut v, col_alert(), font_regular(12.0))
+    let lines = s.policy_warning()
+    v.col("pol_warn", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text_box("pol_line", lines[i], .Fill, .Hug, warn_st) }
+        }
+    }
+    v.row("pol_ask", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.spacer("pol_ask_sp", .Fill, .Hug)
+        v.button_styled("pol_keep", "Keep", btn_secondary_style(mut v), .Policy { act: .Keep })
+        v.button_styled("pol_sure", if edit == .Delete { "Delete" } else { "Make New Keys" }, btn_danger_style(mut v, s.can_change_policies()), .Policy { act: .Confirm })
+    }
+}
+
+priv fn draw_new_policy(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let d = s.policy
+    v.row("pol_new", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.field("pol_name", "name of a new policy", d.name, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, d.name) }, { move text => Msg.Policy { act: .SetName { text } } })
+        draw_right(mut v, "pol_receive", "Receive", d.rights.receive, .Receive)
+        draw_right(mut v, "pol_send", "Send", d.rights.send, .Send)
+        draw_right(mut v, "pol_manage", "Manage", d.rights.manage, .Manage)
+        v.button_styled("pol_add", if d.saving { "Saving…" } else { "+ New Policy" }, btn_primary_style(mut v, s.can_change_policies()), .Policy { act: .Add })
+    }
+}
+
+priv fn draw_right(mut v: ui.View<Msg>, key: str, label: str, on: bool, right: sb_core.PolicyRight) needs { Look } {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+        draw_tick(mut v, "tick", on, 20.0, label, .Policy { act: .Toggle { right } })
+        v.text("label", label, text_style(mut v, col_text(), font_regular(12.0)))
+    }
+}

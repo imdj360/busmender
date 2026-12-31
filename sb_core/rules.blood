@@ -233,7 +233,6 @@ pub fn MemStore.rules(s: MemStore, path: str) -> Vec<SubscriptionRule> fails { S
     fail SbError.EntityNotFound { path: path.clone() }
 }
 
-/// Only stores the rule: demo topics hand every message to all their subscriptions.
 pub fn MemStore.put_rule(mut s: MemStore, path: str, rule: SubscriptionRule, replace: bool) fails { SbError } {
     let _ = rule_entry(rule)?
     for b in mut s.buckets {

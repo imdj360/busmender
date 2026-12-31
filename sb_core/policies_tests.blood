@@ -1,0 +1,135 @@
+namespace sb_core
+
+const POLICY_APP: str = r#"<AuthorizationRule i:type="SharedAccessAuthorizationRule" xmlns:i="http://www.w3.org/2001/XMLSchema-instance"><ClaimType>SharedAccessKey</ClaimType><ClaimValue>None</ClaimValue><Rights><AccessRights>Listen</AccessRights><AccessRights>Send</AccessRights></Rights><CreatedTime>2026-01-01T00:00:00Z</CreatedTime><ModifiedTime>2026-01-01T00:00:00Z</ModifiedTime><KeyName>app</KeyName><PrimaryKey>made-up-primary-app</PrimaryKey><SecondaryKey>made-up-secondary-app</SecondaryKey></AuthorizationRule>"#
+const POLICY_ADMIN: str = r#"<AuthorizationRule i:type="SharedAccessAuthorizationRule"><ClaimType>SharedAccessKey</ClaimType><ClaimValue>None</ClaimValue><Rights><AccessRights>Manage</AccessRights><AccessRights>Listen</AccessRights><AccessRights>Send</AccessRights></Rights><KeyName>admin</KeyName><PrimaryKey>made-up-primary-admin</PrimaryKey><SecondaryKey>made-up-secondary-admin</SecondaryKey></AuthorizationRule>"#
+
+priv fn queue_with(rules: str) -> str {
+    let block = if rules.is_empty() { "<AuthorizationRules />" } else { "<AuthorizationRules>$rules</AuthorizationRules>" }
+    "<entry><content><QueueDescription xmlns=\"x\"><LockDuration>PT1M</LockDuration><MessageCount>0</MessageCount>$block<Status>Active</Status></QueueDescription></content></entry>"
+}
+
+priv fn made_up_random() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..64 { out.push(i.to_u8()) }
+    out
+}
+
+const KEY_1: str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+const KEY_2: str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="
+
+priv fn rights(receive: bool, send: bool, manage: bool) -> PolicyRights { PolicyRights { receive, send, manage } }
+
+priv fn new_rule_text(name: str, listed: str) -> str {
+    "<AuthorizationRule i:type=\"SharedAccessAuthorizationRule\" xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\"><ClaimType>SharedAccessKey</ClaimType><ClaimValue>None</ClaimValue><Rights>$listed</Rights><KeyName>$name</KeyName><PrimaryKey>$KEY_1</PrimaryKey><SecondaryKey>$KEY_2</SecondaryKey></AuthorizationRule>"
+}
+
+test "policies are read with their names and rights" {
+    let want: Vec<Policy> = [Policy { name: "app", rights: rights(true, true, false) }, Policy { name: "admin", rights: rights(true, true, true) }]
+    assert parse_policies(queue_with("$POLICY_APP$POLICY_ADMIN")) == want
+    assert parse_policies(queue_with("")).is_empty()
+    assert rights(true, true, true).words() == "Receive, Send, Manage"
+    assert rights(false, true, false).words() == "Send"
+}
+
+test "a new policy is added behind the others, which stay as they were" {
+    let edit = PolicyEdit.Add { rights: rights(false, true, false) }
+    let added = edit_policies(queue_with(POLICY_APP), "new.one_1-x", edit, made_up_random())?
+    let send = "<AccessRights>Send</AccessRights>"
+    assert added == queue_with("$POLICY_APP${new_rule_text("new.one_1-x", send)}")
+    let first = edit_policies(queue_with(""), "solo", edit, made_up_random())?
+    assert first == queue_with(new_rule_text("solo", send))
+}
+
+test "a description without the block gets it in the place Azure wants" {
+    let bare = queue_with("").replace("<AuthorizationRules />", "")
+    let added = edit_policies(bare, "solo", .Add { rights: rights(true, false, false) }, made_up_random())?
+    assert added == queue_with(new_rule_text("solo", "<AccessRights>Listen</AccessRights>"))
+}
+
+test "manage comes with receive and send" {
+    let added = edit_policies(queue_with(""), "boss", .Add { rights: rights(false, false, true) }, made_up_random())?
+    assert parse_policies(added)[0].rights == rights(true, true, true)
+    assert rights(false, false, false).toggled(.Manage) == rights(true, true, true)
+    assert rights(true, true, true).toggled(.Send) == rights(true, false, false)
+    assert rights(true, true, true).toggled(.Manage) == rights(true, true, false)
+}
+
+test "one policy is removed and the last one leaves an empty block" {
+    let two = queue_with("$POLICY_APP$POLICY_ADMIN")
+    assert edit_policies(two, "app", .Delete, [])? == queue_with(POLICY_ADMIN)
+    assert edit_policies(queue_with(POLICY_ADMIN), "admin", .Delete, [])? == queue_with("")
+}
+
+test "new keys replace both keys of one policy only" {
+    let two = queue_with("$POLICY_APP$POLICY_ADMIN")
+    let renewed = edit_policies(two, "app", .Renew, made_up_random())?
+    assert renewed == two.replace("made-up-primary-app", KEY_1).replace("made-up-secondary-app", KEY_2)
+}
+
+test "changes that cannot be made are refused without a key" {
+    let one = queue_with(POLICY_APP)
+    let add = PolicyEdit.Add { rights: rights(true, false, false) }
+    let long: str = ""
+    for _ in 0..257 { long.push("a") }
+    for (name, edit, why) in [("APP", add, "already"), ("", add, "name"), ("a b", add, "name"), ("é", add, "name"), ("x", PolicyEdit.Add { rights: rights(false, false, false) }, "right"), ("gone", .Delete, "no policy"), ("gone", .Renew, "no policy")] {
+        let r = try edit_policies(one, name, edit, made_up_random())
+        let .Err(e) = r else { assert false; return }
+        let text = error_text(e)
+        assert text.contains(why) && !text.contains("made-up")
+    }
+    assert (try edit_policies(one, long, add, made_up_random())) is .Err(_)
+    assert (try edit_policies(one, "x", add, [])) is .Err(_)
+    let full: str = ""
+    for i in 0..12 { full.push(POLICY_APP.replace(">app<", ">p$i<")) }
+    let r = try edit_policies(queue_with(full), "one-more", add, made_up_random())
+    assert "$r".contains("12")
+}
+
+test "the key is read only when asked for, and put in a connection string" {
+    let two = queue_with("$POLICY_APP$POLICY_ADMIN")
+    let key = policy_key(two, "admin")?
+    assert key == "made-up-primary-admin"
+    assert PolicyAccess { host: "ns.servicebus.windows.net", entity: "orders", name: "admin", key }.connection_string() == "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=admin;SharedAccessKey=made-up-primary-admin;EntityPath=orders"
+    assert (try policy_key(two, "gone")) is .Err(_)
+    let keys: Vec<str> = ["made-up-primary-app", "made-up-secondary-app", "made-up-primary-admin", "made-up-secondary-admin"]
+    assert policy_keys(two) == keys
+}
+
+test "only queues and topics have policies" {
+    assert (try check_policy_path("orders")) is .Ok(_)
+    assert (try check_policy_path("t/Subscriptions/s")) is .Err(_)
+    assert (try check_policy_path("a b")) is .Err(_)
+}
+
+test "rights are typed as words" {
+    assert parse_rights("receive,send") == .Some(rights(true, true, false))
+    assert parse_rights(" Send ") == .Some(rights(false, true, false))
+    assert parse_rights("manage") == .Some(rights(true, true, true))
+    assert parse_rights("") is .None && parse_rights("read") is .None
+}
+
+test "the sample data behaves like Azure" {
+    let mem = MemStore.seeded()
+    let names: Vec<str> = mem.policies("orders")?.map { p => p.name.clone() }
+    let want: Vec<str> = ["app", "reporting"]
+    assert names == want
+    assert mem.policies("order-events")?.len() == 1
+    mem.edit_policies("orders", "extra", .Add { rights: rights(false, false, true) })?
+    assert mem.policies("orders")?[2].rights == rights(true, true, true)
+    assert (try mem.edit_policies("orders", "extra", .Add { rights: rights(true, false, false) })) is .Err(_)
+    mem.edit_policies("orders", "extra", .Renew)?
+    mem.edit_policies("orders", "extra", .Delete)?
+    assert mem.policies("orders")?.len() == 2
+    assert (try mem.edit_policies("orders", "extra", .Delete)) is .Err(_)
+    assert (try mem.policies("nothing")) is .Err(.EntityNotFound { .. })
+    assert (try mem.policies("order-events/Subscriptions/billing-sub")) is .Err(_)
+    let text = mem.policy_connection("demo.servicebus.local", "orders", "app")?
+    assert text.contains("SharedAccessKeyName=app;") && text.contains("not-a-real-key")
+    assert (try mem.policy_connection("h", "orders", "gone")) is .Err(_)
+}
+
+test "the log names the policy of each change" {
+    for (change, want) in [("add policy", "Added the policy app to orders"), ("delete policy", "Deleted the policy app from orders"), ("renew policy", "Renewed the keys of the policy app of orders")] {
+        assert Change { change: change.clone(), entity: "orders", target: "app", count: 1, outcome: "done" }.sentence() == want
+    }
+}

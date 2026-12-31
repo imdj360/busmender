@@ -90,7 +90,9 @@ priv fn draw_rule_form(s: AppState, f: RuleForm, mut v: ui.View<Msg>) needs { Lo
     if !f.fixed.is_empty() { v.text("rf_fixed", f.fixed, text_style(mut v, col_alert(), font_regular(12.0))) }
     if !s.rules.error.is_empty() { v.text("rf_error", s.rules.error, text_style(mut v, col_red(), font_regular(12.0))) }
     if s.read_only { v.text("rf_ro", "Read-Only is on, so nothing can be saved.", note_st) }
+    draw_try_outcome(s, mut v)
     v.row("rf_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.button_styled("rf_try", "Try It", btn_secondary_style(mut v), .TryFilter { act: .Run })
         v.spacer("rf_sp", .Fill, .Hug)
         v.button_styled("rf_back", "Back", btn_secondary_style(mut v), .LeaveRuleForm)
         let action = if s.rules.saving { "Saving…" } else if f.before.is_some() { "Save" } else { "Add" }

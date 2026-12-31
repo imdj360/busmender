@@ -1,0 +1,117 @@
+namespace sb_app
+
+fn foot(key: str) -> ui.Id { message_pane_id().child("msg_foot").child(key) }
+
+fn compare_card() -> ui.Id { ui.Id.root().child("root").child("cmp_backdrop").child("cmp_card") }
+
+fn small_scene(s: AppState) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(1024, 960.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    scene
+}
+
+/// Two dead letters, the newer one listed first and ticked first.
+fn two_ticked() -> AppState {
+    let s = demo_window()
+    s.messages = [
+        sb_core.ServiceBusMessage { sequence_number: 9, message_id: "newer", body: r#"{"a":2}"#, enqueued_time_utc: "2026-12-30T10:00:00Z" },
+        sb_core.ServiceBusMessage { sequence_number: 4, message_id: "older", body: r#"{"a":1}"#, enqueued_time_utc: "2026-12-29T10:00:00Z" },
+        sb_core.ServiceBusMessage { sequence_number: 11, message_id: "third", body: "x" },
+    ]
+    send_msg(mut s, .TickMessage { seq: 9 })
+    send_msg(mut s, .TickMessage { seq: 4 })
+    s
+}
+
+test "Compare appears with exactly two ticked messages, also while read-only" {
+    let s = two_ticked()
+    assert s.read_only && demo_scene(s).rect_of(foot("tick_compare")) is .Some(_)
+    send_msg(mut s, .TickMessage { seq: 11 })
+    assert demo_scene(s).rect_of(foot("tick_compare")) is .None
+    send_msg(mut s, .TickMessage { seq: 11 })
+    send_msg(mut s, .TickMessage { seq: 9 })
+    assert demo_scene(s).rect_of(foot("tick_compare")) is .None
+}
+
+test "the footer with every button fits at the smallest window" {
+    let s = ready_to_copy(2)
+    send_msg(mut s, .TickShown)
+    let buttons = ["tick_compare", "tick_copy", "tick_delete", "tick_clear"]
+    s.list_w = 600.0
+    let wide = small_scene(s)
+    s.list_w = 0.0
+    let narrow = small_scene(s)
+    for key in buttons {
+        let .Some(full) = wide.rect_of(foot(key)) else { assert false; return }
+        let .Some(r) = narrow.rect_of(foot(key)) else { assert false; return }
+        assert r.w >= full.w - 0.5
+    }
+}
+
+test "the older message is on the left" {
+    let s = two_ticked()
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, foot("tick_compare"))
+    assert s.modal == .Compare
+    let .Some(c) = s.compared else { assert false; return }
+    assert c.apart[0].left == "4" && c.apart[0].right == "9"
+    assert c.fields[0].left == "older"
+}
+
+test "the differences can be copied as text, and the dialog closed" {
+    let s = two_ticked()
+    send_msg(mut s, .Compare { act: .Open })
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, compare_card().child("cmp_btns").child("cmp_copy"))
+    assert s.status_text == "Copied the differences" && s.modal == .Compare
+    let .Some(c) = s.compared else { assert false; return }
+    assert s.clip is .Copy { text } && text == c.report()
+    let again = demo_scene(s)
+    click_corner(mut again, mut s, compare_card().child("cmp_btns").child("cmp_close"))
+    assert s.modal == .None
+}
+
+test "Compare needs two ticked messages" {
+    let s = two_ticked()
+    send_msg(mut s, .ClearTicks)
+    send_msg(mut s, .Compare { act: .Open })
+    assert s.modal == .None
+}
+
+test "a long comparison fits in the smallest window and scrolls inside" {
+    let s = two_ticked()
+    let left = ""
+    let right = ""
+    for i in 0..3000 {
+        left.push("left line $i\n")
+        right.push("right line $i\n")
+    }
+    s.messages[0].body = right
+    s.messages[1].body = left
+    for i in 0..30 { s.messages[0].props.push(sb_core.MessageProp { key: "property-$i", value: "a long value that goes on and on" }) }
+    send_msg(mut s, .Compare { act: .Open })
+    let .Some(c) = s.compared else { assert false; return }
+    assert c.rows.len() == 3000
+    let scene = small_scene(s)
+    let .Some(card) = scene.rect_of(compare_card()) else { assert false; return }
+    assert card.x >= 0.0 && card.right() <= 960.0 && card.y >= 0.0 && card.bottom() <= 600.0
+    let .Some(close) = scene.rect_of(compare_card().child("cmp_btns").child("cmp_close")) else { assert false; return }
+    assert close.bottom() <= card.bottom()
+    let list = compare_card().child("cmp_list")
+    assert scene.scroll_range_of(list) is .Some(_)
+    assert scene.rect_of(list.child("cmp_capped")) is .Some(_)
+}
+
+test "identical messages say that there is no difference" {
+    let s = two_ticked()
+    s.messages[0].body = "same"
+    s.messages[1].body = "same"
+    s.messages[0].message_id = "same"
+    s.messages[1].message_id = "same"
+    send_msg(mut s, .Compare { act: .Open })
+    let list = compare_card().child("cmp_list")
+    let scene = demo_scene(s)
+    assert scene.rect_of(list.child("cmp_none")) is .Some(_)
+    assert scene.rect_of(list.child("cmp_seq")) is .Some(_)
+}

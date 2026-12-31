@@ -232,7 +232,7 @@ test "copying to or from the sample data is refused, and copying nothing does no
 }
 
 test "a copy job uses both connections and reports back" {
-    provide { AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, FixedToken("unused") } {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, FixedToken("unused") } {
         let source = sb_testbroker.Broker.start(.{ dlq_messages: 2 })
         defer source.stop()
         let target = sb_testbroker.Broker.start(.{ dlq_messages: 0 })

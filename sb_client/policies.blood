@@ -1,0 +1,45 @@
+namespace sb_client
+
+/// Bytes for the two keys of one policy.
+const KEYS_BYTES: u64 = 64
+
+/// `text` without any of `keys`, as a refusal could repeat what was sent.
+fn scrubbed(text: str, keys: Vec<str>) -> str {
+    let out = text.clone()
+    for key in keys { out = out.replace(key, "***") }
+    out
+}
+
+pub fn live_policies(cfg: sb_core.ConnectionConfig, path: str) -> Vec<sb_core.Policy> needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    sb_core.check_policy_path(path)?
+    sb_core.parse_policies(read_entry(cfg, path)?)
+}
+
+/// Reads the entity just before it is written, as Azure replaces its whole description.
+pub fn live_change_policy(cfg: sb_core.ConnectionConfig, path: str, name: str, edit: sb_core.PolicyEdit) needs { http.Client, std.sys.Clock, AccessTokens, std.sys.Random } fails { sb_core.SbError } {
+    sb_core.check_policy_path(path)?
+    let entry = read_entry(cfg, path)?
+    let random = std.sys.Random.bytes(KEYS_BYTES) catch { _ => fail sb_core.SbError.Unsupported { detail: "could not make random keys" } }
+    let changed = sb_core.edit_policies(entry, name, edit, random)?
+    let request = put_entry(cfg, path, changed)?
+    request = with_header(move request, "If-Match", "*")?
+    request = with_proof(cfg, move request, changed)?
+    let keys = sb_core.policy_keys(entry)
+    for key in sb_core.policy_keys(changed) { keys.push(key.clone()) }
+    let _ = send_management(request) catch {
+        sb_core.SbError.Refused { detail } if detail == CONFLICT => fail sb_core.SbError.Refused { detail: "another change to $path is still running" }
+        sb_core.SbError.Refused { detail } => fail sb_core.SbError.Refused { detail: scrubbed(detail, keys) }
+        sb_core.SbError.Transport { detail } => fail sb_core.SbError.Transport { detail: "the policy may or may not have been changed: ${scrubbed(detail, keys)}" }
+        sb_core.SbError.Protocol { detail } => fail sb_core.SbError.Protocol { detail: "the policy may or may not have been changed: ${scrubbed(detail, keys)}" }
+        e => fail explain_refusal(cfg, e)
+    }
+    let new_keys = sb_core.policy_keys(changed)
+    wait_until(cfg, path) { now => sb_core.policy_keys(now) == new_keys }
+}
+
+/// The connection string of a policy, which holds its key. A secret.
+pub fn live_policy_connection(cfg: sb_core.ConnectionConfig, path: str, name: str) -> str needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    sb_core.check_policy_path(path)?
+    let key = sb_core.policy_key(read_entry(cfg, path)?, name)?
+    sb_core.PolicyAccess { host: cfg.endpoint_host.clone(), entity: path.clone(), name: name.clone(), key }.connection_string()
+}

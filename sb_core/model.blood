@@ -140,16 +140,19 @@ pub struct ServiceBusMessage {
     props: Vec<MessageProp> = []
 }
 
+/// How many bytes the Base64 text stands for.
+fn base64_size(text: str) -> u64 {
+    let size = text.len() / 4 * 3
+    let padding: u64 = if text.ends_with("==") { 2 } else if text.ends_with("=") { 1 } else { 0 }
+    if size >= padding { size -= padding }
+    size
+}
+
 /// Says what `body` holds when it is not the message's own text; empty otherwise.
 pub fn ServiceBusMessage.body_note(m: ServiceBusMessage) -> str {
     match m.body_format {
         .Text => ""
-        .Binary => {
-            let size = m.body.len() / 4 * 3
-            let padding: u64 = if m.body.ends_with("==") { 2 } else if m.body.ends_with("=") { 1 } else { 0 }
-            if size >= padding { size -= padding }
-            "Binary body, $size bytes, shown as Base64"
-        }
+        .Binary => "Binary body, ${base64_size(m.body)} bytes, shown as Base64"
         .AmqpValue => "AMQP value, not plain text"
     }
 }

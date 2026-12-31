@@ -36,6 +36,10 @@ pub enum ModalKind {
     CancelAll
     /// The log of changes.
     Log
+    /// The access policies of a queue or topic.
+    Policies
+    /// Two messages side by side.
+    Compare
 }
 
 /// What the send dialog does when submitted.
@@ -179,6 +183,10 @@ pub enum Msg {
     CancelAll { act: CancelAllAct }
     Template { act: TemplateAct }
     Log { act: LogAct }
+    Policy { act: PolicyAct }
+    TryFilter { act: TryFilterAct }
+    Compare { act: CompareAct }
+    Watch { act: WatchAct }
     Quit
 }
 
@@ -308,8 +316,19 @@ pub struct AppState {
     scans_running: u32 = 0
     templates: TemplateBook = TemplateBook {}
     journal: Journal = Journal {}
+    /// The dialog with the access policies of one queue or topic. Never holds a key.
+    policy: PolicyDialog = PolicyDialog {}
+    pending_policies: Option<sb_client.SettingsRequest> = .None
+    pending_policy_key: Option<sb_client.PolicyKeyRequest> = .None
+    pending_policy_change: Option<sb_client.PolicyChange> = .None
+    /// What the dialog that compares two messages shows.
+    compared: Option<sb_core.Comparison> = .None
+    watch: Watch = Watch {}
     pending_settings: Option<sb_client.SettingsRequest> = .None
     pending_rules: Option<sb_client.SettingsRequest> = .None
+    pending_try: Option<sb_client.SettingsRequest> = .None
+    last_try_id: u64 = 0
+    tries_running: u32 = 0
     reads_running: u32 = 0
     write_running: bool = false
     last_read_id: u64 = 0
@@ -453,6 +472,7 @@ priv fn AppState.move_selection(mut s: AppState, down: bool) {
         to = if down { if i + 1 < listed.len() { i + 1 } else { i } } else if i > 0 { i - 1 } else { 0 }
     }
     s.selected_seq = listed[to].seq
+    s.unmark_new(s.selected_seq)
     s.reveal_pending = true
 }
 
@@ -703,7 +723,7 @@ fn AppState.send_in_demo(mut s: AppState, due_ms: u64) -> u64 fails { sb_core.Sb
 }
 
 fn AppState.write_is_busy(s: AppState) -> bool {
-    s.group.paused || s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_delete is .Some(_) || s.pending_move is .Some(_) || s.pending_across is .Some(_) || s.pending_change is .Some(_) || s.pending_import is .Some(_) || s.pending_cancel_all is .Some(_)
+    s.group.paused || s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_delete is .Some(_) || s.pending_move is .Some(_) || s.pending_across is .Some(_) || s.pending_change is .Some(_) || s.pending_import is .Some(_) || s.pending_cancel_all is .Some(_) || s.pending_policy_change is .Some(_)
 }
 
 /// Reports and returns true while an earlier change is unfinished.
@@ -783,6 +803,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .SelectMessage { seq } => {
             s.selected_seq = seq
+            s.unmark_new(seq)
         }
         .MoveSelection { down } => { s.move_selection(down) }
         .FocusSearch => { cmds.focus(message_pane_id().child("msg_top").child("msg_search")) }
@@ -1084,6 +1105,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .EditRule { name } => { s.edit_rule(name) }
         .LeaveRuleForm => {
             s.rules.form = .None
+            s.clear_trial()
             s.rules.error = ""
         }
         .SetRuleField { field, text } => { s.set_rule_field(field, text) }
@@ -1098,6 +1120,10 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .CancelAll { act } => { s.on_cancel_all(move act) }
         .Template { act } => { s.on_template(move act) }
         .Log { act } => { s.on_log(move act) }
+        .Policy { act } => { s.on_policy(move act) }
+        .TryFilter { act } => { s.on_try_filter(move act) }
+        .Compare { act } => { s.on_compare(move act) }
+        .Watch { act } => { s.on_watch(move act) }
         .Quit => {
             cmds.quit()
         }

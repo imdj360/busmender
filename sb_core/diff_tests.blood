@@ -1,0 +1,163 @@
+namespace sb_core
+
+fn msg_to_compare(seq: u64, body: str) -> ServiceBusMessage {
+    ServiceBusMessage { sequence_number: seq, message_id: "m", body: body.clone(), enqueued_time_utc: "2026-01-01T00:00:0${seq}Z" }
+}
+
+/// One line per row of a comparison, to assert on.
+fn shown(rows: Vec<DiffRow>) -> Vec<str> {
+    rows.map { r =>
+        if r.hidden > 0 { "… ${r.hidden}" } else {
+            "${if r.changed { "!" } else { "=" }} ${r.left ?? "_"} | ${r.right ?? "_"}"
+        }
+    }
+}
+
+fn marks(d: TextDiff) -> Vec<str> {
+    d.lines.map { l =>
+        match l.mark {
+            .Same => " ${l.text}"
+            .OnlyLeft => "-${l.text}"
+            .OnlyRight => "+${l.text}"
+        }
+    }
+}
+
+fn numbered(from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to { out.push("line $i\n") }
+    out
+}
+
+test "lines that both have stay, the others are marked left or right" {
+    let d = diff_text("a\nb\nc\nd", "a\nc\nx\nd")
+    assert marks(d) == [" a", "-b", " c", "+x", " d"] && !d.rough
+    assert marks(diff_text("", "a")) == ["+a"]
+    assert marks(diff_text("a", "")) == ["-a"]
+    assert diff_text("", "").lines.is_empty()
+}
+
+test "a large text keeps its common start and end and does not hang" {
+    let left = "${numbered(0, 3000)}tail"
+    let right = "${numbered(0, 10)}other\n${numbered(11, 3000)}tail"
+    let d = diff_text(left, right)
+    assert d.rough
+    assert d.lines.len() > 3000
+    assert d.lines[0].mark == .Same && d.lines[9].mark == .Same && d.lines[10].mark == .OnlyLeft
+    assert d.lines[d.lines.len() - 1].mark == .Same && d.lines[d.lines.len() - 1].text == "tail"
+
+    let wide = ""
+    for _ in 0..20_001 { wide.push("0123456789") }
+    assert diff_text("a\n$wide", "b\n$wide").rough
+}
+
+test "equal lines away from a change collapse" {
+    let left = "${numbered(0, 30)}old\n${numbered(30, 33)}"
+    let right = "${numbered(0, 30)}new\n${numbered(30, 33)}"
+    assert shown(diff_rows(diff_text(left, right).lines)) == [
+        "… 28",
+        "= line 28 | line 28",
+        "= line 29 | line 29",
+        "! old | new",
+        "= line 30 | line 30",
+        "= line 31 | line 31",
+        "= line 32 | line 32",
+    ]
+}
+
+test "removed and added lines stand side by side" {
+    assert shown(diff_rows(diff_text("a\nb\nc\nz", "a\nd\nz").lines)) == ["= a | a", "! b | d", "! c | _", "= z | z"]
+}
+
+test "only the fields that differ are listed" {
+    let a = msg_to_compare(1, "x")
+    let b = msg_to_compare(2, "x")
+    b.subject = "Paid"
+    b.delivery_count = 3
+    b.dead_letter_reason = "TTL"
+    let c = compare_messages(a, b)
+    assert c.fields.map { f => "${f.name}: ${f.left} / ${f.right}" } == ["Subject: (empty) / Paid", "Delivery count: 0 / 3", "Reason: (empty) / TTL"]
+    assert c.apart.map { f => f.name.clone() } == ["Sequence number", "Arrived"]
+    assert c.apart[0].left == "1" && c.apart[0].right == "2"
+    assert !c.same
+}
+
+test "custom properties are compared by name, with their type" {
+    let a = msg_to_compare(1, "x")
+    let b = msg_to_compare(2, "x")
+    a.props = [MessageProp { key: "zone", value: "eu" }, MessageProp { key: "total", value: "12", kind: .Number }, MessageProp { key: "gone", value: "1" }]
+    b.props = [MessageProp { key: "added", value: "true", kind: .Bool }, MessageProp { key: "total", value: "12" }, MessageProp { key: "zone", value: "eu" }]
+    let c = compare_messages(a, b)
+    assert c.fields.map { f => "${f.name}: ${f.left} / ${f.right}" } == [
+        "Property added: not there / true (true or false)",
+        "Property gone: 1 (text) / not there",
+        "Property total: 12 (number) / 12 (text)",
+    ]
+}
+
+test "identical messages have no differences" {
+    let c = compare_messages(msg_to_compare(1, "x\ny"), msg_to_compare(2, "x\ny"))
+    assert c.same && c.fields.is_empty() && c.rows.is_empty() && c.body_note.is_empty()
+    assert c.report() == "Differences between #1 (left) and #2 (right)\nNo differences"
+}
+
+test "key order alone is no difference, and numbers stay as written" {
+    let a = msg_to_compare(1, r#"{"b":1.50,"a":{"d":12345678901234567890,"c":[1e3,"é\n",null,true]}}"#)
+    let b = msg_to_compare(2, r#"{ "a": { "c": [1e3, "é\n", null, true], "d": 12345678901234567890 }, "b": 1.50 }"#)
+    let c = compare_messages(a, b)
+    assert c.same && c.rows.is_empty()
+    assert c.body_note == "Same content, keys in another order."
+
+    let spaced = compare_messages(msg_to_compare(1, r#"{"a":1}"#), msg_to_compare(2, r#"{ "a" : 1 }"#))
+    assert spaced.same && spaced.body_note == "Same content, only the spacing differs."
+
+    let other = compare_messages(msg_to_compare(1, r#"{"b":1.50,"a":[]}"#), msg_to_compare(2, r#"{"a":[],"b":1.5}"#))
+    assert !other.same
+    assert shown(other.rows) == ["= { | {", "=   \"a\": [], |   \"a\": [],", "!   \"b\": 1.50 |   \"b\": 1.5", "= } | }"]
+}
+
+test "text that is not JSON is compared as it is" {
+    let c = compare_messages(msg_to_compare(1, "{not json"), msg_to_compare(2, "{not jsoN"))
+    assert shown(c.rows) == ["! {not json | {not jsoN"]
+    let ends = compare_messages(msg_to_compare(1, "a\n"), msg_to_compare(2, "a"))
+    assert !ends.same && ends.body_note == "Only the line ends differ."
+}
+
+test "deeply nested JSON is compared as text" {
+    let deep = ""
+    for _ in 0..5000 { deep.push("[") }
+    for _ in 0..5000 { deep.push("]") }
+    assert compare_messages(msg_to_compare(1, deep), msg_to_compare(2, deep)).same
+}
+
+test "binary bodies say whether they are equal and how large they are" {
+    let a = msg_to_compare(1, "aGVsbG8=")
+    a.body_format = .Binary
+    let b = msg_to_compare(2, "aGVsbG8=")
+    b.body_format = .Binary
+    let c = compare_messages(a, b)
+    assert c.same && c.body_note == "The binary bodies are equal, 5 bytes each."
+    b.body = "aGVsbG8h"
+    let d = compare_messages(a, b)
+    assert !d.same && d.rows.is_empty()
+    assert d.body_note == "The bodies differ. Left: binary, 5 bytes. Right: binary, 6 bytes."
+    b.body_format = .Text
+    assert compare_messages(a, b).body_note == "The bodies differ. Left: binary, 5 bytes. Right: text, 8 bytes."
+}
+
+test "the report lists fields and lines with a sign" {
+    let a = msg_to_compare(1, "same\nold")
+    let b = msg_to_compare(2, "same\nnew")
+    b.subject = "Paid"
+    assert compare_messages(a, b).report() == "Differences between #1 (left) and #2 (right)\nSubject\n  − (empty)\n  + Paid\nBody\n    same\n  − old\n  + new"
+}
+
+test "a long line is shown around its first difference" {
+    let head = ""
+    for _ in 0..100 { head.push("é") }
+    let (l, r) = clip_pair("${head}left", "${head}right", 40)
+    assert l.starts_with("…é") && l.ends_with("left") && r.ends_with("right")
+    assert l.len() <= 50
+    let (s, t) = clip_pair("short", "shorter", 40)
+    assert s == "short" && t == "shorter"
+}

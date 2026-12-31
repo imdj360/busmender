@@ -1,0 +1,32 @@
+namespace sb_client
+
+const TRY_CONFIG: str = r#"{"UserConfig":{"Namespaces":[{"Name":"n","Queues":[],"Topics":[{"Name":"events","Properties":{},"Subscriptions":[{"Name":"billing","Properties":{}},{"Name":"audit","Properties":{}}]}]}]}}"#
+
+priv fn try_request(b: sb_testbroker.Broker) -> SettingsRequest {
+    let config = broker_config(b)
+    config.emulator_config_path = "Config.json"
+    SettingsRequest { id: 3, config, path: "events/Subscriptions/billing" }
+}
+
+test "the messages to try a filter on are peeked, each once, and nothing is locked" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, FixedToken("unused"), std.sys.Random.Fixed } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 4, active_messages: 3 })
+        defer b.stop()
+        std.sys.write_text("Config.json", TRY_CONFIG)?
+        let .TryFilter { request, sample, error } = run_live_job(.TryFilter { request: try_request(b) }) else { assert false; return }
+        assert request.id == 3 && error == "" && sample.unread.is_empty()
+        // The mock holds the same messages in the other subscription, and its waiting ones repeat dead ones.
+        assert sample.messages.len() == 4
+        assert b.dlq_remaining() == 4 && b.dlq_locked() == 0
+    }
+}
+
+test "messages that cannot be read say why" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, FixedToken("unused"), std.sys.Random.Fixed } {
+        let b = sb_testbroker.Broker.start(.{})
+        let request = try_request(b)
+        b.stop()
+        let .TryFilter { sample, error, .. } = run_live_job(.TryFilter { request }) else { assert false; return }
+        assert sample.messages.is_empty() && error.contains("connection failed")
+    }
+}

@@ -21,11 +21,16 @@ const HELP: str = """
       cancel [entity]      Cancel scheduled messages, by number or all of a queue
       filters [entity]     Filters of a subscription, which choose the messages it receives
       add-filter, change-filter, delete-filter [entity]
+      try-filter [entity]  Which messages that are there now a filter would match; changes nothing
       delete <entity>      Permanently delete a queue, topic or subscription
       settings [entity]    Settings of a queue, topic or subscription
       change-settings [entity]
                            Pause it, forward its messages, or change how long it keeps them
       create <path>        A new queue, topic or subscription with the settings of another one
+      policies [entity]    Access policies of a queue or topic: names and rights, never a key
+      add-policy, delete-policy, renew-policy [entity]
+      policy-connection [entity]
+                           The connection string of a policy, which holds its key
       saved                Names of the connections saved by the app
       templates            Names of the message templates saved by the app
       log                  What BusMender changed, newest first (--max, default 50; --json)
@@ -90,6 +95,14 @@ const HELP: str = """
       --like <entity>      Where to take the settings from. Filters of a subscription are not copied.
                            A subscription is named as <topic>/Subscriptions/<name>
 
+    add-policy does not ask; delete-policy and renew-policy only tell what they would do until --yes:
+      --name <name>        The policy; also for policy-connection
+      --rights <list>      add-policy: receive, send and manage, separated by commas; manage
+                           brings the other two
+      renew-policy replaces both keys, so apps that use the old ones stop working.
+      policy-connection writes to a file or another program only, never to the screen, such as
+      'busmender policy-connection orders --name app | pbcopy'
+
     send does not ask:
       --body <text>        The message; '--body -' reads it from standard input
       --template <name>    Start from a saved template; options given here win. {{guid}} and
@@ -105,6 +118,11 @@ const HELP: str = """
       --match <key=value>  Messages with exactly this value; repeat it to add conditions. The key is
                            a property, or a message field such as sys.Label (the subject)
       --action <sql>       Changes the matching messages; --action= removes it
+
+    try-filter takes the filter as add-filter does:
+      --sql <expression>, --match <key=value>
+      --max <number>       Waiting and failed messages to read, each (default 100). Up to 50 each of
+                           5 other subscriptions of the topic are read too
 
     Write --option=value for a value that starts with --, and -- before an ID that starts with -.
 
@@ -170,6 +188,14 @@ pub fn main() -> u8 {
                                 .Ok(out) => out.clone()
                                 .Err(e) => fail failed(e)
                             }
+                        }
+                    } else if call.command.is_policy() {
+                        let terminal = std.sys.Stdio.is_tty(1)
+                        let ran = try run_policy(read, cfg, terminal)
+                        warn_if(record_change(log, read.command, ran))
+                        match ran {
+                            .Ok(out) => out.clone()
+                            .Err(e) => fail failed(e)
                         }
                     } else if call.command.changes() {
                         let asked = call.command.clone()

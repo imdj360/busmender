@@ -175,10 +175,19 @@ priv fn run_window(
         let imported = state.read_import(home)
         state.pump_settings(settings_path, std.time.wall_ns())
         let connections = state.pump_vault(vault_jobs, vault_results)
-        let worked = state.pump_live(jobs, results)
+        let watched = state.pump_watch(std.time.wall_ns())
+        let secret = ""
+        let worked = state.pump_live_copying(jobs, results, mut secret)
+        if !secret.is_empty() && r.find_slot(.Main) is .Some(ix) {
+            if r.take_slot(ix) is .Some(slot) {
+                state.put_secret_on_clipboard(slot.sh, secret)
+                r.restore_slot(ix, move slot)
+            }
+        }
         let templated = state.pump_templates(sb_core.templates_path(home))
         let logged = state.pump_changes(sb_core.change_log_path(home))
-        if worked || templated || logged || saved || imported || connections { r.invalidate(.Main) }
-        r.set_idle_wait_ms(if state.is_working() || state.vault_running { LIVE_POLL_MS } else if state.has_unsaved_settings() { SETTINGS_POLL_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+        if watched || worked || templated || logged || saved || imported || connections { r.invalidate(.Main) }
+        let idle = if state.is_working() || state.vault_running { LIVE_POLL_MS } else if state.has_unsaved_settings() { SETTINGS_POLL_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS }
+        r.set_idle_wait_ms(state.idle_wait_ms(std.time.wall_ns(), idle))
     }
 }

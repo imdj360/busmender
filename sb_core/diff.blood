@@ -1,0 +1,340 @@
+namespace sb_core
+
+/// Beyond these, a line by line comparison would take too long.
+const DIFF_MAX_LINES: u64 = 2000
+const DIFF_MAX_BYTES: u64 = 200_000
+const DIFF_MAX_DEPTH: u64 = 128
+/// Equal lines that stay visible next to a change.
+const DIFF_CONTEXT: u64 = 2
+/// Fewer equal lines than this are not worth hiding.
+const DIFF_COLLAPSE_FROM: u64 = 4
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Mark {
+    Same
+    OnlyLeft
+    OnlyRight
+}
+
+@derive(Eq)
+pub struct DiffLine {
+    mark: Mark
+    text: str
+}
+
+pub struct TextDiff {
+    lines: Vec<DiffLine> = []
+    /// Too large for a line by line comparison: only the common start and end were matched.
+    rough: bool = false
+}
+
+/// One line of the comparison as shown side by side.
+@derive(Eq)
+pub struct DiffRow {
+    left: Option<str> = .None
+    right: Option<str> = .None
+    changed: bool = false
+    /// Equal lines left out here; the row holds no text then.
+    hidden: u64 = 0
+}
+
+@derive(Eq)
+pub struct FieldDiff {
+    name: str
+    left: str
+    right: str
+}
+
+pub struct Comparison {
+    /// The fields and properties that differ.
+    fields: Vec<FieldDiff> = []
+    /// The number and arrival time, which differ between any two messages.
+    apart: Vec<FieldDiff> = []
+    /// What to say about the bodies besides `rows`.
+    body_note: str = ""
+    /// The bodies line by line; empty when there is nothing to show.
+    rows: Vec<DiffRow> = []
+    /// Nothing differs that the sender chose.
+    same: bool = false
+}
+
+pub fn diff_text(left: str, right: str) -> TextDiff {
+    let a = left.lines()
+    let b = right.lines()
+    let rough = a.len() > DIFF_MAX_LINES || b.len() > DIFF_MAX_LINES || left.len() > DIFF_MAX_BYTES || right.len() > DIFF_MAX_BYTES
+    let start: u64 = 0
+    while start < a.len() && start < b.len() && a[start] == b[start] { start += 1 }
+    let end: u64 = 0
+    while end < a.len() - start && end < b.len() - start && a[a.len() - 1 - end] == b[b.len() - 1 - end] { end += 1 }
+
+    let out: Vec<DiffLine> = []
+    for i in 0..start { out.push(DiffLine { mark: .Same, text: a[i].clone() }) }
+    let n = a.len() - start - end
+    let m = b.len() - start - end
+    let i: u64 = 0
+    let j: u64 = 0
+    if !rough && n > 0 && m > 0 {
+        // common[i * w + j] is the longest common subsequence of what starts at i and at j.
+        let w = m + 1
+        let common = Vec.filled<u32>((n + 1) * w, 0u32)
+        for back_i in 0..n {
+            let x = n - 1 - back_i
+            for back_j in 0..m {
+                let y = m - 1 - back_j
+                common[x * w + y] = if a[start + x] == b[start + y] {
+                    common[(x + 1) * w + y + 1] + 1
+                } else {
+                    std.num.max(common[(x + 1) * w + y], common[x * w + y + 1])
+                }
+            }
+        }
+        while i < n && j < m {
+            if a[start + i] == b[start + j] {
+                out.push(DiffLine { mark: .Same, text: a[start + i].clone() })
+                i += 1
+                j += 1
+            } else if common[(i + 1) * w + j] >= common[i * w + j + 1] {
+                out.push(DiffLine { mark: .OnlyLeft, text: a[start + i].clone() })
+                i += 1
+            } else {
+                out.push(DiffLine { mark: .OnlyRight, text: b[start + j].clone() })
+                j += 1
+            }
+        }
+    }
+    for x in i..n { out.push(DiffLine { mark: .OnlyLeft, text: a[start + x].clone() }) }
+    for y in j..m { out.push(DiffLine { mark: .OnlyRight, text: b[start + y].clone() }) }
+    for x in a.len() - end..a.len() { out.push(DiffLine { mark: .Same, text: a[x].clone() }) }
+    TextDiff { lines: out, rough }
+}
+
+/// Puts removed and added lines side by side, and leaves out long runs of equal lines.
+pub fn diff_rows(lines: Vec<DiffLine>) -> Vec<DiffRow> {
+    let rows: Vec<DiffRow> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].mark == .Same {
+            let end = i
+            while end < lines.len() && lines[end].mark == .Same { end += 1 }
+            let head = if i == 0 { 0 } else { DIFF_CONTEXT }
+            let tail = if end == lines.len() { 0 } else { DIFF_CONTEXT }
+            let run = end - i
+            let hidden = if run >= head + tail + DIFF_COLLAPSE_FROM { run - head - tail } else { 0 }
+            for x in 0..run {
+                if hidden > 0 && x == head { rows.push(DiffRow { hidden }) }
+                if x >= head && x < head + hidden { continue }
+                rows.push(DiffRow { left: .Some(lines[i + x].text.clone()), right: .Some(lines[i + x].text.clone()) })
+            }
+            i = end
+            continue
+        }
+        let gone: Vec<str> = []
+        let added: Vec<str> = []
+        while i < lines.len() && lines[i].mark != .Same {
+            if lines[i].mark == .OnlyLeft { gone.push(lines[i].text.clone()) } else { added.push(lines[i].text.clone()) }
+            i += 1
+        }
+        for x in 0..std.num.max(gone.len(), added.len()) {
+            rows.push(DiffRow { left: gone.get_cloned(x), right: added.get_cloned(x), changed: true })
+        }
+    }
+    rows
+}
+
+/// `body` with one value per line and, when `sorted`, the keys of every object in order. Values keep
+/// the way they are written. `.None` when it is not a JSON object or array.
+priv fn json_lines(body: str, sorted: bool) -> Option<str> {
+    if pretty_json(body) is .None { return .None }
+    let bytes = std.bytes.of_str(body.trim())
+    let out = ""
+    let written = write_json(std.json.Cursor.new(bytes.view_of()), sorted, 0, mut out) catch { std.json.Bad { .. } => return .None }
+    if written { .Some(out) } else { .None }
+}
+
+priv fn line_start(mut out: str, depth: u64) {
+    out.push("\n")
+    for _ in 0..depth { out.push("  ") }
+}
+
+/// False when it is nested too deeply.
+priv fn write_json(value: std.json.Cursor, sorted: bool, depth: u64, mut out: str) -> bool fails { std.json.Bad } {
+    if depth > DIFF_MAX_DEPTH { return false }
+    match value.kind()? {
+        .Object => {
+            let fields: Vec<(str, std.json.Cursor)> = []
+            let all = value
+            while all.next_field()? is .Some(f) { fields.push((f.key_str()?, f.value)) }
+            if sorted { fields.sort_by { a, b => a.0.cmp(b.0) } }
+            out.push("{")
+            for i in 0..fields.len() {
+                if i > 0 { out.push(",") }
+                line_start(mut out, depth + 1)
+                out.push(std.json.encode(fields[i].0))
+                out.push(": ")
+                if !write_json(fields[i].1, sorted, depth + 1, mut out)? { return false }
+            }
+            if !fields.is_empty() { line_start(mut out, depth) }
+            out.push("}")
+        }
+        .Array => {
+            let all = value
+            let count: u64 = 0
+            out.push("[")
+            while all.next_elem()? is .Some(element) {
+                if count > 0 { out.push(",") }
+                count += 1
+                line_start(mut out, depth + 1)
+                if !write_json(element, sorted, depth + 1, mut out)? { return false }
+            }
+            if count > 0 { line_start(mut out, depth) }
+            out.push("]")
+        }
+        _ => {
+            let raw = value.raw()?
+            let text = std.bytes.to_str(raw) catch { std.Malformed { .. } => return false }
+            out.push(text.trim())
+        }
+    }
+    true
+}
+
+priv fn shown_value(text: str) -> str { if text.is_empty() { "(empty)" } else { text.clone() } }
+
+priv fn add_field(mut out: Vec<FieldDiff>, name: str, left: str, right: str) {
+    if left != right { out.push(FieldDiff { name: name.clone(), left: shown_value(left), right: shown_value(right) }) }
+}
+
+priv fn kind_word(kind: ValueKind) -> str {
+    match kind {
+        .Text => "text"
+        .Number => "number"
+        .Bool => "true or false"
+        .Other => "other type"
+    }
+}
+
+priv fn prop_named(m: ServiceBusMessage, name: str) -> Option<MessageProp> {
+    for p in m.props { if p.key == name { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn prop_text(p: Option<MessageProp>) -> str {
+    if p is .Some(found) { "${shown_value(found.value)} (${kind_word(found.kind)})" } else { "not there" }
+}
+
+priv fn prop_diffs(a: ServiceBusMessage, b: ServiceBusMessage, mut out: Vec<FieldDiff>) {
+    let names: Vec<str> = []
+    for p in a.props { names.push(p.key.clone()) }
+    for p in b.props { if prop_named(a, p.key) is .None { names.push(p.key.clone()) } }
+    names.sort()
+    for name in names {
+        let left = prop_named(a, name)
+        let right = prop_named(b, name)
+        if left != right { out.push(FieldDiff { name: "Property $name", left: prop_text(left), right: prop_text(right) }) }
+    }
+}
+
+priv fn body_kind(m: ServiceBusMessage) -> str {
+    match m.body_format {
+        .Text => "text, ${m.body.len()} bytes"
+        .Binary => "binary, ${base64_size(m.body)} bytes"
+        .AmqpValue => "an AMQP value"
+    }
+}
+
+priv fn compare_bodies(a: ServiceBusMessage, b: ServiceBusMessage, mut c: Comparison) -> bool {
+    if a.body_format == .AmqpValue || b.body_format == .AmqpValue {
+        c.body_note = "AMQP values cannot be compared line by line."
+        return false
+    }
+    let equal = a.body_format == b.body_format && a.body == b.body
+    if a.body_format == .Binary || b.body_format == .Binary {
+        c.body_note = if equal {
+            "The binary bodies are equal, ${base64_size(a.body)} bytes each."
+        } else {
+            "The bodies differ. Left: ${body_kind(a)}. Right: ${body_kind(b)}."
+        }
+        return equal
+    }
+    if equal { return true }
+    let left = a.body.clone()
+    let right = b.body.clone()
+    if json_lines(a.body, true) is .Some(x) && json_lines(b.body, true) is .Some(y) {
+        if x == y {
+            let reordered = json_lines(a.body, false) != json_lines(b.body, false)
+            c.body_note = if reordered { "Same content, keys in another order." } else { "Same content, only the spacing differs." }
+            return true
+        }
+        left = x.clone()
+        right = y.clone()
+    }
+    let d = diff_text(left, right)
+    let changed = false
+    for l in d.lines { if l.mark != .Same { changed = true } }
+    if !changed {
+        c.body_note = "Only the line ends differ."
+        return false
+    }
+    if d.rough { c.body_note = "Too large to compare line by line: all between the common start and end is shown as changed." }
+    c.rows = diff_rows(d.lines)
+    false
+}
+
+/// What differs between two messages, `a` on the left.
+pub fn compare_messages(a: ServiceBusMessage, b: ServiceBusMessage) -> Comparison {
+    let c = Comparison {}
+    add_field(mut c.fields, "Message ID", a.message_id, b.message_id)
+    add_field(mut c.fields, "Correlation ID", a.correlation_id, b.correlation_id)
+    add_field(mut c.fields, "Session ID", a.session_id, b.session_id)
+    add_field(mut c.fields, "Subject", a.subject, b.subject)
+    add_field(mut c.fields, "Content type", a.content_type, b.content_type)
+    add_field(mut c.fields, "Delivery count", "${a.delivery_count}", "${b.delivery_count}")
+    add_field(mut c.fields, "Reason", a.dead_letter_reason, b.dead_letter_reason)
+    add_field(mut c.fields, "Error", a.dead_letter_error_description, b.dead_letter_error_description)
+    prop_diffs(a, b, mut c.fields)
+    c.apart = [
+        FieldDiff { name: "Sequence number", left: "${a.sequence_number}", right: "${b.sequence_number}" },
+        FieldDiff { name: "Arrived", left: shown_value(a.enqueued_time_utc), right: shown_value(b.enqueued_time_utc) },
+    ]
+    let same_body = compare_bodies(a, b, mut c)
+    c.same = c.fields.is_empty() && same_body
+    c
+}
+
+/// The differences as plain text.
+pub fn Comparison.report(c: Comparison) -> str {
+    let out = "Differences between #${c.apart[0].left} (left) and #${c.apart[0].right} (right)"
+    if c.same && c.body_note.is_empty() { return "$out\nNo differences" }
+    for f in c.fields { out.push("\n${f.name}\n  − ${f.left}\n  + ${f.right}") }
+    if c.rows.is_empty() && c.body_note.is_empty() { return out }
+    out.push("\nBody")
+    if !c.body_note.is_empty() { out.push("\n${c.body_note}") }
+    let added: Vec<str> = []
+    for r in c.rows {
+        if r.changed {
+            if r.left is .Some(text) { out.push("\n  − $text") }
+            if r.right is .Some(text) { added.push(text.clone()) }
+            continue
+        }
+        for text in std.mem.take(mut added) { out.push("\n  + $text") }
+        if r.hidden > 0 { out.push("\n    … ${r.hidden} equal lines …") } else if r.left is .Some(text) { out.push("\n    $text") }
+    }
+    for text in added { out.push("\n  + $text") }
+    out
+}
+
+/// Two texts cut to about `max` bytes each, starting shortly before they first differ.
+pub fn clip_pair(left: str, right: str, max: u64) -> (str, str) {
+    if left.len() <= max && right.len() <= max { return (left.clone(), right.clone()) }
+    let at: u64 = 0
+    while at < left.len() && at < right.len() && left.byte(at) == right.byte(at) { at += 1 }
+    let from = if at > max / 2 { at - max / 4 } else { 0 }
+    (clipped(left, from, max), clipped(right, from, max))
+}
+
+priv fn clipped(text: str, from: u64, max: u64) -> str {
+    let start = text.floor_char_boundary(std.num.min(from, text.len()))
+    let end = text.floor_char_boundary(std.num.min(start + max, text.len()))
+    let part: view str = text[start..end]
+    "${if start > 0 { "…" } else { "" }}${part}${if end < text.len() { "…" } else { "" }}"
+}

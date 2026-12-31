@@ -1,0 +1,264 @@
+namespace sb_app
+
+const MADE_UP: str = "Endpoint=sb://ns/;SharedAccessKeyName=app;SharedAccessKey=made-up-secret;EntityPath=orders"
+
+priv fn policy(name: str, receive: bool, send: bool) -> sb_core.Policy {
+    sb_core.Policy { name: name.clone(), rights: sb_core.PolicyRights { receive, send } }
+}
+
+priv fn act(mut s: AppState, move a: PolicyAct) { send_msg(mut s, .Policy { act: a }) }
+
+/// The dialog of a live queue, with two policies read.
+priv fn policy_state() -> AppState {
+    let s = live_state(1u16, "orders")
+    act(mut s, .Open { path: "orders" })
+    let .Some(.ReadPolicies { request }) = s.take_live_job() else { assert false; return s }
+    s.apply_live_result(.ReadPolicies { request, policies: [policy("app", true, true), policy("reporting", true, false)], error: "" })
+    s
+}
+
+priv fn demo_policies() -> AppState {
+    let s = demo_window()
+    s.read_only = false
+    act(mut s, .Open { path: "orders" })
+    s
+}
+
+priv fn taken_change(mut s: AppState) -> sb_client.PolicyChange {
+    let .Some(.ChangePolicy { change }) = s.take_live_job() else {
+        assert false
+        return sb_client.PolicyChange { config: sb_core.ConnectionConfig.demo(), path: "", name: "", edit: .Delete }
+    }
+    change.clone()
+}
+
+priv fn key_request(mut s: AppState) -> sb_client.PolicyKeyRequest {
+    let .Some(.ReadPolicyKey { request }) = s.take_live_job() else {
+        assert false
+        return sb_client.PolicyKeyRequest { id: 0, config: sb_core.ConnectionConfig.demo(), path: "", name: "" }
+    }
+    request.clone()
+}
+
+/// What `pump_live_copying` hands over for the clipboard after `result`.
+priv fn AppState.copied_by(mut s: AppState, move result: sb_client.LiveResult) -> str {
+    let jobs = std.sync.Channel.new<sb_client.LiveJob>(0)
+    let results = std.sync.Channel.new<sb_client.LiveResult>(0)
+    let _ = results.try_send(result)
+    let copy = ""
+    let _ = s.pump_live_copying(jobs, results, mut copy)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+    copy
+}
+
+priv fn policy_card() -> ui.Id { ui.Id.root().child("root").child("pol_backdrop").child("pol_card") }
+
+priv fn settings_offer_policies(s: AppState) -> bool {
+    demo_scene(s).rect_of(ui.Id.root().child("root").child("ent_backdrop").child("ent_card").child("ef_policies").child("ef_access")) is .Some(_)
+}
+
+test "the settings of a queue or topic offer the policies" {
+    for (path, offered) in [("orders", true), ("order-events", true), ("order-events/Subscriptions/billing-sub", false)] {
+        let s = demo_window()
+        send_msg(mut s, .EditEntity { path: path.clone() })
+        assert settings_offer_policies(s) == offered
+    }
+    let s = demo_window()
+    s.read_only = false
+    send_msg(mut s, .NewEntity)
+    assert !settings_offer_policies(s)
+    send_msg(mut s, .EditEntity { path: "orders" })
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, ui.Id.root().child("root").child("ent_backdrop").child("ent_card").child("ef_policies").child("ef_access"))
+    assert s.modal == .Policies && s.policy.path == "orders" && s.policy.policies.len() == 2
+}
+
+test "nothing of the policies can be touched while read-only" {
+    let s = demo_window()
+    act(mut s, .Open { path: "orders" })
+    assert s.policy.policies.len() == 2 && !s.can_change_policies()
+    act(mut s, .Copy { name: "app" })
+    assert s.clip is .None
+    act(mut s, .SetName { text: "x" })
+    act(mut s, .Toggle { right: .Send })
+    act(mut s, .Add)
+    act(mut s, .AskDelete { name: "app" })
+    act(mut s, .Confirm)
+    assert s.policy.asked is .None && s.policy.policies.len() == 2 && s.mem_store.policies("orders")?.len() == 2
+}
+
+test "a sample policy is added, renewed and deleted" {
+    let s = demo_policies()
+    act(mut s, .SetName { text: " worker " })
+    act(mut s, .Toggle { right: .Manage })
+    assert s.policy.rights.words() == "Receive, Send, Manage"
+    act(mut s, .Add)
+    assert s.policy.policies.len() == 3 && s.status_text == "Added the policy worker on orders" && s.policy.name == ""
+    act(mut s, .AskRenew { name: "worker" })
+    assert s.status_text == "Added the policy worker on orders"
+    act(mut s, .Confirm)
+    assert s.status_text == "Made new keys for the policy worker on orders" && s.policy.asked is .None
+    act(mut s, .AskDelete { name: "worker" })
+    act(mut s, .Keep)
+    act(mut s, .Confirm)
+    assert s.policy.policies.len() == 3
+    act(mut s, .AskDelete { name: "worker" })
+    act(mut s, .Confirm)
+    assert s.policy.policies.len() == 2 && s.status_text == "Deleted the policy worker on orders"
+    assert s.journal.outbox.is_empty() && s.journal.open is .None
+}
+
+test "a policy without a name or a right is not added" {
+    let s = demo_policies()
+    act(mut s, .Toggle { right: .Send })
+    act(mut s, .Add)
+    assert s.policy.error.contains("name")
+    act(mut s, .SetName { text: "w" })
+    act(mut s, .Toggle { right: .Send })
+    act(mut s, .Add)
+    assert s.policy.error.contains("right")
+    act(mut s, .SetName { text: "app" })
+    act(mut s, .Toggle { right: .Send })
+    act(mut s, .Add)
+    assert s.policy.error.contains("already") && s.policy.policies.len() == 2 && s.policy.name == "app"
+}
+
+test "copying a sample policy puts a made-up connection string on the clipboard" {
+    let s = demo_policies()
+    act(mut s, .Copy { name: "app" })
+    let .Copy { text } = s.clip else { assert false; return }
+    assert text.contains("SharedAccessKeyName=app;") && text.contains("not-a-real-key")
+    assert s.status_text == "Copied the connection string of app" && s.policy.copied == "app"
+}
+
+test "a change runs in the namespace it was made in, one at a time, and is read again" {
+    let s = policy_state()
+    act(mut s, .SetName { text: "worker" })
+    act(mut s, .Toggle { right: .Send })
+    act(mut s, .Add)
+    assert s.write_is_busy() && !s.can_change_policies()
+    let c = taken_change(mut s)
+    assert c.config == s.config && c.path == "orders" && c.name == "worker" && c.edit == .Add { rights: sb_core.PolicyRights { send: true } }
+    s.apply_live_result(.ChangePolicy { change: c, error: "" })
+    assert !s.write_running && s.status_text == "Added the policy worker on orders" && !s.status_is_error
+    assert s.take_live_job() is .Some(.ReadPolicies { .. })
+}
+
+test "a refused or unclear change says so and reads the policies again" {
+    let s = policy_state()
+    act(mut s, .AskDelete { name: "app" })
+    assert s.take_live_job() is .None
+    act(mut s, .Confirm)
+    let c = taken_change(mut s)
+    s.apply_live_result(.ChangePolicy { change: c, error: "Service Bus refused: no" })
+    assert s.status_is_error && s.status_text == "Could not delete the policy app: Service Bus refused: no"
+    assert s.policy.error == s.status_text
+    let .Some(.ReadPolicies { request }) = s.take_live_job() else { assert false; return }
+    s.apply_live_result(.ReadPolicies { request, policies: [policy("app", true, true)], error: "" })
+    assert s.policy.policies.len() == 1 && !s.policy.error.is_empty()
+    act(mut s, .AskRenew { name: "app" })
+    act(mut s, .Confirm)
+    let renew = taken_change(mut s)
+    s.apply_live_result(.ChangePolicy { change: renew, error: "connection failed: the policy may or may not have been changed: timed out" })
+    assert s.status_is_error && s.status_text.starts_with("It is not known whether new keys were made for app: ")
+}
+
+test "the key of a live policy goes to the clipboard and nowhere else" {
+    let s = policy_state()
+    act(mut s, .Copy { name: "app" })
+    let request = key_request(mut s)
+    assert request.config == s.config && request.path == "orders" && request.name == "app"
+    assert s.copied_by(.PolicyKey { request, connection: MADE_UP, error: "" }) == MADE_UP
+    assert s.clip is .None && s.status_text == "Copied the connection string of app" && !s.status_is_error
+    assert s.policy.copied == "app" && s.reads_running == 0 && s.journal.open is .None
+}
+
+test "a key that comes too late or with an error is not copied" {
+    let s = policy_state()
+    act(mut s, .Copy { name: "app" })
+    let late = key_request(mut s)
+    send_msg(mut s, .CloseModal)
+    assert s.copied_by(.PolicyKey { request: late, connection: MADE_UP, error: "" }) == ""
+    assert s.status_text == "Nothing was copied, as the policies were closed"
+    act(mut s, .Open { path: "orders" })
+    let .Some(.ReadPolicies { request }) = s.take_live_job() else { assert false; return }
+    s.apply_live_result(.ReadPolicies { request, policies: [policy("app", true, true)], error: "" })
+    act(mut s, .Copy { name: "app" })
+    let failing = key_request(mut s)
+    assert s.copied_by(.PolicyKey { request: failing, connection: "", error: "access denied: HTTP 401" }) == ""
+    assert s.status_is_error && s.policy.error == "Could not copy the connection string: access denied: HTTP 401"
+}
+
+test "the policy that BusMender signs in with is warned about" {
+    let s = policy_state()
+    act(mut s, .AskDelete { name: "app" })
+    assert s.policy_warning().len() == 1 && s.policy_warning()[0].contains("stop working")
+    act(mut s, .Keep)
+    s.config.shared_access_key_name = "app"
+    s.config.entity_path = "Orders"
+    s.policy.config = s.config.clone()
+    act(mut s, .AskRenew { name: "app" })
+    let lines = s.policy_warning()
+    assert lines.len() == 2 && lines[1] == "BusMender is connected with this policy, so it will stop working too."
+    act(mut s, .AskRenew { name: "reporting" })
+    assert s.policy_warning().len() == 1
+}
+
+test "a change of a policy is written down with its name, never a key" {
+    let s = policy_state()
+    act(mut s, .AskRenew { name: "app" })
+    act(mut s, .Confirm)
+    let c = taken_change(mut s)
+    s.apply_live_result(.ChangePolicy { change: c, error: "" })
+    let .Some(open) = s.journal.open else { assert false; return }
+    assert open.change.change == "renew policy" && open.change.entity == "orders" && open.change.target == "app" && open.change.count == 1
+}
+
+test "the policies fit in the smallest window" {
+    let s = policy_state()
+    s.parked = [Namespace { id: 9, config: sb_core.ConnectionConfig.demo() }]
+    let many: Vec<sb_core.Policy> = []
+    for i in 0..12 { many.push(policy("a-rather-long-policy-name-0123456789-0123456789-$i", true, true)) }
+    s.policy.policies = many
+    s.policy.error = "It is not known whether new keys were made for app: connection failed: the policy may or may not have been changed"
+    s.policy.copied = "app"
+    for asked in [false, true] {
+        if asked {
+            s.config.shared_access_key_name = "app"
+            s.config.entity_path = "orders"
+            s.policy.config = s.config.clone()
+            act(mut s, .AskRenew { name: "app" })
+            s.policy.error = "Could not read the policies: connection failed"
+        }
+        let scene = ui.Scene.open<Msg>(1024, 960.0, 600.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+        let .Some(card) = scene.rect_of(policy_card()) else { assert false; return }
+        assert card.y >= 0.0 && card.bottom() <= 600.0
+        let .Some(close) = scene.rect_of(policy_card().child("pol_btns").child("pol_close")) else { assert false; return }
+        assert close.bottom() <= card.bottom()
+    }
+}
+
+test "the settings dialog with the policies button fits in the smallest window" {
+    let s = demo_window()
+    send_msg(mut s, .EditEntity { path: "orders" })
+    s.entity_form.forward_to = "payments"
+    s.entity_form.error = "Could not change orders: something went wrong"
+    s.parked = [Namespace { id: 9, config: sb_core.ConnectionConfig.demo() }]
+    let scene = ui.Scene.open<Msg>(1024, 960.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let .Some(card) = scene.rect_of(ui.Id.root().child("root").child("ent_backdrop").child("ent_card")) else { assert false; return }
+    assert card.y >= 0.0 && card.bottom() <= 600.0
+}
+
+test "a key asked for before the policies were opened again is not copied" {
+    let s = policy_state()
+    act(mut s, .Copy { name: "app" })
+    let late = key_request(mut s)
+    send_msg(mut s, .CloseModal)
+    act(mut s, .Open { path: "orders" })
+    assert s.copied_by(.PolicyKey { request: late, connection: MADE_UP, error: "" }) == "" && s.policy.copied == ""
+}
