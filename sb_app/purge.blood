@@ -57,10 +57,6 @@ fn AppState.ask_purge(mut s: AppState) {
     }
     let limit: Option<u64> = .None
     if !s.sub_queue.is_dlq() {
-        if s.selected_entity_info() is .Some(e) && e.requires_session {
-            s.block_purge("${e.path} has sessions, and emptying those is not possible yet")
-            return
-        }
         let count = s.message_count()
         if count == 0 {
             s.status_text = "${s.selected_entity} has no waiting messages to delete"

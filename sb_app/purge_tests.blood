@@ -118,16 +118,13 @@ test "an outdated count does not keep messages that are shown" {
     assert s.purge.limit == .Some(2)
 }
 
-test "a live queue that is empty or has sessions is not emptied" {
+test "a live queue that is empty is not emptied, and one with sessions is" {
     let s = waiting_state(0)
     s.messages = []
     send_msg(mut s, .AskPurge)
     assert s.modal == .None && s.status_text == "orders has no waiting messages to delete"
     let sessions = waiting_state(5)
     for e in mut sessions.entities { if e.path == "orders" { e.requires_session = true } }
-    send_msg(mut sessions, .AskPurge)
-    assert sessions.modal == .None && sessions.status_is_error && sessions.status_text.contains("sessions")
-    sessions.sub_queue = .DeadLetter
     send_msg(mut sessions, .AskPurge)
     assert sessions.modal == .Purge
 }

@@ -206,6 +206,14 @@ int32_t sb_amqp_delete_many(
     uint8_t *err_buf, size_t err_cap, uint32_t *err_len
 );
 
+// Reads the state of a session, or removes it when `clear` is not 0. This holds the session for a
+// moment, and fails when a receiver holds it. *found tells whether there is a state.
+int32_t sb_amqp_session_state(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path, const char *session_id,
+    int32_t clear, uint32_t timeout_ms, uint8_t *out_buf, size_t out_cap, uint32_t *out_len, int32_t *found,
+    uint8_t *err_buf, size_t err_cap, uint32_t *err_len
+);
+
 // Permanently deletes up to `max_count` messages from `entity_path`, or from its dead-letter queue.
 // *removed counts the deletions the broker confirmed, also on failure. Fewer than `max_count` with
 // return value 0 means that nothing more was available.

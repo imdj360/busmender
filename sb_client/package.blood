@@ -23,6 +23,7 @@ Package {
             "sb_amqp_move",
             "sb_amqp_send_many",
             "sb_amqp_copy_to",
+            "sb_amqp_session_state",
             "sb_amqp_probe",
         ]
         common: Link {

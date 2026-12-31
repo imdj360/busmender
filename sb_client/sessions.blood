@@ -1,0 +1,39 @@
+namespace sb_client
+
+/// Service Bus keeps at most 256 kB for a session, or more on the Premium tier.
+const STATE_BUFFER: u64 = 1024 * 1024
+
+/// The state of a session, or `.None` when it has none. `clear` removes it instead. Holds the session
+/// for a moment, so a receiver may have to wait, and fails while a receiver holds it.
+pub fn amqp_session_state(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    session_id: str,
+    clear: bool,
+    sas_token: str,
+    timeout_ms: u32,
+) -> Option<Vec<u8>> needs { AmqpNative } fails { sb_core.SbError } {
+    let out: Vec<u8> = Vec.filled(STATE_BUFFER, 0u8)
+    let out_len: u32 = 0
+    let found: i32 = 0
+    let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let err_len: u32 = 0
+    let rc = provide { std.mem.Arena } {
+        AmqpNative.session_state(
+            cstr(cfg.endpoint_host)?, cfg.port, if cfg.use_tls { 1 } else { 0 }, cstr(sas_token)?, cstr(entity_path)?, cstr(session_id)?,
+            if clear { 1 } else { 0 }, timeout_ms, mut out.items.slice_mut(0, out.len()), mut out_len, mut found,
+            mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
+        )
+    }
+    if rc != 0 {
+        let why = std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "the state could not be read"
+        fail sb_core.SbError.Refused { detail: if why.contains("cannot-be-locked") { "a receiver is using this session right now" } else { without_tracking(why) } }
+    }
+    if found == 0 { return .None }
+    .Some(out.slice(0, out_len.to_u64()))
+}
+
+pub fn live_session_state(cfg: sb_core.ConnectionConfig, entity_path: str, session_id: str, clear: bool) -> Option<Vec<u8>> needs { AmqpNative, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let entity = sb_core.trim_entity_path(entity_path)
+    amqp_session_state(cfg, entity, session_id, clear, token_for(cfg, entity)?, 10_000u32)?
+}

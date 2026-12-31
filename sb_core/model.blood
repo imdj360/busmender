@@ -133,6 +133,8 @@ pub struct ServiceBusMessage {
     enqueued_ms: u64 = 0
     /// When Service Bus will deliver it; empty when it is not waiting for a time.
     scheduled_for_utc: str = ""
+    /// A receiver put it aside. It is only given out by its number, so no other receiver gets it.
+    deferred: bool = false
     dead_letter_reason: str = ""
     dead_letter_error_description: str = ""
     body: str = ""

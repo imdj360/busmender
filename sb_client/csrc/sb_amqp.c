@@ -913,7 +913,7 @@ static void sb_append_body(sb_strbuf *out, pn_data_t *body) {
     }
 }
 
-enum { SB_STATE_SCHEDULED = 2 };
+enum { SB_STATE_DEFERRED = 1, SB_STATE_SCHEDULED = 2 };
 
 static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
     uint64_t seq = 0;
@@ -1023,6 +1023,7 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
     sb_sb_append(out, ms_buf);
     sb_sb_append(out, ",\"scheduled_for_utc\":");
     sb_sb_append_json_str(out, sched_buf);
+    if (state == SB_STATE_DEFERRED) sb_sb_append(out, ",\"deferred\":true");
     sb_sb_append(out, ",\"dead_letter_reason\":");
     sb_append_atom(out, dlq_reason);
     sb_sb_append(out, ",\"dead_letter_error_description\":");
@@ -1032,6 +1033,102 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
     sb_sb_append_len(out, props_json.data, props_json.len);
     sb_sb_append_char(out, '}');
     sb_sb_free(&props_json);
+}
+
+// ── Sessions ──────────────────────────────────────────────────────────────────
+
+// Next-available links in a row that gave no message before the client gives up. A session whose
+// messages are all deferred may be offered again and again.
+enum { SB_FRUITLESS_SESSIONS = 3, SB_SESSION_QUIET_MS = 500 };
+
+static const char SB_SESSION_FILTER[] = "com.microsoft:session-filter";
+static const char SB_LINK_TIMEOUT[] = "com.microsoft:timeout";
+
+typedef enum { SB_SESSION_FAILED, SB_SESSION_HELD, SB_SESSION_NONE } sb_session_answer;
+
+// Asks for the waiting messages of one session, or of any free one when `session_id` is NULL. The
+// service answers within a quarter of `item_ms`. No two links may share a name, so `n` differs.
+static pn_link_t *sb_session_link(pn_session_t *ssn, uint32_t n, const char *entity_path, const char *session_id, int64_t item_ms) {
+    char name[32];
+    snprintf(name, sizeof(name), "session-rx-%u", n);
+    pn_link_t *rx = pn_receiver(ssn, name);
+    pn_terminus_t *source = pn_link_source(rx);
+    pn_terminus_set_address(source, entity_path);
+    pn_data_t *filter = pn_terminus_filter(source);
+    pn_data_put_map(filter);
+    pn_data_enter(filter);
+    pn_data_put_symbol(filter, pn_bytes(sizeof(SB_SESSION_FILTER) - 1, SB_SESSION_FILTER));
+    if (session_id) pn_data_put_string(filter, pn_bytes(strlen(session_id), session_id));
+    else pn_data_put_null(filter);
+    pn_data_exit(filter);
+    pn_data_t *props = pn_link_properties(rx);
+    pn_data_put_map(props);
+    pn_data_enter(props);
+    pn_data_put_symbol(props, pn_bytes(sizeof(SB_LINK_TIMEOUT) - 1, SB_LINK_TIMEOUT));
+    pn_data_put_uint(props, (uint32_t)(item_ms / 4));
+    pn_data_exit(props);
+    // With settle-mode "second" the broker confirms the removal of each message.
+    pn_link_set_rcv_settle_mode(rx, PN_RCV_SECOND);
+    pn_link_open(rx);
+    return rx;
+}
+
+// The service names the session that it gave. A refused link opens without one, before it closes.
+static bool sb_names_session(pn_link_t *rx) {
+    pn_data_t *d = pn_terminus_filter(pn_link_remote_source(rx));
+    pn_data_rewind(d);
+    if (!pn_data_next(d) || pn_data_type(d) != PN_MAP) return false;
+    pn_bytes_t key;
+    bool named = false;
+    pn_data_enter(d);
+    while (pn_data_next(d)) {
+        if (pn_data_type(d) != PN_SYMBOL && pn_data_type(d) != PN_STRING) break;
+        key = pn_data_type(d) == PN_SYMBOL ? pn_data_get_symbol(d) : pn_data_get_string(d);
+        if (!pn_data_next(d)) break;
+        if (sb_bytes_eq(key, SB_SESSION_FILTER)) named = pn_data_type(d) != PN_NULL;
+    }
+    pn_data_exit(d);
+    return named;
+}
+
+static sb_session_answer sb_await_session(sb_amqp_ctx *ctx, pn_link_t *rx, int64_t item_ms) {
+    ctx->deadline_ms = now_ms() + item_ms;
+    for (;;) {
+        pn_event_t *ev;
+        while ((ev = pn_connection_driver_next_event(&ctx->driver)) != NULL) {
+            pn_event_type_t et = pn_event_type(ev);
+            bool ours = pn_event_link(ev) == rx;
+            if (ours && et == PN_LINK_REMOTE_CLOSE) {
+                const char *name = pn_condition_get_name(pn_link_remote_condition(rx));
+                if (name && strcmp(name, SB_LINK_TIMEOUT) == 0) {
+                    pn_link_close(rx);
+                    return SB_SESSION_NONE;
+                }
+            }
+            if (sb_check_remote_error(ctx, ev)) return SB_SESSION_FAILED;
+            if (ours && et == PN_LINK_REMOTE_OPEN && sb_names_session(rx)) return SB_SESSION_HELD;
+        }
+        if (sb_ctx_pump(ctx) != 0) return SB_SESSION_FAILED;
+    }
+}
+
+static bool sb_says_needs_session(const char *err) { return strstr(err, "requires sessions") != NULL; }
+
+// Whether `rx` was refused because messages of this entity are only given out by session. The
+// connection can go on then.
+static bool sb_wants_session(sb_amqp_ctx *ctx, pn_link_t *rx) {
+    if (!ctx->failed || !sb_says_needs_session(ctx->err)) return false;
+    ctx->failed = false;
+    ctx->err[0] = '\0';
+    pn_link_close(rx);
+    return true;
+}
+
+// A broker that ignores the request to stop sending has nothing left to send either.
+static void sb_accept_late_drain(sb_amqp_ctx *ctx, bool draining_idle) {
+    if (!ctx->failed || !draining_idle || now_ms() < ctx->deadline_ms) return;
+    ctx->failed = false;
+    ctx->err[0] = '\0';
 }
 
 // ── Dead-letter replay ────────────────────────────────────────────────────────
@@ -2050,15 +2147,15 @@ static pn_message_t *sb_cancel_request(uint64_t seq) {
     return req;
 }
 
-// Asks for one message at a time. When the service refuses a request because of one number, it leaves
-// the other messages of that request scheduled but impossible to cancel.
-// Whether the last answer says that there is no such scheduled message. For a number that was asked
+// Whether the last answer says that there is no such message. For a number that was asked
 // for before, Service Bus says that it "is already being cancelled", also when it never existed.
-static bool sb_is_not_scheduled(const sb_amqp_ctx *ctx) {
+static bool sb_is_not_there(const sb_amqp_ctx *ctx) {
     return ctx->status == 404 || strcmp(ctx->condition, "com.microsoft:message-not-found") == 0 ||
            (ctx->status == 400 && strcmp(ctx->condition, "amqp:not-allowed") == 0);
 }
 
+// Asks for one message at a time. When the service refuses a request because of one number, it leaves
+// the other messages of that request scheduled but impossible to cancel.
 int32_t sb_amqp_cancel_scheduled(
     const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path,
     const uint64_t *seqs, size_t count, uint32_t timeout_ms, uint8_t *results, size_t results_cap,
@@ -2086,7 +2183,7 @@ int32_t sb_amqp_cancel_scheduled(
         if (resp) {
             results[i] = SB_CANCEL_DONE;
         // Anything else, such as throttling or a missing permission, would be the same for the next one.
-        } else if (refused && sb_is_not_scheduled(&ctx)) {
+        } else if (refused && sb_is_not_there(&ctx)) {
             results[i] = SB_CANCEL_REFUSED;
             if (!detail[0]) snprintf(detail, sizeof(detail), "%s", ctx.err);
         } else {
@@ -2156,9 +2253,10 @@ int32_t sb_amqp_resend(
 // Replays `items` over one connection and sets the result of each, or deletes them when
 // `target_path` is NULL. Returns 0 when all of them were tried. `detail` says why it stopped or else
 // why the first refused item was refused.
+// `session_id` is for the waiting messages of a queue with sessions, or else NULL.
 static int sb_replay_run(
     const char *host, uint16_t port, int32_t use_tls, const char *sas_token,
-    const char *entity_path, bool dead_letters, const char *target_path, const char *target_sas_token,
+    const char *entity_path, bool dead_letters, const char *session_id, const char *target_path, const char *target_sas_token,
     sb_replay_item *items, size_t count, uint32_t timeout_ms, char *detail, size_t detail_cap
 ) {
     detail[0] = '\0';
@@ -2184,14 +2282,20 @@ static int sb_replay_run(
         return -1;
     }
 
-    char address[512];
-    snprintf(address, sizeof(address), "%s%s", entity_path, dead_letters ? "/$DeadLetterQueue" : "");
-    r.rx = pn_receiver(ssn, "replay-rx");
-    pn_terminus_set_address(pn_link_source(r.rx), address);
-    // With settle-mode "second" the broker confirms the removal of the original.
-    pn_link_set_rcv_settle_mode(r.rx, PN_RCV_SECOND);
+    if (session_id) {
+        r.rx = sb_session_link(ssn, 0, entity_path, session_id, r.item_ms);
+        if (sb_await_session(&ctx, r.rx, r.item_ms) == SB_SESSION_HELD) r.last_arrival_ms = now_ms();
+        else if (!ctx.failed) sb_replay_fail(&ctx, "the session is in use");
+    } else {
+        char address[512];
+        snprintf(address, sizeof(address), "%s%s", entity_path, dead_letters ? "/$DeadLetterQueue" : "");
+        r.rx = pn_receiver(ssn, "replay-rx");
+        pn_terminus_set_address(pn_link_source(r.rx), address);
+        // With settle-mode "second" the broker confirms the removal of the original.
+        pn_link_set_rcv_settle_mode(r.rx, PN_RCV_SECOND);
+        pn_link_open(r.rx);
+    }
     sb_replay_grant(&r, count < SB_REPLAY_MAX_WINDOW ? (uint32_t)count : SB_REPLAY_MAX_WINDOW);
-    pn_link_open(r.rx);
 
     if (target_path) {
         r.tx = pn_sender(ssn, "replay-tx");
@@ -2264,7 +2368,7 @@ int32_t sb_amqp_replay_dlq(
     };
     sb_replay_item item = { .seq = target_seq, .change = has_override ? &change : NULL };
     char detail[900];
-    sb_replay_run(host, port, use_tls, sas_token, entity_path, true, target_path, target_sas_token, &item, 1, timeout_ms, detail, sizeof(detail));
+    sb_replay_run(host, port, use_tls, sas_token, entity_path, true, NULL, target_path, target_sas_token, &item, 1, timeout_ms, detail, sizeof(detail));
     if (item.result != SB_REPLAY_DONE) return write_err(err_buf, err_cap, err_len, detail);
     *err_len = 0;
     err_buf[0] = '\0';
@@ -2296,7 +2400,7 @@ int32_t sb_amqp_replay_many(
             items[i] = (sb_replay_item){ .seq = seqs[i], .change = &changes[i] };
             line = next;
         }
-        rc = sb_replay_run(host, port, use_tls, sas_token, entity_path, true, target_path, target_sas_token, items, count, timeout_ms, detail, sizeof(detail));
+        rc = sb_replay_run(host, port, use_tls, sas_token, entity_path, true, NULL, target_path, target_sas_token, items, count, timeout_ms, detail, sizeof(detail));
         for (size_t i = 0; i < count; i++) results[i] = items[i].result;
     }
     free(ids);
@@ -2304,6 +2408,141 @@ int32_t sb_amqp_replay_many(
     free(items);
     if (rc != 0) return write_err(err_buf, err_cap, err_len, detail);
     return write_buf_len(err_buf, err_cap, err_len, detail, strlen(detail));
+}
+
+static pn_message_t *sb_deferred_request(uint64_t seq, const char *session_id) {
+    pn_message_t *req = pn_message();
+    pn_data_t *d = pn_message_body(req);
+    pn_data_put_map(d);
+    pn_data_enter(d);
+    pn_data_put_string(d, pn_bytes(16, "sequence-numbers"));
+    pn_data_put_array(d, false, PN_LONG);
+    pn_data_enter(d);
+    pn_data_put_long(d, (int64_t)seq);
+    pn_data_exit(d);
+    // 0 has the service delete the message as it hands it out.
+    pn_data_put_string(d, pn_bytes(20, "receiver-settle-mode"));
+    pn_data_put_uint(d, 0);
+    if (session_id) sb_put_entry(d, "session-id", session_id);
+    pn_data_exit(d);
+    return req;
+}
+
+// How far apart the messages that are looked up together may be.
+enum { SB_NOTE_SPAN = 50 };
+
+typedef struct {
+    uint64_t seq;
+    bool asked;
+    bool deferred;
+    char session_id[256];  // Empty without one.
+} sb_delete_item;
+
+typedef struct {
+    sb_delete_item *items;
+    size_t count;
+} sb_delete_list;
+
+static bool sb_note_item(void *user, pn_message_t *msg) {
+    sb_delete_list *list = user;
+    uint64_t seq = sb_message_sequence(msg);
+    for (size_t i = 0; i < list->count; i++) {
+        sb_delete_item *item = &list->items[i];
+        if (item->seq != seq) continue;
+        item->deferred = sb_annotation(msg, "x-opt-message-state") == SB_STATE_DEFERRED;
+        const char *id = pn_message_get_group_id(msg);
+        snprintf(item->session_id, sizeof(item->session_id), "%s", id ? id : "");
+    }
+    return false;
+}
+
+// Deletes the deferred ones of `list`, which are only given out by their numbers, and notes the
+// sessions of the others. Returns false when nothing else can be deleted; `detail` then says why.
+static bool sb_delete_deferred(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path,
+    sb_delete_list *list, uint32_t timeout_ms, uint8_t *results, char *detail, size_t detail_cap
+) {
+    sb_amqp_ctx ctx;
+    if (sb_ctx_open(&ctx, host, port, use_tls, timeout_ms, detail, detail_cap) != 0) return false;
+    pn_session_t *ssn = pn_session(ctx.driver.connection);
+    pn_session_open(ssn);
+    bool ok = sb_cbs_auth(&ctx, ssn, host, &(sb_grant){ entity_path, sas_token }, 1) == 0;
+    for (size_t i = 0; i < list->count && ok; i++) {
+        if (list->items[i].asked) continue;
+        uint64_t from = list->items[i].seq, last = from;
+        for (size_t k = i; k < list->count; k++) {
+            sb_delete_item *near = &list->items[k];
+            if (near->seq < from || near->seq - from >= SB_NOTE_SPAN) continue;
+            near->asked = true;
+            if (near->seq > last) last = near->seq;
+        }
+        ok = sb_peek_messages(&ctx, ssn, entity_path, false, from, (uint32_t)(last - from + 1), SB_BUSY_RETRIES, sb_note_item, list) == 0;
+    }
+    const int64_t item_ms = timeout_ms > 0 ? timeout_ms : 10000;
+    for (size_t i = 0; i < list->count && ok; i++) {
+        sb_delete_item *item = &list->items[i];
+        if (!item->deferred) continue;
+        pn_link_t *held = NULL;
+        if (item->session_id[0]) {
+            held = sb_session_link(ssn, (uint32_t)i, entity_path, item->session_id, item_ms);
+            // Within a session, the service only deletes what it hands out when the link says so. The
+            // link gets no credit, so nothing else is handed out.
+            pn_link_set_snd_settle_mode(held, PN_SND_SETTLED);
+            // A queue without sessions can hold messages with a session ID too.
+            if (sb_await_session(&ctx, held, item_ms) != SB_SESSION_HELD) {
+                ok = !ctx.failed || strstr(ctx.err, "cannot-be-locked") == NULL;
+                if (!ok) break;
+                ctx.failed = false;
+                pn_link_close(held);
+                held = NULL;
+            }
+        }
+        bool sent = false, refused = false;
+        ctx.deadline_ms = now_ms() + item_ms;
+        pn_message_t *req = sb_deferred_request(item->seq, held ? item->session_id : NULL);
+        pn_message_t *resp = sb_manage(&ctx, ssn, entity_path, "com.microsoft:receive-by-sequence-number", req, &sent, &refused);
+        pn_message_free(req);
+        if (resp) {
+            results[i] = SB_REPLAY_DONE;
+            pn_message_free(resp);
+        } else if (refused && sb_is_not_there(&ctx)) {
+            results[i] = SB_REPLAY_REFUSED;
+            if (!detail[0]) snprintf(detail, detail_cap, "message #%llu is no longer there", (unsigned long long)item->seq);
+        } else {
+            if (sent && !refused) results[i] = SB_REPLAY_UNCERTAIN;
+            ok = false;
+        }
+        if (held && ok) pn_link_close(held);
+    }
+    if (!ok) snprintf(detail, detail_cap, "%s", ctx.err[0] ? ctx.err : "deleting failed");
+    sb_ctx_close(&ctx);
+    return ok;
+}
+
+// Deletes those of `list` that are not decided yet, and only ones of the session when `session_id`
+// is not NULL. Returns like sb_replay_run.
+static int sb_delete_some(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path, bool dead_letters,
+    const char *session_id, const sb_delete_list *list, uint32_t timeout_ms, uint8_t *results, char *detail, size_t detail_cap
+) {
+    sb_replay_item *items = (sb_replay_item *)calloc(list->count, sizeof(*items));
+    if (!items) {
+        snprintf(detail, detail_cap, "out of memory");
+        return -1;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < list->count; i++) {
+        if (results[i] != SB_REPLAY_NOT_TRIED || (session_id && strcmp(list->items[i].session_id, session_id) != 0)) continue;
+        items[n++].seq = list->items[i].seq;
+    }
+    char why[900] = "";
+    int rc = n == 0 ? 0 : sb_replay_run(host, port, use_tls, sas_token, entity_path, dead_letters, session_id, NULL, NULL, items, n, timeout_ms, why, sizeof(why));
+    if (rc != 0 || !detail[0]) snprintf(detail, detail_cap, "%s", why);
+    for (size_t i = 0, k = 0; i < list->count && k < n; i++) {
+        if (list->items[i].seq == items[k].seq && results[i] == SB_REPLAY_NOT_TRIED) results[i] = items[k++].result;
+    }
+    free(items);
+    return rc;
 }
 
 int32_t sb_amqp_delete_many(
@@ -2314,16 +2553,105 @@ int32_t sb_amqp_delete_many(
     if (!host || !entity_path || !seqs || !results || count == 0 || results_cap < count || !err_buf || !err_len) {
         return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_delete_many");
     }
-    sb_replay_item *items = (sb_replay_item *)calloc(count, sizeof(*items));
-    if (!items) return write_err(err_buf, err_cap, err_len, "out of memory");
-    for (size_t i = 0; i < count; i++) items[i].seq = seqs[i];
-    char detail[900];
-    int rc = sb_replay_run(host, port, use_tls, sas_token, entity_path, dead_letters != 0, NULL, NULL, items, count, timeout_ms, detail, sizeof(detail));
-    for (size_t i = 0; i < count; i++) results[i] = items[i].result;
-    free(items);
+    sb_delete_list list = { .items = (sb_delete_item *)calloc(count, sizeof(sb_delete_item)), .count = count };
+    if (!list.items) return write_err(err_buf, err_cap, err_len, "out of memory");
+    memset(results, SB_REPLAY_NOT_TRIED, count);
+    for (size_t i = 0; i < count; i++) list.items[i].seq = seqs[i];
+
+    char detail[900] = "";
+    int rc = -1;
+    if (dead_letters || sb_delete_deferred(host, port, use_tls, sas_token, entity_path, &list, timeout_ms, results, detail, sizeof(detail))) {
+        rc = sb_delete_some(host, port, use_tls, sas_token, entity_path, dead_letters != 0, NULL, &list, timeout_ms, results, detail, sizeof(detail));
+        if (rc != 0 && sb_says_needs_session(detail)) {
+            detail[0] = '\0';
+            rc = 0;
+            for (size_t i = 0; i < count && rc == 0; i++) {
+                if (results[i] != SB_REPLAY_NOT_TRIED) continue;
+                if (list.items[i].session_id[0]) {
+                    rc = sb_delete_some(host, port, use_tls, sas_token, entity_path, false, list.items[i].session_id, &list, timeout_ms, results, detail, sizeof(detail));
+                } else {
+                    results[i] = SB_REPLAY_REFUSED;
+                    if (!detail[0]) snprintf(detail, sizeof(detail), "message #%llu is no longer there", (unsigned long long)seqs[i]);
+                }
+            }
+        }
+    }
+    free(list.items);
     if (rc != 0) return write_err(err_buf, err_cap, err_len, detail);
     return write_buf_len(err_buf, err_cap, err_len, detail, strlen(detail));
 }
+
+// Writes the state of a session in `answer` to `out`. Returns whether it has one.
+static bool sb_read_state(pn_message_t *answer, uint8_t *out, size_t cap, uint32_t *out_len, bool *too_large) {
+    pn_data_t *d = pn_message_body(answer);
+    pn_data_rewind(d);
+    if (!pn_data_next(d) || pn_data_type(d) != PN_MAP) return false;
+    bool found = false;
+    pn_bytes_t key;
+    pn_data_enter(d);
+    while (sb_next_map_entry(d, &key)) {
+        if (!sb_bytes_eq(key, "session-state") || pn_data_type(d) != PN_BINARY) continue;
+        pn_bytes_t state = pn_data_get_binary(d);
+        *too_large = state.size > cap;
+        if (*too_large) continue;
+        memcpy(out, state.start, state.size);
+        *out_len = (uint32_t)state.size;
+        found = true;
+    }
+    pn_data_exit(d);
+    return found;
+}
+
+int32_t sb_amqp_session_state(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path, const char *session_id,
+    int32_t clear, uint32_t timeout_ms, uint8_t *out_buf, size_t out_cap, uint32_t *out_len, int32_t *found,
+    uint8_t *err_buf, size_t err_cap, uint32_t *err_len
+) {
+    if (!host || !entity_path || !session_id || !out_buf || !out_len || !found || !err_buf || !err_len) {
+        return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_session_state");
+    }
+    *out_len = 0;
+    *found = 0;
+    sb_amqp_ctx ctx;
+    char err[900] = "";
+    if (sb_ctx_open(&ctx, host, port, use_tls, timeout_ms, err, sizeof(err)) != 0) return write_err(err_buf, err_cap, err_len, err);
+    pn_session_t *ssn = pn_session(ctx.driver.connection);
+    pn_session_open(ssn);
+    const int64_t item_ms = timeout_ms > 0 ? timeout_ms : 10000;
+    bool ok = false, too_large = false;
+    if (sb_cbs_auth(&ctx, ssn, host, &(sb_grant){ entity_path, sas_token }, 1) == 0) {
+        pn_link_t *held = sb_session_link(ssn, 0, entity_path, session_id, item_ms);
+        if (sb_await_session(&ctx, held, item_ms) == SB_SESSION_HELD) {
+            pn_message_t *req = pn_message();
+            pn_data_t *d = pn_message_body(req);
+            pn_data_put_map(d);
+            pn_data_enter(d);
+            sb_put_entry(d, "session-id", session_id);
+            if (clear) {
+                pn_data_put_string(d, pn_bytes(13, "session-state"));
+                pn_data_put_null(d);
+            }
+            pn_data_exit(d);
+            bool sent = false, refused = false;
+            ctx.deadline_ms = now_ms() + item_ms;
+            pn_message_t *answer = sb_manage(&ctx, ssn, entity_path, clear ? "com.microsoft:set-session-state" : "com.microsoft:get-session-state", req, &sent, &refused);
+            pn_message_free(req);
+            if (answer && !clear) *found = sb_read_state(answer, out_buf, out_cap, out_len, &too_large) ? 1 : 0;
+            ok = answer != NULL && !too_large;
+            pn_message_free(answer);
+            pn_link_close(held);
+        } else if (!ctx.err[0]) {
+            snprintf(ctx.err, sizeof(ctx.err), "the session is in use");
+        }
+    }
+    if (!ok) snprintf(err, sizeof(err), "%s", too_large ? "the state is too large to show" : ctx.err[0] ? ctx.err : "the state could not be read");
+    sb_ctx_close(&ctx);
+    if (!ok) return write_err(err_buf, err_cap, err_len, err);
+    *err_len = 0;
+    return 0;
+}
+
+// ── Emptying ──────────────────────────────────────────────────────────────────
 
 enum { SB_PURGE_CREDIT = 100, SB_PURGE_CHECK_MS = 200 };
 
@@ -2338,6 +2666,7 @@ typedef struct {
     int64_t last_progress_ms;
     bool checked;  // Whether the queue was looked at since the last progress.
     bool draining;
+    bool by_session;
 } sb_purge;
 
 static void sb_purge_progress(sb_amqp_ctx *ctx, sb_purge *p) {
@@ -2420,13 +2749,45 @@ static bool sb_purge_step(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entit
     if (pn_link_current(p->rx)) return true;  // The rest of a message is still to come.
     if (p->draining) return pn_link_credit(p->rx) > 0;
     int64_t quiet_ms = now_ms() - p->last_progress_ms;
-    bool empty = quiet_ms > SB_PURGE_CHECK_MS && !p->checked && sb_purge_is_empty(ctx, ssn, entity_path, p);
+    bool empty = p->by_session ? quiet_ms > SB_SESSION_QUIET_MS
+                               : quiet_ms > SB_PURGE_CHECK_MS && !p->checked && sb_purge_is_empty(ctx, ssn, entity_path, p);
     if (empty || (quiet_ms > p->item_ms / 4 && p->accepted == p->removed)) {
         pn_link_drain(p->rx, 0);
         p->draining = true;
         ctx->deadline_ms = now_ms() + SB_DRAIN_WAIT_MS;
     }
     return true;
+}
+
+static void sb_purge_run(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_purge *p) {
+    while (!ctx->failed) {
+        pn_event_t *ev;
+        while (!ctx->failed && (ev = pn_connection_driver_next_event(&ctx->driver)) != NULL) {
+            if (!sb_check_remote_error(ctx, ev)) sb_purge_on_event(ctx, p, ev);
+        }
+        if (ctx->failed || !sb_purge_step(ctx, ssn, entity_path, p)) break;
+        sb_ctx_pump(ctx);
+    }
+    sb_accept_late_drain(ctx, p->draining && p->accepted == p->removed);
+}
+
+static void sb_purge_sessions(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_purge *p) {
+    p->by_session = true;
+    uint32_t fruitless = 0;
+    for (uint32_t n = 0; p->removed < p->max && fruitless < SB_FRUITLESS_SESSIONS; n++) {
+        pn_link_t *rx = sb_session_link(ssn, n, entity_path, NULL, p->item_ms);
+        if (sb_await_session(ctx, rx, p->item_ms) != SB_SESSION_HELD) return;
+        uint32_t before = p->removed;
+        p->rx = rx;
+        p->draining = false;
+        p->granted = p->accepted + (p->max - p->accepted < SB_PURGE_CREDIT ? p->max - p->accepted : SB_PURGE_CREDIT);
+        pn_link_flow(rx, (int)(p->granted - p->accepted));
+        sb_purge_progress(ctx, p);
+        sb_purge_run(ctx, ssn, entity_path, p);
+        if (ctx->failed) return;
+        pn_link_close(rx);
+        fruitless = p->removed == before ? fruitless + 1 : 0;
+    }
 }
 
 int32_t sb_amqp_purge(
@@ -2461,20 +2822,11 @@ int32_t sb_amqp_purge(
     pn_link_set_rcv_settle_mode(p.rx, PN_RCV_SECOND);
     pn_link_flow(p.rx, (int)p.granted);
     pn_link_open(p.rx);
-
-    while (!ctx.failed) {
-        pn_event_t *ev;
-        while (!ctx.failed && (ev = pn_connection_driver_next_event(&ctx.driver)) != NULL) {
-            if (!sb_check_remote_error(&ctx, ev)) sb_purge_on_event(&ctx, &p, ev);
-        }
-        if (ctx.failed || !sb_purge_step(&ctx, ssn, entity_path, &p)) break;
-        sb_ctx_pump(&ctx);
-    }
+    sb_purge_run(&ctx, ssn, entity_path, &p);
+    if (sb_wants_session(&ctx, p.rx)) sb_purge_sessions(&ctx, ssn, entity_path, &p);
 
     uint32_t unconfirmed = p.accepted - p.removed;
-    // A broker that ignores the request to stop sending has nothing left to send either.
-    bool drained_late = p.draining && unconfirmed == 0 && now_ms() >= ctx.deadline_ms;
-    bool failed = ctx.failed && !drained_late;
+    bool failed = ctx.failed;
     if (unconfirmed > 0) {
         snprintf(err, sizeof(err), "the broker did not confirm the deletion of %u more (%s)", (unsigned)unconfirmed, ctx.err);
     } else if (failed) {
@@ -2516,6 +2868,7 @@ typedef struct {
     pn_link_t *tx;
     bool dead_letters;
     bool keep_reason;
+    bool by_session;
     const char *id_prefix;  // Copies get IDs that start with this; empty to keep the original's.
     uint32_t max;
     uint32_t granted;  // Messages the broker may send in all. Never above `max`, so none is locked in vain.
@@ -2674,7 +3027,8 @@ static bool sb_move_step(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity
     if (pn_link_current(m->rx)) return true;  // The rest of a message is still to come.
     if (m->draining) return pn_link_credit(m->rx) > 0;
     int64_t quiet_ms = now_ms() - m->last_progress_ms;
-    bool empty = quiet_ms > SB_PURGE_CHECK_MS && !m->checked && sb_move_is_empty(ctx, ssn, entity_path, m);
+    bool empty = m->by_session ? quiet_ms > SB_SESSION_QUIET_MS && sb_move_count(m, SB_MOVE_FREE) == SB_MOVE_WINDOW
+                               : quiet_ms > SB_PURGE_CHECK_MS && !m->checked && sb_move_is_empty(ctx, ssn, entity_path, m);
     if (ctx->failed) return false;
     if (empty || (quiet_ms > m->item_ms / 4 && sb_move_count(m, SB_MOVE_FREE) == SB_MOVE_WINDOW)) {
         pn_link_drain(m->rx, 0);
@@ -2682,6 +3036,37 @@ static bool sb_move_step(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity
         ctx->deadline_ms = now_ms() + SB_DRAIN_WAIT_MS;
     }
     return true;
+}
+
+static void sb_move_run(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_move *m) {
+    while (!ctx->failed) {
+        pn_event_t *ev;
+        while (!ctx->failed && (ev = pn_connection_driver_next_event(&ctx->driver)) != NULL) {
+            if (!sb_check_remote_error(ctx, ev)) sb_move_on_event(ctx, m, ev);
+        }
+        if (ctx->failed || !sb_move_step(ctx, ssn, entity_path, m)) break;
+        sb_ctx_pump(ctx);
+    }
+    sb_accept_late_drain(ctx, m->draining && sb_move_count(m, SB_MOVE_FREE) == SB_MOVE_WINDOW);
+}
+
+static void sb_move_sessions(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_move *m) {
+    m->by_session = true;
+    uint32_t fruitless = 0;
+    for (uint32_t n = 0; m->moved < m->max && fruitless < SB_FRUITLESS_SESSIONS; n++) {
+        pn_link_t *rx = sb_session_link(ssn, n, entity_path, NULL, m->item_ms);
+        if (sb_await_session(ctx, rx, m->item_ms) != SB_SESSION_HELD) return;
+        uint32_t before = m->moved;
+        m->rx = rx;
+        m->draining = false;
+        m->granted = m->moved + (m->max - m->moved < SB_MOVE_WINDOW ? m->max - m->moved : SB_MOVE_WINDOW);
+        pn_link_flow(rx, (int)(m->granted - m->moved));
+        sb_move_progress(ctx, m);
+        sb_move_run(ctx, ssn, entity_path, m);
+        if (ctx->failed || m->refusal[0]) return;
+        pn_link_close(rx);
+        fruitless = m->moved == before ? fruitless + 1 : 0;
+    }
 }
 
 int32_t sb_amqp_move(
@@ -2730,19 +3115,10 @@ int32_t sb_amqp_move(
     pn_terminus_set_address(pn_link_target(m.tx), target_path);
     pn_link_open(m.tx);
 
-    while (!ctx.failed) {
-        pn_event_t *ev;
-        while (!ctx.failed && (ev = pn_connection_driver_next_event(&ctx.driver)) != NULL) {
-            if (!sb_check_remote_error(&ctx, ev)) sb_move_on_event(&ctx, &m, ev);
-        }
-        if (ctx.failed || !sb_move_step(&ctx, ssn, entity_path, &m)) break;
-        sb_ctx_pump(&ctx);
-    }
+    sb_move_run(&ctx, ssn, entity_path, &m);
+    if (sb_wants_session(&ctx, m.rx)) sb_move_sessions(&ctx, ssn, entity_path, &m);
 
-    bool idle = sb_move_count(&m, SB_MOVE_FREE) == SB_MOVE_WINDOW;
-    // A broker that ignores the request to stop sending has nothing left to send either.
-    bool drained_late = m.draining && idle && now_ms() >= ctx.deadline_ms;
-    bool failed = (ctx.failed && !drained_late) || m.refusal[0];
+    bool failed = ctx.failed || m.refusal[0];
     *moved = m.moved;
     *uncertain = sb_move_count(&m, SB_MOVE_SENT) + sb_move_count(&m, SB_MOVE_COPIED);
     if (failed) sb_release_locks(&ctx, m.rx);

@@ -1,0 +1,87 @@
+namespace sb_client
+
+test "the waiting messages of a queue with sessions are deleted session by session" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 10, sessions: true })
+        defer b.stop()
+        let r = amqp_purge(broker_config(b), "orders", .Active, 4, "", 2_000u32)?
+        assert r.removed == 4 && r.stopped == ""
+        b.wait_idle()
+        assert b.waiting() == 6 && b.waiting_locked() == 0
+        let rest = amqp_purge(broker_config(b), "orders", .Active, 100, "", 2_000u32)?
+        assert rest.removed == 6 && rest.stopped == ""
+        b.wait_idle()
+        assert b.waiting() == 0
+        assert b.connections() == 2
+        assert amqp_purge(broker_config(b), "orders", .Active, 5, "", 2_000u32)?.removed == 0
+    }
+}
+
+test "the waiting messages of a queue with sessions are moved, each with its session" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 9, sessions: true })
+        defer b.stop()
+        let r = amqp_move(broker_config(b), "orders", .Active, "parking", 100, false, "", "", 2_000u32)?
+        assert r.moved == 9 && r.stopped == "" && r.uncertain == 0
+        b.wait_idle()
+        assert b.waiting() == 0 && b.copies() == 9
+        // Session s2 comes last: messages 3, 6 and 9.
+        assert b.copied_message().contains("id=msg-9\n") && b.copied_message().contains("session=s2\n")
+    }
+}
+
+test "chosen messages of several sessions are deleted, and the others stay free" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 9, sessions: true })
+        defer b.stop()
+        let r = amqp_delete_many(broker_config(b), "orders", .Active, [2, 7, 4, 99], "", 2_000u32)?
+        r.deleted.sort()
+        assert r.deleted == [2, 4, 7] && r.missing == [99] && r.stopped == "" && r.uncertain == 0
+        b.wait_idle()
+        assert b.waiting() == 6 && b.waiting_locked() == 0
+    }
+}
+
+test "dead letters need no session" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 4, sessions: true })
+        defer b.stop()
+        assert amqp_purge(broker_config(b), "orders", .DeadLetter, 10, "", 2_000u32)?.removed == 4
+    }
+}
+
+test "a deferred message is told apart, stays when the others go, and can be deleted by its number" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        for sessions in [false, true] {
+            let b = sb_testbroker.Broker.start(.{ active_messages: 5, third_deferred: true, sessions })
+            defer b.stop()
+            let peeked = amqp_peek(broker_config(b), "orders", .Active, 0, 10, "", 1_000u32)?
+            assert peeked[2].deferred && !peeked[1].deferred && peeked.len() == 5
+            let r = amqp_delete_many(broker_config(b), "orders", .Active, [3, 4], "", 2_000u32)?
+            r.deleted.sort()
+            assert r.deleted == [3, 4] && r.missing.is_empty() && r.stopped == ""
+            b.wait_idle()
+            assert b.waiting() == 3 && b.waiting_locked() == 0
+
+            let other = sb_testbroker.Broker.start(.{ active_messages: 5, third_deferred: true, sessions })
+            defer other.stop()
+            assert amqp_purge(broker_config(other), "orders", .Active, 10, "", 1_000u32)?.removed == 4
+            other.wait_idle()
+            assert other.waiting() == 1
+        }
+    }
+}
+
+test "the state of a session is read and cleared" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 3, sessions: true })
+        defer b.stop()
+        let cfg = broker_config(b)
+        assert amqp_session_state(cfg, "orders", "s1", false, "", 2_000u32)? == .Some(std.bytes.of_str("halfway"))
+        assert amqp_session_state(cfg, "orders", "s0", false, "", 2_000u32)? is .None
+        assert amqp_session_state(cfg, "orders", "s1", true, "", 2_000u32)? is .None
+        assert amqp_session_state(cfg, "orders", "s1", false, "", 2_000u32)? is .None
+        b.wait_idle()
+        assert b.waiting() == 3 && b.waiting_locked() == 0
+    }
+}

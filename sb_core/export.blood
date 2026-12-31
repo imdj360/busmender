@@ -26,6 +26,7 @@ fn write_fields(mut w: std.json.Writer, m: ServiceBusMessage) {
     w.field_u64("deliveryCount", m.delivery_count.to_u64())
     w.field_str("enqueuedTimeUtc", m.enqueued_time_utc)
     w.field_str("scheduledForUtc", m.scheduled_for_utc)
+    if m.deferred { w.field_bool("deferred", true) }
     w.field_str("deadLetterReason", m.dead_letter_reason)
     w.field_str("deadLetterErrorDescription", m.dead_letter_error_description)
     w.field_str("bodyFormat", match m.body_format {

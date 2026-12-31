@@ -140,7 +140,7 @@ test "read-only mode, sessions, topics and empty queues block a move" {
     let sessions = move_state(.Active)
     for e in mut sessions.entities { e.requires_session = true }
     send_msg(mut sessions, .AskMove)
-    assert sessions.modal == .None && sessions.status_text.contains("has sessions")
+    assert sessions.modal == .Move
 
     let topic = move_state(.Active)
     topic.selected_entity = "order-events"

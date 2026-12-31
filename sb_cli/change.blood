@@ -122,7 +122,6 @@ fn look_up(entity: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>) -> Vec<sb_c
 }
 
 fn preview_chosen(entity: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
-    refuse_sessions(entity, sub_queue, "deleting those")?
     let there = look_up(entity, sub_queue, seqs)?
     let found: Vec<u64> = []
     let missing: Vec<u64> = []
@@ -158,14 +157,8 @@ struct Limit {
     more: bool
 }
 
-/// `doing` completes the reason why the waiting messages of a queue with sessions are refused.
-priv fn refuse_sessions(entity: str, sub_queue: sb_core.SubQueue, doing: str) needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
-    if !sub_queue.is_dlq() && needs_session(entity) { fail sb_core.SbError.Unsupported { detail: "$entity has sessions, and $doing is not possible yet" } }
-}
-
 /// Counts the messages of `entity`. Scheduled ones do not count, as they stay where they are.
-fn count_messages(entity: str, sub_queue: sb_core.SubQueue, doing: str) -> Limit needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
-    refuse_sessions(entity, sub_queue, doing)?
+fn count_messages(entity: str, sub_queue: sb_core.SubQueue) -> Limit needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
     if (try sb_core.ServiceBusRead.entity_counts(entity)) is .Ok(c) { return Limit { count: if sub_queue.is_dlq() { c.dead_letter } else { c.active }, more: false } }
     let msgs = sb_core.peek_up_to(entity, sub_queue, 0, COUNT_REACH)?
     let count: u64 = 0
@@ -174,13 +167,13 @@ fn count_messages(entity: str, sub_queue: sb_core.SubQueue, doing: str) -> Limit
 }
 
 fn count_waiting(entity: str) -> Limit needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
-    count_messages(entity, .Active, "emptying those")?
+    count_messages(entity, .Active)?
 }
 
 fn count_to_move(entity: str, sub_queue: sb_core.SubQueue, target: str) -> Limit needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let problem = sb_core.move_problem(entity, sub_queue, target)
     if !problem.is_empty() { fail sb_core.SbError.Unsupported { detail: problem } }
-    count_messages(entity, sub_queue, "moving its waiting messages")?
+    count_messages(entity, sub_queue)?
 }
 
 fn preview_move(entity: str, sub_queue: sb_core.SubQueue, target: str, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
@@ -295,10 +288,7 @@ pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
             Output { text: if call.json { result_json("sent", 1, [], [], false, "") } else { "Sent 1 message to ${printable(target)}." }, tally: .Some(Tally { count: 1 }) }
         }
         .Replay { entity, pick, first, confirmed: true } => replay_all(plan_replay(entity, pick, first)?, call.json)
-        .Purge { entity, sub_queue, seqs, confirmed: true } if !seqs.is_empty() => {
-            refuse_sessions(entity, sub_queue, "deleting those")?
-            delete_chosen(entity, sub_queue, seqs, call.json)
-        }
+        .Purge { entity, sub_queue, seqs, confirmed: true } if !seqs.is_empty() => delete_chosen(entity, sub_queue, seqs, call.json)
         .Purge { entity, sub_queue: .DeadLetter, confirmed: true, .. } => {
             purge_all(entity, .DeadLetter, Limit { count: PURGE_MAX_BATCHES * PURGE_BATCH.to_u64(), more: true }, call.json)
         }

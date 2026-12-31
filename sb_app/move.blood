@@ -42,10 +42,6 @@ fn AppState.ask_move(mut s: AppState) {
         s.block_move("A topic holds no messages; move those of its subscriptions instead")
         return
     }
-    if info is .Some(e) && e.requires_session && !s.sub_queue.is_dlq() {
-        s.block_move("${e.path} has sessions, and moving its waiting messages is not possible yet")
-        return
-    }
     let limit = s.message_count()
     if limit == 0 {
         s.status_text = "${s.selected_entity} has no ${if s.sub_queue.is_dlq() { "failed" } else { "waiting" }} messages to move"

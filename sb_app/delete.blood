@@ -79,10 +79,6 @@ fn AppState.ask_delete_messages(mut s: AppState, seqs: Vec<u64>) {
         return
     }
     if seqs.is_empty() || s.write_must_wait() { return }
-    if !s.sub_queue.is_dlq() && s.selected_entity_info() is .Some(e) && e.requires_session {
-        s.block_purge("${e.path} has sessions, and deleting its waiting messages is not possible yet")
-        return
-    }
     let message_id = ""
     if seqs.len() == 1 { for m in s.messages { if m.sequence_number == seqs[0] { message_id = m.message_id.clone() } } }
     s.chosen = ChosenMessages { config: s.config.clone(), entity: s.selected_entity.clone(), sub_queue: s.sub_queue, seqs: seqs.clone(), message_id }

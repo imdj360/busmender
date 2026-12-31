@@ -169,6 +169,21 @@ shareable extern service AmqpNative {
         mut err_buf: [u8],
         mut err_len: u32,
     ) -> i32 = "sb_amqp_purge"
+    fn session_state(
+        host: std.ffi.CStr,
+        port: u16,
+        use_tls: i32,
+        sas_token: std.ffi.CStr,
+        entity_path: std.ffi.CStr,
+        session_id: std.ffi.CStr,
+        clear: i32,
+        timeout_ms: u32,
+        mut out_buf: [u8],
+        mut out_len: u32,
+        mut found: i32,
+        mut err_buf: [u8],
+        mut err_len: u32,
+    ) -> i32 = "sb_amqp_session_state"
     fn move_messages(
         host: std.ffi.CStr,
         port: u16,
@@ -683,6 +698,7 @@ priv fn decode_message(m: std.json.Cursor) -> sb_core.ServiceBusMessage fails { 
         enqueued_time_utc: m.str_or("enqueued_time_utc", "")?
         enqueued_ms: m.u64_or("enqueued_ms", 0)?
         scheduled_for_utc: m.str_or("scheduled_for_utc", "")?
+        deferred: m.bool_or("deferred", false)?
         dead_letter_reason: m.str_or("dead_letter_reason", "")?
         dead_letter_error_description: m.str_or("dead_letter_error_description", "")?
         body: m.str_or("body", "")?

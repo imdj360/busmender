@@ -42,14 +42,17 @@ enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 
        FLAG_BINARY_BODY = 32, FLAG_LIST_BODY = 64, FLAG_LONG_DESCRIPTION = 128, FLAG_ALTERNATE_STATUS = 256,
        FLAG_SLOW_RELEASES = 512, FLAG_SHORT_PEEKS = 1024, FLAG_PAUSING = 2048, FLAG_SECOND_SCHEDULED = 4096,
        FLAG_REJECT_THIRD = 8192, FLAG_STALLING = 16384,
-       FLAG_TRICKLED_RELEASES = 32768, FLAG_IDLE_LIMIT = 65536, FLAG_ODD_PROPS = 131072, FLAG_BUSY_CANCELS = 262144 };
+       FLAG_TRICKLED_RELEASES = 32768, FLAG_IDLE_LIMIT = 65536, FLAG_ODD_PROPS = 131072, FLAG_BUSY_CANCELS = 262144,
+       FLAG_SESSIONS = 524288, FLAG_THIRD_DEFERRED = 1048576 };
 enum { TRICKLE_MS = 100 };
 enum { STALL_AFTER = 100000, STALL_MS = 600 };
 enum { MAX_SCHEDULED = 64, FIRST_SCHEDULED_SEQ = 1001, TWICE_CANCELLED_SEQ = 777 };
 enum { PAUSE_AFTER = 100, PAUSE_MS = 400 };
-enum { BUSY_PEEKS_SHIFT = 20 };  // the upper bits of the flags are a count
+enum { BUSY_PEEKS_SHIFT = 22 };  // the upper bits of the flags are a count
 enum { IDLE_LIMIT_MS = 600, MAX_SEEN = 256 };
 enum { SHORT_PEEK = 10 };
+enum { SESSIONS = 3, DEFERRED_SEQ = 3 };
+static const char SESSION_FILTER[] = "com.microsoft:session-filter";
 enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3, STAT_DLQ_SENT = 4, STAT_PEEKS = 5, STAT_SCHEDULED = 6, STAT_WAITING = 7, STAT_OUT_OF_ORDER = 8, STAT_WAITING_LOCKED = 9, STAT_CONNECTIONS = 10 };
 
 typedef enum { MSG_AVAILABLE, MSG_LOCKED, MSG_REMOVED } msg_state;
@@ -65,6 +68,7 @@ typedef struct {
     uint32_t flags;
     bool stopping;
     uint32_t finished_connections;
+    bool serving;
     msg_state dlq[MAX_DLQ + 1];
     msg_state active[MAX_DLQ + 1];
     uint32_t copies;
@@ -82,6 +86,8 @@ typedef struct {
     uint32_t scheduled_count;
     bool cancelled[MAX_SCHEDULED];
     bool stuck[MAX_SCHEDULED];
+    bool held[SESSIONS];
+    bool stateless[SESSIONS];  // Session 1 has a state until a client clears it.
 } broker;
 
 typedef struct {
@@ -95,6 +101,7 @@ typedef struct {
     pn_connection_driver_t driver;
     pn_link_t *queue_out;
     bool from_dlq;
+    int session;  // Which one queue_out holds, plus 1, or 0.
     uint32_t releases[MAX_DLQ];
     uint32_t releases_due;
     uint32_t releases_done;
@@ -167,7 +174,9 @@ static pn_message_t *make_message(const broker *b, uint32_t seq, bool dead) {
     pn_message_set_subject(m, "OrderCreated");
     pn_message_set_reply_to(m, "replies");
     pn_message_set_address(m, "order-service");
-    pn_message_set_group_id(m, "session-7");
+    char session[16] = "session-7";
+    if (b->flags & FLAG_SESSIONS) snprintf(session, sizeof session, "s%u", (seq - 1) % SESSIONS);
+    pn_message_set_group_id(m, session);
     pn_message_set_content_type(m, "application/json");
     pn_message_set_ttl(m, 60000);
     pn_message_set_creation_time(m, 1000);
@@ -182,13 +191,16 @@ static pn_message_t *make_message(const broker *b, uint32_t seq, bool dead) {
     put_sym(a, "x-opt-sequence-number");
     pn_data_put_long(a, seq);
     put_sym(a, "x-opt-partition-key");
-    put_str(a, "session-7");
+    put_str(a, session);
     if ((b->flags & FLAG_SECOND_SCHEDULED) && !dead) {
         // A message keeps its time after it became active.
         put_sym(a, "x-opt-scheduled-enqueue-time");
         pn_data_put_timestamp(a, 1900000000000);
         put_sym(a, "x-opt-message-state");
         pn_data_put_int(a, seq == 2 ? 2 : 0);
+    } else if ((b->flags & FLAG_THIRD_DEFERRED) && !dead) {
+        put_sym(a, "x-opt-message-state");
+        pn_data_put_int(a, seq == DEFERRED_SEQ ? 1 : 0);
     }
     pn_data_exit(a);
 
@@ -505,6 +517,77 @@ static bool name_taken(pn_link_t *l) {
     return false;
 }
 
+// Moves `d` to the value of the session filter and returns whether there is one.
+static bool at_session_filter(pn_data_t *d) {
+    pn_data_rewind(d);
+    if (!pn_data_next(d) || pn_data_type(d) != PN_MAP) return false;
+    pn_data_enter(d);
+    while (pn_data_next(d)) {
+        pn_bytes_t key = pn_data_type(d) == PN_SYMBOL ? pn_data_get_symbol(d) : pn_data_get_string(d);
+        if (!pn_data_next(d)) return false;
+        if (key.size == strlen(SESSION_FILTER) && memcmp(key.start, SESSION_FILTER, key.size) == 0) return true;
+    }
+    return false;
+}
+
+static bool has_messages(const broker *b, int session) {
+    for (uint32_t seq = 1; seq <= b->active_count; seq++) {
+        if ((int)((seq - 1) % SESSIONS) != session || b->active[seq] != MSG_AVAILABLE) continue;
+        if (!(b->flags & FLAG_THIRD_DEFERRED) || seq != DEFERRED_SEQ) return true;
+    }
+    return false;
+}
+
+// Gives back what the link holds, as the real service does when a session link closes.
+static void leave_session(conn_state *c) {
+    if (!c->session) return;
+    for (uint32_t seq = 1; seq <= c->b->active_count; seq++) {
+        if ((int)((seq - 1) % SESSIONS) == c->session - 1 && c->b->active[seq] == MSG_LOCKED) c->b->active[seq] = MSG_AVAILABLE;
+    }
+    c->b->held[c->session - 1] = false;
+    c->session = 0;
+    c->queue_out = NULL;
+}
+
+// Returns false when the link was refused.
+static bool take_session(conn_state *c, pn_link_t *l) {
+    broker *b = c->b;
+    pn_data_t *wanted = pn_terminus_filter(pn_link_remote_source(l));
+    if (!at_session_filter(wanted)) {
+        refuse_link(l, "amqp:not-allowed", "It is not possible for an entity that requires sessions to create a non-sessionful message receiver.");
+        return false;
+    }
+    int session = -1;
+    if (pn_data_type(wanted) == PN_STRING) {
+        char id[16];
+        pn_bytes_t s = pn_data_get_string(wanted);
+        snprintf(id, sizeof id, "%.*s", (int)s.size, s.start);
+        session = id[0] == 's' ? atoi(id + 1) % SESSIONS : 0;
+        if (b->held[session]) {
+            refuse_link(l, "com.microsoft:session-cannot-be-locked", "The requested session cannot be accepted. It may be locked by another receiver.");
+            return false;
+        }
+    } else {
+        for (int i = 0; i < SESSIONS && session < 0; i++) if (!b->held[i] && has_messages(b, i)) session = i;
+        if (session < 0) {
+            refuse_link(l, "com.microsoft:timeout", "The operation did not complete within the allotted timeout.");
+            return false;
+        }
+    }
+    char id[16];
+    snprintf(id, sizeof id, "s%d", session);
+    pn_data_t *given = pn_terminus_filter(pn_link_source(l));
+    pn_data_clear(given);
+    pn_data_put_map(given);
+    pn_data_enter(given);
+    put_sym(given, SESSION_FILTER);
+    put_str(given, id);
+    pn_data_exit(given);
+    b->held[session] = true;
+    c->session = session + 1;
+    return true;
+}
+
 static void on_link_open(conn_state *c, pn_link_t *l) {
     pn_terminus_copy(pn_link_source(l), pn_link_remote_source(l));
     pn_terminus_copy(pn_link_target(l), pn_link_remote_target(l));
@@ -537,11 +620,13 @@ static void on_link_open(conn_state *c, pn_link_t *l) {
         else add_sender(c, l);
         return;
     }
+    bool dead = strstr(address, "/$DeadLetterQueue") != NULL;
+    if (broker_sends && (c->b->flags & FLAG_SESSIONS) && !dead && !take_session(c, l)) return;
     if (broker_sends) {
         pn_link_set_rcv_settle_mode(l, pn_link_remote_rcv_settle_mode(l));
         pn_link_open(l);
         c->queue_out = l;
-        c->from_dlq = strstr(address, "/$DeadLetterQueue") != NULL;
+        c->from_dlq = dead;
         return;
     }
     if (strstr(address, "/Subscriptions/")) {
@@ -718,6 +803,44 @@ static pn_message_t *answer_cancel(broker *b, pn_message_t *req) {
     return reply;
 }
 
+// Only answers for "receive and delete", which removes the message.
+static pn_message_t *answer_deferred(conn_state *c, pn_message_t *req) {
+    broker *b = c->b;
+    pn_data_t *d = pn_message_body(req);
+    pn_data_rewind(d);
+    if (!pn_data_next(d) || !enter_value(d, "receiver-settle-mode") || pn_data_type(d) != PN_UINT || pn_data_get_uint(d) != 0) return refusal(400, "receiver-settle-mode");
+    pn_data_rewind(d);
+    if (!pn_data_next(d) || !enter_value(d, "sequence-numbers") || pn_data_type(d) != PN_ARRAY || pn_data_get_array_type(d) != PN_LONG) return refusal(400, "sequence-numbers");
+    pn_data_enter(d);
+    pn_data_next(d);
+    int64_t seq = pn_data_get_long(d);
+    if ((b->flags & FLAG_SESSIONS) && c->session - 1 != (int)((seq - 1) % SESSIONS)) return refusal(400, "a deferred message of a session needs the session");
+    if (!(b->flags & FLAG_THIRD_DEFERRED) || seq != DEFERRED_SEQ || b->active[seq] != MSG_AVAILABLE) {
+        return refusal_as(500, "com.microsoft:message-not-found", "Messages not found. TrackingId:1, Timestamp:2");
+    }
+    // Like the real service: within a session it depends on the link that holds the session.
+    if (!c->session || pn_link_remote_snd_settle_mode(c->queue_out) == PN_SND_SETTLED) b->active[seq] = MSG_REMOVED;
+    pn_message_t *reply = pn_message();
+    put_status(b, reply, "statusCode", "status-code", 200);
+    return reply;
+}
+
+static pn_message_t *answer_state(conn_state *c, pn_message_t *req) {
+    if (!c->session) return refusal(501, "Invalid command");
+    bool *stateless = &c->b->stateless[c->session - 1];
+    if (is_operation(req, "com.microsoft:set-session-state")) *stateless = true;
+    pn_message_t *reply = pn_message();
+    pn_data_t *body = pn_message_body(reply);
+    pn_data_put_map(body);
+    pn_data_enter(body);
+    put_str(body, "session-state");
+    if (c->session == 2 && !*stateless) pn_data_put_binary(body, pn_bytes(7, "halfway"));
+    else pn_data_put_null(body);
+    pn_data_exit(body);
+    put_status(c->b, reply, "statusCode", "status-code", 200);
+    return reply;
+}
+
 static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
     if (!pn_delivery_readable(d)) return;
     pn_message_t *m = read_message(c, d);
@@ -731,6 +854,8 @@ static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
         if (c->mgmt_reply) pn_message_free(c->mgmt_reply);
         c->mgmt_reply = NULL;
         if (is_operation(m, "com.microsoft:cancel-scheduled-message")) c->mgmt_reply = answer_cancel(c->b, m);
+        else if (is_operation(m, "com.microsoft:receive-by-sequence-number")) c->mgmt_reply = answer_deferred(c, m);
+        else if (is_operation(m, "com.microsoft:get-session-state") || is_operation(m, "com.microsoft:set-session-state")) c->mgmt_reply = answer_state(c, m);
         else if (!is_operation(m, "com.microsoft:schedule-message")) c->mgmt_reply = refusal(501, "unknown operation");
         else if (!(c->b->flags & FLAG_IGNORE_SENDS)) c->mgmt_reply = answer_schedule(c->b, target, m);
     } else if (strstr(target, "/$management")) {
@@ -807,6 +932,12 @@ static void handle_event(conn_state *c, pn_event_t *ev) {
         case PN_CONNECTION_REMOTE_CLOSE: c->client_closed = true; break;
         case PN_SESSION_REMOTE_OPEN: pn_session_open(pn_event_session(ev)); break;
         case PN_LINK_REMOTE_OPEN: on_link_open(c, pn_event_link(ev)); break;
+        case PN_LINK_REMOTE_CLOSE:
+            if (c->session && pn_event_link(ev) == c->queue_out) {
+                leave_session(c);
+                pn_link_close(pn_event_link(ev));
+            }
+            break;
         case PN_DELIVERY:
             if (pn_event_link(ev) == c->queue_out) on_outcome(c, pn_event_delivery(ev));
             else if (pn_link_is_receiver(pn_event_link(ev))) on_client_message(c, pn_event_delivery(ev), pn_event_link(ev));
@@ -821,6 +952,8 @@ static void hand_out(conn_state *c) {
         if (mono_ms() < c->b->paused_until_ms) return;
         if (states(c)[seq] != MSG_AVAILABLE) continue;
         if (!c->from_dlq && seq == 2 && (c->b->flags & FLAG_SECOND_SCHEDULED)) continue;
+        if (!c->from_dlq && seq == DEFERRED_SEQ && (c->b->flags & FLAG_THIRD_DEFERRED)) continue;
+        if (c->session && (int)((seq - 1) % SESSIONS) != c->session - 1) continue;
         states(c)[seq] = MSG_LOCKED;
         if (c->from_dlq) c->b->dlq_sent++;
         if ((c->b->flags & FLAG_PAUSING) && c->b->dlq_sent % PAUSE_AFTER == 0) c->b->paused_until_ms = mono_ms() + PAUSE_MS;
@@ -917,7 +1050,9 @@ static void serve(broker *b, int fd) {
     pn_connection_driver_destroy(&c.driver);
     close(fd);
     pthread_mutex_lock(&b->mu);
+    leave_session(&c);
     b->finished_connections++;
+    b->serving = false;
     pthread_mutex_unlock(&b->mu);
 }
 
@@ -927,7 +1062,11 @@ static void *run(void *arg) {
         struct pollfd p = {.fd = b->listen_fd, .events = POLLIN, .revents = 0};
         if (poll(&p, 1, 10) <= 0) continue;
         int fd = accept(b->listen_fd, NULL, NULL);
-        if (fd >= 0) serve(b, fd);
+        if (fd < 0) continue;
+        pthread_mutex_lock(&b->mu);
+        b->serving = true;
+        pthread_mutex_unlock(&b->mu);
+        serve(b, fd);
     }
     return NULL;
 }
@@ -965,7 +1104,7 @@ int32_t sb_mock_wait_idle(uint64_t handle) {
     broker *b = (broker *)(uintptr_t)handle;
     for (int64_t end = mono_ms() + 3000; mono_ms() < end; usleep(2000)) {
         pthread_mutex_lock(&b->mu);
-        bool idle = b->finished_connections > 0;
+        bool idle = b->finished_connections > 0 && !b->serving;
         pthread_mutex_unlock(&b->mu);
         if (idle) return 0;
     }

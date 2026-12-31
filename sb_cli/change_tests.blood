@@ -282,13 +282,19 @@ test "purge --active deletes at most the messages that were there" {
     }
 }
 
-test "purge --active refuses a queue with sessions" {
-    let store = store_waiting(3)
+test "the waiting messages of a queue with sessions are deleted and moved too" {
+    let store = store_waiting(6)
     for b in mut store.buckets { if b.entity.path == "orders" { b.entity.requires_session = true } }
-    provide { sb_core.MemRead(store) } {
-        let r = try run_command(parse_args(["purge", "orders", "--active"])?, true)
-        assert r is .Err(_)
-        assert run_command(parse_args(["purge", "orders"])?, true)?.text.contains("4 dead letters")
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 6, sessions: true })
+        defer b.stop()
+        provide { sb_core.MemRead(store), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            assert run_command(parse_args(["purge", "orders", "--active"])?, true)?.text.contains("6")
+            assert change("purge orders --active --seq 2,3 --yes")?.text == "Deleted 2 of 2 active messages from orders."
+            assert change("move orders --to order-events --yes")?.text.starts_with("Moved 4 active messages")
+            b.wait_idle()
+            assert b.waiting() == 0
+        }
     }
 }
 
@@ -381,26 +387,6 @@ test "a purge can be limited to some messages" {
             assert part.text == "Deleted 1 of 2 dead letters from orders." && part.failed && part.note.starts_with("Not deleted: #77 (")
             b.wait_idle()
             assert b.dlq_remaining() == 6
-        }
-    }
-}
-
-test "purge --seq refuses the waiting messages of a queue with sessions" {
-    let store = store_waiting(3)
-    for b in mut store.buckets { if b.entity.path == "orders" { b.entity.requires_session = true } }
-    provide { sb_core.MemRead(store) } {
-        assert (try run_command(parse_args(["purge", "orders", "--active", "--seq", "1"])?, true)) is .Err(.Unsupported { .. })
-        assert run_command(parse_args(["purge", "orders", "--seq", "1"])?, true)?.text != ""
-        provide { sb_client.AmqpNative, std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(sb_core.ConnectionConfig.emulator("")) } {
-            let refused = false
-            let _ = change("purge orders --active --seq 1 --yes") catch {
-                sb_core.SbError.Unsupported { .. } => {
-                    refused = true
-                    Output { text: "" }
-                }
-                _ => ?
-            }
-            assert refused
         }
     }
 }
