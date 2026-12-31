@@ -55,9 +55,9 @@ pub fn ServiceBusMessage.unpacked(m: ServiceBusMessage) -> Unpacked {
 /// At least the first `count` bytes that the Base64 text stands for, or all when there are fewer.
 /// Empty when it is not Base64.
 priv fn first_bytes(text: str, count: u64) -> Vec<u8> {
-    let end = std.num.min((count + 2) / 3 * 4, text.len())
-    let encoded = std.bytes.of_str(text)
-    std.enc.base64_decode_vec(encoded.view_of()[0..end], .Standard) catch { std.Malformed => [] }
+    let end = text.floor_char_boundary(std.num.min((count + 2) / 3 * 4, text.len()))
+    let encoded = std.bytes.of_str(text[0..end])
+    std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch { std.Malformed => [] }
 }
 
 priv fn readable(how: str, bytes: Vec<u8>) -> Unpacked {
