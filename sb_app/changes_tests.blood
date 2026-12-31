@@ -32,7 +32,7 @@ test "a sent message is logged once, without its body" {
 test "a send that fails or may have arrived is logged as such" {
     provide { std.sys.MemFs } {
         let s = logged_state()
-        for (error, outcome) in [("Service Bus refused: no", "failed"), ("connection failed: AMQP operation timed out", "unclear")] {
+        for (error, outcome) in [("Service Bus refused: no", "failed"), ("connection failed: AMQP operation timed out; the message may have arrived", "unclear")] {
             send_msg(mut s, .OpenSendModal)
             send_msg(mut s, .SubmitSend)
             let w = s.take_write()

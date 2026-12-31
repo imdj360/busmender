@@ -129,5 +129,7 @@ test "properties that cannot be sent as they are do not pass for text or numbers
         }
         let plan = sb_core.messages_from_json(sb_core.messages_to_json(peeked))?
         assert plan.drafts.len() == 1 && plan.as_text == 3
+        // A decimal stays one, also when it is whole.
+        assert peeked[0].props.any({ p => p.key == "whole" && p.value == "5.0" && p.kind == .Number })
     }
 }

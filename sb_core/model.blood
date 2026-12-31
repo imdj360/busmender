@@ -297,6 +297,8 @@ pub struct DeleteReport {
 pub struct PurgeReport {
     /// Deletions that were confirmed.
     removed: u32 = 0
+    /// Fewer than asked for because it took long, as with many sessions. More may be there.
+    more: bool = false
     /// Why it ended early; empty when it did not.
     stopped: str = ""
 }
@@ -308,6 +310,8 @@ pub struct MoveReport {
     moved: u32 = 0
     /// Copies that may have arrived although their originals are still there.
     uncertain: u32 = 0
+    /// Fewer than asked for because it took long, as with many sessions. More may be there.
+    more: bool = false
     /// Why it ended early; empty when it did not.
     stopped: str = ""
 }

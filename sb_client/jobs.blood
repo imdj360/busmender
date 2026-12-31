@@ -447,7 +447,7 @@ priv fn run_write(mut w: LiveWrite) -> sb_core.ReplayReport needs { sb_core.Serv
         }
         .Cancel => {
             let r = sb_core.ServiceBusWrite.cancel_scheduled(w.target, [w.seq])?
-            if !r.stopped.is_empty() { fail sb_core.SbError.Transport { detail: r.stopped } }
+            if !r.stopped.is_empty() { fail sb_core.SbError.Transport { detail: if r.uncertain == 0 { r.stopped.clone() } else { "${r.stopped}; the message may or may not have been cancelled" } } }
             if r.cancelled.is_empty() { fail sb_core.SbError.Refused { detail: "it is not scheduled, or was already sent or cancelled (${r.refusal})" } }
         }
         .Resend => sb_core.ServiceBusWrite.resend(w.source, w.target, w.seq, draft)?

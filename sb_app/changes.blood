@@ -77,11 +77,11 @@ priv fn AppState.change_in(s: AppState, result: sb_client.LiveResult) -> Option<
             noted(w.config, change, entity, w.target, if error.is_empty() { 1 } else { 0 }, error, false, true)
         }
         .Move { batch: b, report: r } => {
-            let finished = r.moved < b.max || s.moving.moved + r.moved.to_u64() >= s.moving.limit
+            let finished = (r.moved < b.max && !r.more) || s.moving.moved + r.moved.to_u64() >= s.moving.limit
             noted(b.config, "move", b.entity, b.target, r.moved.to_u64(), r.stopped, r.uncertain != 0, finished)
         }
         .Purge { batch: b, report: r } => {
-            let finished = r.removed < b.max || s.purge.limit == .Some(s.purge.removed + r.removed.to_u64())
+            let finished = (r.removed < b.max && !r.more) || s.purge.limit == .Some(s.purge.removed + r.removed.to_u64())
             noted(b.config, "purge", b.entity, "", r.removed.to_u64(), r.stopped, false, finished)
         }
         .Delete { batch: b, report: r } => {

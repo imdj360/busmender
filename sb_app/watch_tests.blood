@@ -9,9 +9,12 @@ fn watch_button() -> ui.Id { ui.Id.root().child("root").child("app_root").child(
 /// `orders` with one waiting message, watched since `WATCH_T0`.
 fn watched() -> AppState { watched_tab(.Active) }
 
-fn watched_tab(sub_queue: sb_core.SubQueue) -> AppState {
+fn watched_tab(sub_queue: sb_core.SubQueue) -> AppState { watched_tab_of(sub_queue, false) }
+
+fn watched_tab_of(sub_queue: sb_core.SubQueue, has_more: bool) -> AppState {
     let s = live_state(1u16, "orders")
     s.sub_queue = sub_queue
+    s.has_more = has_more
     send_msg(mut s, .Watch { act: .Toggle })
     let _ = s.pump_watch(WATCH_T0)
     s
@@ -266,20 +269,51 @@ test "a failed message keeps its old number, so those tabs are read from the sta
     assert s.is_new(7) && s.is_new(8) && s.is_new(10) && !s.is_new(9)
 }
 
-test "messages that were there but not loaded are not called new" {
-    let failed = watched_tab(.DeadLetter)
-    failed.messages = numbered_messages([4, 9])
-    failed.has_more = true
-    failed.answer_watch(failed.due_read(5), 8, 12)
-    assert seqs(failed) == [4, 8, 9, 10, 11] && failed.is_new(8) && !failed.is_new(10)
+test "a list that is not loaded to its end is loaded first, and none of that is called new" {
+    let waiting = watched_tab_of(.Active, true)
+    let fill = waiting.due_read(0)
+    assert fill.from_seq == 2 && fill.wanted == 999
+    waiting.answer_watch(fill, 2, 302)
+    assert seqs(waiting).len() == 301 && !waiting.is_new(30)
+    assert waiting.watch_is_idle(1)
+    waiting.answer_watch(waiting.due_read(6), 302, 303)
+    assert waiting.is_new(302)
 
-    let waiting = watched()
-    waiting.has_more = true
-    waiting.answer_watch(waiting.due_read(5), 2, 52)
-    assert seqs(waiting).len() == 51 && !waiting.is_new(30)
-    assert waiting.watch_is_idle(6)
-    waiting.answer_watch(waiting.due_read(11), 52, 54)
-    assert !waiting.is_new(53) && waiting.watch_is_idle(12)
-    waiting.answer_watch(waiting.due_read(17), 54, 55)
-    assert waiting.is_new(54)
+    let failed = watched_tab_of(.DeadLetter, true)
+    failed.messages = numbered_messages([4, 9])
+    let all = failed.due_read(0)
+    assert all.from_seq == 0 && all.wanted == 1000
+    failed.answer_watch(all, 1, 12)
+    assert seqs(failed).len() == 11 && !failed.is_new(1) && !failed.is_new(10)
+}
+
+test "a list that is too long to watch says so" {
+    for tab in [sb_core.SubQueue.Active, sb_core.SubQueue.DeadLetter] {
+        let s = watched_tab_of(tab, true)
+        let fill = s.due_read(0)
+        s.answer_watch(fill, if tab.is_dlq() { 1 } else { 2 }, 1001)
+        assert !s.is_watching() && s.status_is_error && s.status_text.contains("more than 1,000")
+        assert s.has_more
+    }
+}
+
+test "more new messages than one read holds are all marked, and read without a pause" {
+    let s = watched()
+    s.answer_watch(s.due_read(5), 2, 52)
+    assert s.is_new(2) && s.is_new(51)
+    let next = s.due_read(6)
+    assert next.from_seq == 52
+    s.answer_watch(next, 52, 53)
+    assert s.is_new(52)
+}
+
+test "that the oldest left the list is said once" {
+    let s = watched()
+    s.messages = []
+    for i in 1..1000 { s.messages.push(sb_core.ServiceBusMessage { sequence_number: i }) }
+    s.answer_watch(s.due_read(5), 1000, 1004)
+    s.status_text = "Deleted 3 messages"
+    assert s.watch_is_idle(6)
+    s.answer_watch(s.due_read(11), 1004, 1006)
+    assert s.messages.len() == 1000 && s.status_text == "Deleted 3 messages"
 }

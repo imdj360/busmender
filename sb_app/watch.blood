@@ -40,6 +40,11 @@ pub struct Watch {
     /// Reads without an answer, also those of a watch that was stopped.
     flying: u32 = 0
     failures: u32 = 0
+    /// Everything is loaded, so what comes next is new.
+    to_end: bool = false
+    /// The last read was full, so the next one does not wait.
+    hurry: bool = false
+    told_dropping: bool = false
     marks: Vec<NewMark> = []
 }
 
@@ -85,6 +90,7 @@ fn AppState.on_watch(mut s: AppState, move act: WatchAct) {
                 return
             }
             s.watch.on = true
+            s.watch.to_end = !s.has_more
             s.watch.config = s.config.clone()
             s.watch.namespace_id = s.namespace_id
             s.watch.entity = s.selected_entity.clone()
@@ -131,8 +137,7 @@ pub fn AppState.pump_watch(mut s: AppState, now_ns: i64) -> bool {
     }
     if s.watch.reading != 0 || s.watch.due { return changed }
     if s.watch.next_ns == 0 {
-        s.watch.next_ns = now_ns + if s.watch.failures > 0 { WATCH_AFTER_ERROR_NS } else { WATCH_EVERY_NS }
-        return changed
+        s.watch.next_ns = now_ns + if s.watch.failures > 0 { WATCH_AFTER_ERROR_NS } else if s.watch.hurry || !s.watch.to_end { 0 } else { WATCH_EVERY_NS }
     }
     if now_ns < s.watch.next_ns { return changed }
     if s.config.mode != .Demo {
@@ -153,19 +158,26 @@ priv fn AppState.after_loaded(s: AppState) -> u64 {
 priv fn AppState.watch_from(s: AppState) -> u64 { if s.sub_queue.is_dlq() { 0 } else { s.after_loaded() } }
 
 priv fn AppState.watch_wanted(s: AppState) -> u32 {
-    if !s.sub_queue.is_dlq() { return sb_client.PEEK_LIMIT }
-    std.num.min(s.messages.len() + sb_client.PEEK_LIMIT.to_u64(), WATCH_MAX_MESSAGES).to_u32()
+    let listed = std.num.min(s.messages.len(), WATCH_MAX_MESSAGES)
+    let more = sb_client.PEEK_LIMIT.to_u64()
+    let wanted = if s.sub_queue.is_dlq() {
+        if s.watch.to_end { std.num.min(listed + more, WATCH_MAX_MESSAGES) } else { WATCH_MAX_MESSAGES }
+    } else {
+        if s.watch.to_end { more } else { std.num.max(WATCH_MAX_MESSAGES - listed, 1) }
+    }
+    wanted.to_u32()
 }
 
 priv fn AppState.watch_demo(mut s: AppState) {
     s.reload_demo_entities()
-    let found = s.mem_store.peek(s.selected_entity, s.sub_queue, s.watch_from(), s.watch_wanted()) catch {
+    let wanted = s.watch_wanted()
+    let found = s.mem_store.peek(s.selected_entity, s.sub_queue, s.watch_from(), wanted) catch {
         e => {
             s.watch_failed("Could not peek ${s.selected_entity}: ${sb_core.error_text(e)}")
             return
         }
     }
-    s.add_found(found)
+    s.take_found(found, wanted)
 }
 
 /// The next read of the watch, once no other read is running or waiting.
@@ -207,8 +219,7 @@ fn AppState.apply_watch_read(mut s: AppState, r: sb_client.ReadResult) {
         s.watch.failures = 0
         s.watch_says(s.watch_note(), false)
     }
-    s.add_found(r.messages)
-    s.has_more = r.messages.len() >= r.request.wanted.to_u64()
+    s.take_found(r.messages, r.request.wanted)
 }
 
 priv fn AppState.watch_failed(mut s: AppState, error: str) {
@@ -233,9 +244,25 @@ fn AppState.append_newer(mut s: AppState, found: Vec<sb_core.ServiceBusMessage>)
     added
 }
 
-/// Lists what is not listed yet. With more messages in the queue than were loaded, those after the
-/// last one are not new.
-priv fn AppState.add_found(mut s: AppState, found: Vec<sb_core.ServiceBusMessage>) {
+/// Takes the answer of a read that asked for `wanted` messages. New ones can only be told from old
+/// ones in a list that was loaded to its end.
+priv fn AppState.take_found(mut s: AppState, found: Vec<sb_core.ServiceBusMessage>, wanted: u32) {
+    let is_full = found.len() >= wanted.to_u64()
+    if is_full && (!s.watch.to_end || wanted.to_u64() == WATCH_MAX_MESSAGES) {
+        let entity = s.selected_entity.clone()
+        s.end_watch()
+        s.has_more = true
+        s.watch_says("$entity has more than 1,000 messages here, which is too long a list to watch.", true)
+        return
+    }
+    s.add_found(found, s.watch.to_end)
+    s.watch.to_end = true
+    s.watch.hurry = is_full
+    s.has_more = is_full
+}
+
+/// Lists what is not listed yet, and marks it as new when `is_new` holds.
+priv fn AppState.add_found(mut s: AppState, found: Vec<sb_core.ServiceBusMessage>, is_new: bool) {
     let end = s.after_loaded()
     let listed: Set<u64> = Set.new<u64>()
     for m in s.messages { let _ = listed.insert(m.sequence_number) }
@@ -244,7 +271,7 @@ priv fn AppState.add_found(mut s: AppState, found: Vec<sb_core.ServiceBusMessage
     for m in found {
         let seq = m.sequence_number
         if listed.contains(seq) { continue }
-        if seq < end || !s.has_more { marks.push(NewMark { seq }) }
+        if is_new { marks.push(NewMark { seq }) }
         if seq < end { late.push(m.clone()) } else { s.messages.push(m.clone()) }
     }
     if late.is_empty() && s.after_loaded() == end { return }
@@ -282,6 +309,8 @@ priv fn AppState.drop_oldest(mut s: AppState) {
         }
     }
     s.messages = kept
+    if s.watch.told_dropping { return }
+    s.watch.told_dropping = true
     s.watch_says("Watching ${s.selected_entity}. The oldest messages left the list, to keep 1,000.", false)
 }
 

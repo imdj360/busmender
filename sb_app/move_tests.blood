@@ -237,3 +237,10 @@ test "the move dialog fits in the smallest window with many targets and every no
     let .Some(go) = scene.rect_of(move_card().child("mv_btns").child("mv_go")) else { assert false; return }
     assert go.bottom() <= card.bottom()
 }
+
+test "a move that ended because of the time goes on" {
+    let s = move_state(.DeadLetter)
+    s.move_to("orders-retry")
+    s.finish_move(s.take_move(), .{ moved: 12, more: true })
+    assert s.moving.running && s.take_move().max == 200
+}

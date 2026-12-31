@@ -216,7 +216,8 @@ int32_t sb_amqp_session_state(
 
 // Permanently deletes up to `max_count` messages from `entity_path`, or from its dead-letter queue.
 // *removed counts the deletions the broker confirmed, also on failure. Fewer than `max_count` with
-// return value 0 means that nothing more was available.
+// return value 0 means that nothing more was available, unless *more is 1: then it ended because of
+// the time that many sessions take, and can be called again.
 int32_t sb_amqp_purge(
     const char *host,
     uint16_t port,
@@ -227,6 +228,7 @@ int32_t sb_amqp_purge(
     uint32_t max_count,
     uint32_t timeout_ms,
     uint32_t *removed,
+    uint32_t *more,
     uint8_t *err_buf,
     size_t err_cap,
     uint32_t *err_len
@@ -237,7 +239,7 @@ int32_t sb_amqp_purge(
 // Stops at a message that the target refuses. `id_prefix` starts the message IDs of the copies, or is
 // empty to keep the originals'. *moved counts the confirmed moves, also on failure. *uncertain counts
 // the copies that may have arrived although their originals are still there. Fewer than `max_count`
-// with return value 0 means that nothing more was available.
+// with return value 0 means that nothing more was available, unless *more is 1, as above.
 int32_t sb_amqp_move(
     const char *host,
     uint16_t port,
@@ -253,6 +255,7 @@ int32_t sb_amqp_move(
     uint32_t timeout_ms,
     uint32_t *moved,
     uint32_t *uncertain,
+    uint32_t *more,
     uint8_t *err_buf,
     size_t err_cap,
     uint32_t *err_len

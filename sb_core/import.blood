@@ -115,7 +115,7 @@ fn add_message(mut plan: ImportPlan, m: std.json.Cursor, place: u64) fails { Imp
             "properties" => {
                 for (name, value) in pairs_of(who, key, "the property ", f.value)? {
                     // Why a message failed is not part of it.
-                    if name != "DeadLetterReason" && name != "DeadLetterErrorDescription" {
+                    if !is_failure_reason(name) {
                         props.push(DraftProp { name: name.clone(), value: value.clone() })
                     }
                 }
@@ -141,6 +141,7 @@ fn add_message(mut plan: ImportPlan, m: std.json.Cursor, place: u64) fails { Imp
         }
     }
     for (name, kind) in types {
+        if is_failure_reason(name) { continue }
         let found = false
         for p in mut props {
             if p.name != name { continue }
@@ -163,6 +164,8 @@ fn add_message(mut plan: ImportPlan, m: std.json.Cursor, place: u64) fails { Imp
     plan.drafts.push(draft)
     plan.places.push(place)
 }
+
+fn is_failure_reason(name: str) -> bool { name == "DeadLetterReason" || name == "DeadLetterErrorDescription" }
 
 priv fn wrong(who: str, why: str) -> ImportError { ImportError { detail: "$who: $why" } }
 

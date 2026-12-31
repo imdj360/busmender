@@ -166,6 +166,7 @@ shareable extern service AmqpNative {
         max_count: u32,
         timeout_ms: u32,
         mut removed: u32,
+        mut more: u32,
         mut err_buf: [u8],
         mut err_len: u32,
     ) -> i32 = "sb_amqp_purge"
@@ -199,6 +200,7 @@ shareable extern service AmqpNative {
         timeout_ms: u32,
         mut moved: u32,
         mut uncertain: u32,
+        mut more: u32,
         mut err_buf: [u8],
         mut err_len: u32,
     ) -> i32 = "sb_amqp_move"
@@ -591,13 +593,14 @@ pub fn amqp_purge(
     let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
     let err_len: u32 = 0
     let removed: u32 = 0
+    let more: u32 = 0
     let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
     let rc = provide { std.mem.Arena } {
         let c_host = cstr(cfg.endpoint_host)?
         let c_sas = cstr(sas_token)?
         let c_ent = cstr(entity_path)?
         AmqpNative.purge(
-            c_host, cfg.port, use_tls, c_sas, c_ent, if sub_queue.is_dlq() { 1 } else { 0 }, max_count, timeout_ms, mut removed,
+            c_host, cfg.port, use_tls, c_sas, c_ent, if sub_queue.is_dlq() { 1 } else { 0 }, max_count, timeout_ms, mut removed, mut more,
             mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
         )
     }
@@ -606,7 +609,7 @@ pub fn amqp_purge(
     } else {
         std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "AMQP purge failed"
     }
-    sb_core.PurgeReport { removed, stopped }
+    sb_core.PurgeReport { removed, more: more != 0, stopped }
 }
 
 /// Moves up to `max_count` messages from `sub_queue` of `entity_path` to `target_path`, oldest first.
@@ -625,6 +628,7 @@ pub fn amqp_move(
     let err_len: u32 = 0
     let moved: u32 = 0
     let uncertain: u32 = 0
+    let more: u32 = 0
     let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
     let goes_back = sub_queue.is_dlq() && std.text.eq_ignore_ascii_case(target_path, sb_core.send_target(entity_path))
     let rc = provide { std.mem.Arena } {
@@ -636,12 +640,12 @@ pub fn amqp_move(
         let c_prefix = cstr(if new_ids { sb_core.move_id_prefix(entity_path, sub_queue) } else { "" })?
         AmqpNative.move_messages(
             c_host, cfg.port, use_tls, c_sas, c_ent, if sub_queue.is_dlq() { 1 } else { 0 }, c_target, c_target_sas,
-            max_count, c_prefix, if goes_back { 0 } else { 1 }, timeout_ms, mut moved, mut uncertain,
+            max_count, c_prefix, if goes_back { 0 } else { 1 }, timeout_ms, mut moved, mut uncertain, mut more,
             mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
         )
     }
     let stopped = if rc == 0 { "" } else { std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "AMQP move failed" }
-    sb_core.MoveReport { moved, uncertain, stopped }
+    sb_core.MoveReport { moved, uncertain, more: more != 0, stopped }
 }
 
 /// The bytes of the body that `d` sends.

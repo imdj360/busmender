@@ -73,9 +73,9 @@ fn AppState.ask_purge(mut s: AppState) {
 /// Service Bus can be older than the list.
 fn AppState.message_count(s: AppState) -> u64 {
     let shown: u64 = 0
-    for m in s.messages { if m.scheduled_for_utc.is_empty() { shown += 1 } }
+    for m in s.messages { if m.scheduled_for_utc.is_empty() && !m.deferred { shown += 1 } }
     let .Some(e) = s.selected_entity_info() else { return shown }
-    std.num.max(if s.sub_queue.is_dlq() { e.dlq_count } else { e.active_count }, shown)
+    std.num.max(if s.sub_queue.is_dlq() { e.dlq_count } else { e.active_count - std.num.min(e.active_count, s.set_aside_count()) }, shown)
 }
 
 fn AppState.start_purge(mut s: AppState) {
@@ -133,7 +133,7 @@ fn AppState.apply_purge(mut s: AppState, batch: sb_client.PurgeBatch, report: sb
     s.purge.removed += report.removed.to_u64()
     if !report.stopped.is_empty() {
         s.end_purge(true, report.stopped)
-    } else if report.removed < batch.max || s.purge.limit == .Some(s.purge.removed) {
+    } else if (report.removed < batch.max && !report.more) || s.purge.limit == .Some(s.purge.removed) {
         s.end_purge(false, "")
     } else if s.purge.stopping {
         s.end_purge(true, "")

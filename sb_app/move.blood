@@ -171,7 +171,7 @@ fn AppState.apply_move(mut s: AppState, batch: sb_client.MoveBatch, report: sb_c
     s.moving.moved += report.moved.to_u64()
     if !report.stopped.is_empty() {
         s.end_move(true, report.uncertain, report.stopped)
-    } else if report.moved < batch.max || s.moving.moved >= s.moving.limit {
+    } else if (report.moved < batch.max && !report.more) || s.moving.moved >= s.moving.limit {
         s.end_move(false, 0, "")
     } else if s.moving.stopping {
         s.end_move(true, 0, "")

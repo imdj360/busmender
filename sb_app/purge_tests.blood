@@ -222,3 +222,24 @@ test "demo mode empties a live queue but keeps what is scheduled" {
     assert s.status_text == "Deleted 3 waiting messages from orders"
     assert s.messages.len() == 1 && !s.messages[0].scheduled_for_utc.is_empty()
 }
+
+test "a batch that ended because of the time is followed by another one" {
+    let s = waiting_state(620)
+    s.confirm_purge("orders")
+    let first = s.take_batch()
+    s.apply_live_result(.Purge { batch: first, report: .{ removed: 40, more: true } })
+    assert s.purge.running
+    assert s.take_batch().max == 500
+}
+
+test "messages that a receiver set aside are not counted, as they stay" {
+    let s = waiting_state(43)
+    s.messages = []
+    for i in 1..44 { s.messages.push(sb_core.ServiceBusMessage { sequence_number: i, deferred: i > 3 }) }
+    send_msg(mut s, .AskPurge)
+    assert s.purge.limit == .Some(3)
+    let only = waiting_state(1)
+    only.messages = [sb_core.ServiceBusMessage { sequence_number: 1, deferred: true }]
+    send_msg(mut only, .AskPurge)
+    assert only.modal == .None
+}

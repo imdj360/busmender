@@ -144,7 +144,7 @@ It also finds the message that has this ID as its own message ID, which is often
 
 Click **Watch**, next to **Refresh**. Every 5 seconds, BusMender looks for new messages and marks them **New**. It does not lock any.
 
-Messages that a receiver takes stay in the list until you click **Refresh**, so you can still read them. Watching stops when you open something else, click **Watching**, or after 30 minutes. At most 1,000 messages stay in the list.
+Messages that a receiver takes stay in the list until you click **Refresh**, so you can still read them. Watching stops when you open something else, click **Watching**, or after 30 minutes. When not all messages are loaded yet, BusMender loads them first. A list of more than 1,000 messages is too long to watch, and BusMender says so.
 
 ## Compare two messages
 
@@ -197,7 +197,7 @@ These are messages that your apps have not processed yet, so be sure that nobody
 
 BusMender deletes that many messages, the oldest first. Messages that arrive later are normally kept, but if another app is receiving at the same time, some of them can be deleted in place of the ones it took. Scheduled messages stay. It cannot be undone, so [save the messages to a file](#save-messages-to-a-file) first if you may need them.
 
-Messages that a receiver [set aside](#the-words-azure-uses) stay as well. To delete one, tick it. In a queue with sessions, a session that a receiver is using stays, so run it again later.
+Messages that a receiver [set aside](#the-words-azure-uses) stay as well. To delete one, tick it. In a queue with sessions, a session that a receiver is using stays. BusMender says so, and you can run it again later.
 
 ## Work with sessions
 
@@ -346,7 +346,7 @@ Names such as `amount` are properties of the message, not fields in its body. `s
 
 ## See what BusMender changed
 
-BusMender writes down every change it makes to a namespace: what was done, where, how many messages, and how it ended. That includes changes from the command line and from AI assistants. Click **···** and then **Log of Changes…**.
+BusMender writes down every change it makes to a namespace: what was done, where, how many messages, and how it ended. That includes changes from the command line and from AI assistants. Only a command that you interrupt with Ctrl-C is missing, although a part of it was done. Click **···** and then **Log of Changes…**.
 
 It never writes down message bodies, the values of properties, or keys. The file is `~/Library/Application Support/BusMender/changes.jsonl`, and only you can read it.
 

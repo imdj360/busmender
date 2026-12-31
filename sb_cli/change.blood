@@ -157,12 +157,18 @@ struct Limit {
     more: bool
 }
 
-/// Counts the messages of `entity`. Scheduled ones do not count, as they stay where they are.
+/// Counts the messages of `entity`. Scheduled and deferred ones do not count, as they stay where they are.
 fn count_messages(entity: str, sub_queue: sb_core.SubQueue) -> Limit needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
-    if (try sb_core.ServiceBusRead.entity_counts(entity)) is .Ok(c) { return Limit { count: if sub_queue.is_dlq() { c.dead_letter } else { c.active }, more: false } }
+    let counts: Option<sb_core.EntityCounts> = try sb_core.ServiceBusRead.entity_counts(entity)
+    if sub_queue.is_dlq() && counts is .Some(c) { return Limit { count: c.dead_letter, more: false } }
     let msgs = sb_core.peek_up_to(entity, sub_queue, 0, COUNT_REACH)?
     let count: u64 = 0
-    for m in msgs { if m.scheduled_for_utc.is_empty() { count += 1 } }
+    let aside: u64 = 0
+    for m in msgs {
+        if m.deferred { aside += 1 } else if m.scheduled_for_utc.is_empty() { count += 1 }
+    }
+    // Azure counts those that a receiver set aside too, but they stay.
+    if counts is .Some(c) { return Limit { count: c.active - std.num.min(c.active, aside), more: false } }
     Limit { count, more: msgs.len() == COUNT_REACH.to_u64() }
 }
 
@@ -204,7 +210,7 @@ priv fn move_all(entity: str, sub_queue: sb_core.SubQueue, target: str, limit: L
             e => sb_core.MoveReport { stopped: sb_core.error_text(e) }
         }
         moved += last.moved.to_u64()
-        if last.moved < batch { break }
+        if last.moved < batch && !last.more { break }
     }
     let failed = !last.stopped.is_empty()
     let unclear = uncertain_text(last, entity)
@@ -364,7 +370,7 @@ fn purge_all(entity: str, sub_queue: sb_core.SubQueue, limit: Limit, json: bool)
             e => sb_core.PurgeReport { stopped: sb_core.error_text(e) }
         }
         removed += r.removed.to_u64()
-        if !r.stopped.is_empty() || r.removed < batch {
+        if !r.stopped.is_empty() || (r.removed < batch && !r.more) {
             stopped = r.stopped.clone()
             error = r.stopped.clone()
             cut = false

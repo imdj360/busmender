@@ -799,13 +799,16 @@ static void sb_format_utc(char *out, size_t cap, int64_t ms) {
     if (gmtime_r(&secs, &tm_utc)) strftime(out, cap, "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
 }
 
-// Shortest decimal text that reads back as the same number.
+// Shortest decimal text that reads back as the same number. A whole one keeps a decimal, as `5` would
+// be sent as an integer again.
 static void sb_format_real(char *out, size_t cap, double v, bool single) {
     int max = single ? 9 : 17;
     for (int digits = single ? 6 : 15; digits <= max; digits++) {
         snprintf(out, cap, "%.*g", digits, v);
-        if (single ? strtof(out, NULL) == (float)v : strtod(out, NULL) == v) return;
+        if (single ? strtof(out, NULL) == (float)v : strtod(out, NULL) == v) break;
     }
+    size_t n = strlen(out);
+    if (strspn(out, "-0123456789") == n) snprintf(out + n, cap - n, ".0");
 }
 
 static size_t sb_encode_utf8(uint32_t c, char out[4]) {
@@ -1039,7 +1042,7 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
 
 // Next-available links in a row that gave no message before the client gives up. A session whose
 // messages are all deferred may be offered again and again.
-enum { SB_FRUITLESS_SESSIONS = 3, SB_SESSION_QUIET_MS = 500 };
+enum { SB_FRUITLESS_SESSIONS = 3 };
 
 static const char SB_SESSION_FILTER[] = "com.microsoft:session-filter";
 static const char SB_LINK_TIMEOUT[] = "com.microsoft:timeout";
@@ -1742,8 +1745,8 @@ static int sb_peek_messages(
     return rc;
 }
 
-// Sends `msg` to `target_path` and waits for the broker's verdict. On failure ctx->err says why.
-static int sb_send_and_confirm(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *target_path, pn_message_t *msg) {
+// *unanswered tells that the message was sent and no verdict came.
+static int sb_send_and_wait(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *target_path, pn_message_t *msg, bool *unanswered) {
     pn_link_t *tx = pn_sender(ssn, "sb-tx");
     pn_terminus_set_address(pn_link_target(tx), target_path);
     pn_link_open(tx);
@@ -1759,10 +1762,11 @@ static int sb_send_and_confirm(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *
                     snprintf(ctx->err, sizeof(ctx->err), "failed to encode AMQP send message");
                     return -1;
                 }
-                sent = true;
+                sent = *unanswered = true;
             } else if (sent && et == PN_DELIVERY && pn_event_link(ev) == tx) {
                 pn_delivery_t *dlv = pn_event_delivery(ev);
                 if (!pn_delivery_updated(dlv)) continue;
+                *unanswered = false;
                 uint64_t state = pn_delivery_remote_state(dlv);
                 sb_rejection(dlv, ctx->err, sizeof(ctx->err));
                 pn_delivery_settle(dlv);
@@ -1773,6 +1777,19 @@ static int sb_send_and_confirm(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *
         }
         if (sb_ctx_pump(ctx) != 0) return -1;
     }
+}
+
+// Sends `msg` to `target_path` and waits for the broker's verdict. On failure ctx->err says why, and
+// whether the message may have arrived all the same.
+static int sb_send_and_confirm(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *target_path, pn_message_t *msg) {
+    bool unanswered = false;
+    int rc = sb_send_and_wait(ctx, ssn, target_path, msg, &unanswered);
+    if (rc != 0 && unanswered) {
+        char cause[400];
+        snprintf(cause, sizeof(cause), "%s", ctx->err);
+        snprintf(ctx->err, sizeof(ctx->err), "%s; the message may have arrived", cause);
+    }
+    return rc;
 }
 
 static pn_message_t *sb_new_message(
@@ -2435,7 +2452,7 @@ typedef struct {
     uint64_t seq;
     bool asked;
     bool deferred;
-    char session_id[256];  // Empty without one.
+    char session_id[513];  // Empty without one. Service Bus allows 128 characters.
 } sb_delete_item;
 
 typedef struct {
@@ -2676,7 +2693,7 @@ typedef struct {
 static void sb_purge_progress(sb_amqp_ctx *ctx, sb_purge *p) {
     p->last_progress_ms = now_ms();
     p->checked = false;
-    if (!p->draining) ctx->deadline_ms = p->last_progress_ms + p->item_ms;
+    if (!p->draining || p->by_session) ctx->deadline_ms = p->last_progress_ms + p->item_ms;
 }
 
 static void sb_purge_accept(sb_amqp_ctx *ctx, sb_purge *p) {
@@ -2718,23 +2735,46 @@ static void sb_purge_on_event(sb_amqp_ctx *ctx, sb_purge *p, pn_event_t *ev) {
     sb_purge_accept(ctx, p);
 }
 
+// Few, as each may be large.
+enum { SB_LOOK_AT = 20 };
+
+typedef struct {
+    uint32_t all;
+    uint32_t free;  // Neither set aside by a receiver nor scheduled, so a receiver can get them.
+} sb_glance;
+
 static bool sb_count_message(void *user, pn_message_t *msg) {
-    (void)msg;
-    ++*(uint32_t *)user;
+    sb_glance *g = user;
+    int64_t state = sb_annotation(msg, "x-opt-message-state");
+    g->all++;
+    g->free += state != SB_STATE_DEFERRED && state != SB_STATE_SCHEDULED;
     return false;
 }
 
-// Whether a peek shows that nothing is left. When it cannot tell, the answer is no.
-static bool sb_looks_empty(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, bool dead_letters, int64_t item_ms) {
-    uint32_t left = 0;
+// Looks at the first messages without locking them. Returns whether the broker answered.
+static bool sb_look(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, bool dead_letters, int64_t item_ms, sb_glance *g) {
+    *g = (sb_glance){0, 0};
     ctx->answer_ms = item_ms / 4;
-    bool answered = sb_peek_messages(ctx, ssn, entity_path, dead_letters, 1, 1, 0, sb_count_message, &left) == 0;
+    bool answered = sb_peek_messages(ctx, ssn, entity_path, dead_letters, 1, SB_LOOK_AT, 0, sb_count_message, g) == 0;
     if (!answered && (!ctx->failed || now_ms() >= ctx->deadline_ms)) {
         ctx->failed = false;
         ctx->err[0] = '\0';
     }
     ctx->deadline_ms = now_ms() + item_ms;
-    return answered && left == 0;
+    return answered;
+}
+
+// Whether a peek shows that nothing is left. When it cannot tell, the answer is no.
+static bool sb_looks_empty(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, bool dead_letters, int64_t item_ms) {
+    sb_glance g;
+    return sb_look(ctx, ssn, entity_path, dead_letters, item_ms, &g) && g.free == 0 && g.all < SB_LOOK_AT;
+}
+
+// No session is free any more. When messages are left all the same, this fails and says so.
+static void sb_check_sessions_left(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, int64_t item_ms) {
+    sb_glance g;
+    if (!sb_look(ctx, ssn, entity_path, false, item_ms, &g) || g.free == 0) return;
+    sb_replay_fail(ctx, "messages are left, as a receiver may be using their sessions");
 }
 
 static bool sb_purge_is_empty(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_purge *p) {
@@ -2753,8 +2793,7 @@ static bool sb_purge_step(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entit
     if (pn_link_current(p->rx)) return true;  // The rest of a message is still to come.
     if (p->draining) return pn_link_credit(p->rx) > 0;
     int64_t quiet_ms = now_ms() - p->last_progress_ms;
-    bool empty = p->by_session ? quiet_ms > SB_SESSION_QUIET_MS
-                               : quiet_ms > SB_PURGE_CHECK_MS && !p->checked && sb_purge_is_empty(ctx, ssn, entity_path, p);
+    bool empty = quiet_ms > SB_PURGE_CHECK_MS && !p->checked && sb_purge_is_empty(ctx, ssn, entity_path, p);
     if (empty || (quiet_ms > p->item_ms / 4 && p->accepted == p->removed)) {
         pn_link_drain(p->rx, 0);
         p->draining = true;
@@ -2775,34 +2814,51 @@ static void sb_purge_run(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity
     sb_accept_late_drain(ctx, p->draining && p->accepted == p->removed);
 }
 
-static void sb_purge_sessions(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_purge *p) {
+// Empties one session after another. Sets *more when it ends because of the time, so that the user can
+// stop in between.
+static void sb_purge_sessions(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_purge *p, uint32_t *more) {
     p->by_session = true;
+    const int64_t end_ms = now_ms() + p->item_ms / 2;
     uint32_t fruitless = 0;
-    for (uint32_t n = 0; p->removed < p->max && fruitless < SB_FRUITLESS_SESSIONS; n++) {
-        pn_link_t *rx = sb_session_link(ssn, n, entity_path, NULL, p->item_ms);
-        if (sb_await_session(ctx, rx, p->item_ms) != SB_SESSION_HELD) return;
-        uint32_t before = p->removed;
-        p->rx = rx;
-        p->draining = false;
-        p->granted = p->accepted + (p->max - p->accepted < SB_PURGE_CREDIT ? p->max - p->accepted : SB_PURGE_CREDIT);
-        pn_link_flow(rx, (int)(p->granted - p->accepted));
-        sb_purge_progress(ctx, p);
-        sb_purge_run(ctx, ssn, entity_path, p);
+    for (uint32_t n = 0; p->removed < p->max; n++) {
+        if (now_ms() > end_ms && p->removed > 0) {
+            *more = 1;
+            return;
+        }
+        p->rx = sb_session_link(ssn, n, entity_path, NULL, p->item_ms);
+        sb_session_answer answer = sb_await_session(ctx, p->rx, p->item_ms);
+        if (answer == SB_SESSION_FAILED) return;
+        if (answer == SB_SESSION_NONE || fruitless == SB_FRUITLESS_SESSIONS) {
+            sb_check_sessions_left(ctx, ssn, entity_path, p->item_ms);
+            return;
+        }
+        uint32_t before = p->removed, asked, round;
+        do {
+            round = p->removed;
+            asked = p->max - p->accepted < SB_PURGE_CREDIT ? p->max - p->accepted : SB_PURGE_CREDIT;
+            p->granted = p->accepted + asked;
+            // The broker sends what the session has, up to this many, and then says that it is done.
+            pn_link_drain(p->rx, (int)asked);
+            p->draining = true;
+            sb_purge_progress(ctx, p);
+            sb_purge_run(ctx, ssn, entity_path, p);
+        } while (!ctx->failed && p->removed - round == asked && p->removed < p->max && now_ms() < end_ms);
         if (ctx->failed) return;
-        pn_link_close(rx);
+        pn_link_close(p->rx);
         fruitless = p->removed == before ? fruitless + 1 : 0;
     }
 }
 
 int32_t sb_amqp_purge(
     const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path, int32_t dead_letters,
-    uint32_t max_count, uint32_t timeout_ms, uint32_t *removed,
+    uint32_t max_count, uint32_t timeout_ms, uint32_t *removed, uint32_t *more,
     uint8_t *err_buf, size_t err_cap, uint32_t *err_len
 ) {
-    if (!host || !entity_path || max_count == 0 || !removed || !err_buf || !err_len) {
+    if (!host || !entity_path || max_count == 0 || !removed || !more || !err_buf || !err_len) {
         return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_purge");
     }
     *removed = 0;
+    *more = 0;
     sb_amqp_ctx ctx;
     char err[900] = "";
     if (sb_ctx_open(&ctx, host, port, use_tls, timeout_ms, err, sizeof(err)) != 0) {
@@ -2827,7 +2883,7 @@ int32_t sb_amqp_purge(
     pn_link_flow(p.rx, (int)p.granted);
     pn_link_open(p.rx);
     sb_purge_run(&ctx, ssn, entity_path, &p);
-    if (sb_wants_session(&ctx, p.rx)) sb_purge_sessions(&ctx, ssn, entity_path, &p);
+    if (sb_wants_session(&ctx, p.rx)) sb_purge_sessions(&ctx, ssn, entity_path, &p, more);
 
     uint32_t unconfirmed = p.accepted - p.removed;
     bool failed = ctx.failed;
@@ -2896,7 +2952,7 @@ static uint32_t sb_move_count(const sb_move *m, sb_move_state state) {
 static void sb_move_progress(sb_amqp_ctx *ctx, sb_move *m) {
     m->last_progress_ms = now_ms();
     m->checked = false;
-    if (!m->draining) ctx->deadline_ms = m->last_progress_ms + m->item_ms;
+    if (!m->draining || m->by_session) ctx->deadline_ms = m->last_progress_ms + m->item_ms;
 }
 
 static void sb_move_refuse(sb_move *m, sb_move_slot *slot, const char *why) {
@@ -3031,8 +3087,7 @@ static bool sb_move_step(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity
     if (pn_link_current(m->rx)) return true;  // The rest of a message is still to come.
     if (m->draining) return pn_link_credit(m->rx) > 0;
     int64_t quiet_ms = now_ms() - m->last_progress_ms;
-    bool empty = m->by_session ? quiet_ms > SB_SESSION_QUIET_MS && sb_move_count(m, SB_MOVE_FREE) == SB_MOVE_WINDOW
-                               : quiet_ms > SB_PURGE_CHECK_MS && !m->checked && sb_move_is_empty(ctx, ssn, entity_path, m);
+    bool empty = quiet_ms > SB_PURGE_CHECK_MS && !m->checked && sb_move_is_empty(ctx, ssn, entity_path, m);
     if (ctx->failed) return false;
     if (empty || (quiet_ms > m->item_ms / 4 && sb_move_count(m, SB_MOVE_FREE) == SB_MOVE_WINDOW)) {
         pn_link_drain(m->rx, 0);
@@ -3054,21 +3109,35 @@ static void sb_move_run(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_
     sb_accept_late_drain(ctx, m->draining && sb_move_count(m, SB_MOVE_FREE) == SB_MOVE_WINDOW);
 }
 
-static void sb_move_sessions(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_move *m) {
+// Like sb_purge_sessions.
+static void sb_move_sessions(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_move *m, uint32_t *more) {
     m->by_session = true;
+    const int64_t end_ms = now_ms() + m->item_ms / 2;
     uint32_t fruitless = 0;
-    for (uint32_t n = 0; m->moved < m->max && fruitless < SB_FRUITLESS_SESSIONS; n++) {
-        pn_link_t *rx = sb_session_link(ssn, n, entity_path, NULL, m->item_ms);
-        if (sb_await_session(ctx, rx, m->item_ms) != SB_SESSION_HELD) return;
-        uint32_t before = m->moved;
-        m->rx = rx;
-        m->draining = false;
-        m->granted = m->moved + (m->max - m->moved < SB_MOVE_WINDOW ? m->max - m->moved : SB_MOVE_WINDOW);
-        pn_link_flow(rx, (int)(m->granted - m->moved));
-        sb_move_progress(ctx, m);
-        sb_move_run(ctx, ssn, entity_path, m);
+    for (uint32_t n = 0; m->moved < m->max; n++) {
+        if (now_ms() > end_ms && m->moved > 0) {
+            *more = 1;
+            return;
+        }
+        m->rx = sb_session_link(ssn, n, entity_path, NULL, m->item_ms);
+        sb_session_answer answer = sb_await_session(ctx, m->rx, m->item_ms);
+        if (answer == SB_SESSION_FAILED) return;
+        if (answer == SB_SESSION_NONE || fruitless == SB_FRUITLESS_SESSIONS) {
+            sb_check_sessions_left(ctx, ssn, entity_path, m->item_ms);
+            return;
+        }
+        uint32_t before = m->moved, asked, round;
+        do {
+            round = m->moved;
+            asked = m->max - m->moved < SB_MOVE_WINDOW ? m->max - m->moved : SB_MOVE_WINDOW;
+            m->granted = m->moved + asked;
+            pn_link_drain(m->rx, (int)asked);
+            m->draining = true;
+            sb_move_progress(ctx, m);
+            sb_move_run(ctx, ssn, entity_path, m);
+        } while (!ctx->failed && !m->refusal[0] && m->moved - round == asked && m->moved < m->max && now_ms() < end_ms);
         if (ctx->failed || m->refusal[0]) return;
-        pn_link_close(rx);
+        pn_link_close(m->rx);
         fruitless = m->moved == before ? fruitless + 1 : 0;
     }
 }
@@ -3077,14 +3146,15 @@ int32_t sb_amqp_move(
     const char *host, uint16_t port, int32_t use_tls, const char *sas_token,
     const char *entity_path, int32_t dead_letters, const char *target_path, const char *target_sas_token,
     uint32_t max_count, const char *id_prefix, int32_t keep_reason, uint32_t timeout_ms,
-    uint32_t *moved, uint32_t *uncertain,
+    uint32_t *moved, uint32_t *uncertain, uint32_t *more,
     uint8_t *err_buf, size_t err_cap, uint32_t *err_len
 ) {
-    if (!host || !entity_path || !target_path || !id_prefix || max_count == 0 || !moved || !uncertain || !err_buf || !err_len) {
+    if (!host || !entity_path || !target_path || !id_prefix || max_count == 0 || !moved || !uncertain || !more || !err_buf || !err_len) {
         return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_move");
     }
     *moved = 0;
     *uncertain = 0;
+    *more = 0;
     sb_amqp_ctx ctx;
     char err[900] = "";
     if (sb_ctx_open(&ctx, host, port, use_tls, timeout_ms, err, sizeof(err)) != 0) {
@@ -3120,7 +3190,7 @@ int32_t sb_amqp_move(
     pn_link_open(m.tx);
 
     sb_move_run(&ctx, ssn, entity_path, &m);
-    if (sb_wants_session(&ctx, m.rx)) sb_move_sessions(&ctx, ssn, entity_path, &m);
+    if (sb_wants_session(&ctx, m.rx)) sb_move_sessions(&ctx, ssn, entity_path, &m, more);
 
     bool failed = ctx.failed || m.refusal[0];
     *moved = m.moved;

@@ -218,6 +218,8 @@ static pn_message_t *make_message(const broker *b, uint32_t seq, bool dead) {
         pn_data_put_null(p);
         put_str(p, "nan");
         pn_data_put_double(p, NAN);
+        put_str(p, "whole");
+        pn_data_put_double(p, 5.0);
         put_str(p, "huge");
         pn_data_put_ulong(p, UINT64_MAX);
     }
@@ -549,9 +551,10 @@ static void leave_session(conn_state *c) {
     c->queue_out = NULL;
 }
 
-// Returns false when the link was refused.
-static bool take_session(conn_state *c, pn_link_t *l) {
+// Returns false when the link was refused. Another receiver holds session s2 of the queue "in-use".
+static bool take_session(conn_state *c, pn_link_t *l, const char *address) {
     broker *b = c->b;
+    if (strcmp(address, "in-use") == 0) b->held[2] = true;
     pn_data_t *wanted = pn_terminus_filter(pn_link_remote_source(l));
     if (!at_session_filter(wanted)) {
         refuse_link(l, "amqp:not-allowed", "It is not possible for an entity that requires sessions to create a non-sessionful message receiver.");
@@ -621,7 +624,7 @@ static void on_link_open(conn_state *c, pn_link_t *l) {
         return;
     }
     bool dead = strstr(address, "/$DeadLetterQueue") != NULL;
-    if (broker_sends && (c->b->flags & FLAG_SESSIONS) && !dead && !take_session(c, l)) return;
+    if (broker_sends && (c->b->flags & FLAG_SESSIONS) && !dead && !take_session(c, l, address)) return;
     if (broker_sends) {
         pn_link_set_rcv_settle_mode(l, pn_link_remote_rcv_settle_mode(l));
         pn_link_open(l);

@@ -71,6 +71,12 @@ pub fn save_templates(path: str, list: Vec<Template>) needs { std.sys.Fs } fails
     let compact = w.finish()
     let text = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact.clone() }
     if text.len() > TEMPLATE_MAX_BYTES { fail TemplateError { detail: "The templates would be larger than 5 MB." } }
+    for t in list {
+        for p in t.draft.props { if is_failure_reason(p.name) { fail TemplateError { detail: "The property ${p.name} says why a message failed, so it cannot be in a template." } } }
+    }
+    // Whatever cannot be read back would make every template unusable.
+    let read: Option<Vec<Template>> = try templates_of(std.bytes.of_str(text).view_of())
+    if read != .Some(list.clone()) { fail TemplateError { detail: "This message cannot be saved as a template." } }
     try {
         std.sys.Fs.make_dir_all(path[0..path.rfind("/") ?? 0].clone())?
         std.sys.Fs.write(path, std.bytes.of_str(text))?

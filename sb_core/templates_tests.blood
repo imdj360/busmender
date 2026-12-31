@@ -86,3 +86,17 @@ test "what is given explicitly wins over a template, and is never filled in" {
     let typed = draft_from_template(order_draft(), MessageDraft { message_id: "{{guid}}", content_type: "text/plain" }, ["--id", "--content-type"], random, 0)
     assert typed.message_id == "{{guid}}" && typed.content_type == "text/plain"
 }
+
+test "a template can always be read back" {
+    provide { std.sys.MemFs } {
+        let path = "/home/templates.json"
+        let odd = MessageDraft { body: "x", props: [DraftProp { name: "DeadLetterReason", value: "5", kind: .Number }] }
+        assert (try save_templates(path, [Template { name: "odd", draft: odd.clone() }])) is .Err(_)
+        assert load_templates(path)?.is_empty()
+        save_templates(path, [Template { name: "good", draft: MessageDraft { body: "x" } }])?
+        assert (try save_templates(path, [Template { name: "odd", draft: odd }])) is .Err(_)
+        assert load_templates(path)?.len() == 1
+    }
+    let plan = messages_from_json(r#"[{"body":"x","properties":{"DeadLetterReason":"5"},"propertyTypes":{"DeadLetterReason":"number"}}]"#)?
+    assert plan.drafts.len() == 1 && plan.drafts[0].props.is_empty()
+}

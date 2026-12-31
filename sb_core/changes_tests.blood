@@ -60,10 +60,11 @@ test "details are one line without keys, and not too long" {
 }
 
 test "an outcome is unclear when the change may have happened" {
-    for text in ["connection failed: AMQP operation timed out", "no answer; the message may have been scheduled", "the broker did not confirm the deletion of 3 more"] {
+    for text in ["connection failed: AMQP operation timed out; the message may have arrived", "no answer; the message may have been scheduled", "the broker did not confirm the deletion of 3 more"] {
         assert change_outcome(text, false) == "unclear"
     }
     assert change_outcome("Service Bus refused: no", false) == "failed"
+    assert change_outcome("connection failed: TCP connect to x timed out", false) == "failed"
     assert change_outcome("message #7 not found among 3 available active messages; it may be locked by another receiver", false) == "failed"
     assert change_outcome("connection lost; the message may have been scheduled", false) == "unclear"
     assert change_outcome("", false) == "done"

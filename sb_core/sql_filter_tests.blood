@@ -201,3 +201,21 @@ test "text has no order in a filter, as in Azure" {
     }
     assert parse_sql_filter("region = 'eu' AND region <> 'us'")?.test(msg) == .Matches
 }
+
+test "extreme numbers do no harm" {
+    let msg = ServiceBusMessage { sequence_number: 1, props: [
+        MessageProp { key: "a", value: "5", kind: .Number }, MessageProp { key: "big", value: "9223372036854775807", kind: .Number }
+        MessageProp { key: "low", value: "-9223372036854775808", kind: .Number }, MessageProp { key: "x", value: "1e308", kind: .Number }
+    ] }
+    let tried: u64 = 0
+    for sql in [
+        "a % 1e-300 = 0", "x % 1e-300 = 0", "x * x > 1", "x * x % 7 = 0", "x / 1e-300 > 1", "low / -1 = 0", "low % -1 = 0", "-low = 1", "big + 1 > 0", "low - 1 < 0",
+        "big * big = 1", "a = 1e400", "a = 0.000000000000000000000000000000000000000000001", "- - - low = 1", "x - x * 10 = 0",
+    ] {
+        if (try parse_sql_filter(sql)) is .Ok(f) {
+            let _ = f.test(msg)
+            tried += 1
+        }
+    }
+    assert tried > 10
+}

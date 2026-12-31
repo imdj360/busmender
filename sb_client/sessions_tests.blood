@@ -121,3 +121,22 @@ test "a clear that gets no answer is reported as unclear" {
         assert sb_core.change_outcome(text, false) == "unclear"
     }
 }
+
+test "messages of a session in use are left, and that is said" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        for moves in [false, true] {
+            let b = sb_testbroker.Broker.start(.{ active_messages: 9, sessions: true })
+            defer b.stop()
+            let (count, stopped) = if moves {
+                let r = amqp_move(broker_config(b), "in-use", .Active, "parking", 50, false, "", "", 2_000u32)?
+                (r.moved, r.stopped)
+            } else {
+                let r = amqp_purge(broker_config(b), "in-use", .Active, 50, "", 2_000u32)?
+                (r.removed, r.stopped)
+            }
+            assert count == 6 && stopped.contains("a receiver may be using their sessions")
+            b.wait_idle()
+            assert b.waiting() == 3 && b.waiting_locked() == 0
+        }
+    }
+}
