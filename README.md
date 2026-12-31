@@ -124,6 +124,7 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 - **Open several namespaces** side by side in one list, and search them all at once. Each has its own Read-Only lock, and dialogs that change something name the namespace. A replay or purge goes on in its own namespace while you look at another.
 - **Peek** at active and dead-lettered messages without locking them, 50 at a time, and filter them by ID, body, reason or property.
 - **Trace** a correlation ID or message ID through all queues and subscriptions of a namespace, waiting and failed, oldest first. It searches the first 500 messages of each list, says where there are more, and can search further. Messages that a receiver finished are gone, so it cannot show those.
+- **Light or dark**, with columns that you can drag wider.
 - **Use the keyboard**: ↑ and ↓ move through the messages, ⌘F searches them, ⌘R refreshes, and Escape closes a dialog.
 - **Group** dead letters by reason, most common first. Click a reason to hide or show its messages. The counts cover the messages that are loaded, not the whole queue.
 - **Export** one message, a group or everything shown as JSON to your Downloads folder. Bodies are kept exactly as sent, and property values are written as text. Binary bodies are Base64.
@@ -144,7 +145,7 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 
 ## What isn't built yet
 
-- Opening the namespaces of last time again when the app starts
+- Opening the namespaces of last time again when the app starts, and remembering light or dark and the width of the columns
 - Editing forwarding or access rules
 - Emptying a live queue or subscription that requires sessions
 - Removing a custom property or the subject from a copy
@@ -189,7 +190,7 @@ Add a call that sends a message to that function, and it no longer compiles. Cre
 
 ## What Blood made harder
 
-**There is no AMQP library.** The AMQP layer is about 2,300 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
+**There is no AMQP library.** The AMQP layer is about 2,600 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
 
 **C calls cannot be interrupted.** Network calls run on worker threads, so a slow broker does not freeze the window. But Blood can only cancel its own code, not a C call that is waiting for the network. If you quit while a send or replay is running, the app finishes it first; a waiting read is simply abandoned.
 
@@ -219,11 +220,13 @@ sb_app/          The app
   state          Everything on screen, and what each action does
   rules          Filters, and deleting entities
   schedule       Messages for later
+  trial          Trying a replay on a few messages first
+  move, trace    Moving messages, and following one ID through every queue
   connections    Opening, saving and deleting connections
   namespaces     The open namespaces, and switching between them
   text_box       The editor for message bodies
   live           Hands work to the worker threads and applies the results
-  views, sidebar, theme   Drawing
+  views, sidebar, toolbar, message_table, inspector, theme   Drawing
   main           Command line, window and threads
   clicks/        Clicks through the window on a real namespace
 sb_cli/          The busmender command line
@@ -239,7 +242,7 @@ Run `blood check`, `blood lint` and `blood test` before you send a change.
 
 ### Test the window on Azure
 
-One more test needs a real namespace. It clicks through the window, without showing it, and Microsoft's own library checks every result in Azure: that a replay stopped halfway loses nothing, that a filter lets the right messages through, and that nothing changes while Read-Only is on. It takes about a minute:
+One more test needs a real namespace. It clicks through the window, without showing it, and Microsoft's own library checks every result in Azure: that a replay stopped halfway loses nothing, that a move keeps every message and its order, that a filter lets the right messages through, and that nothing changes while Read-Only is on. It takes about a minute and a half:
 
 ```sh
 pip install azure-servicebus azure-identity
