@@ -51,6 +51,7 @@ priv fn is_topic(settings: Vec<sb_core.EntitySetting>) -> bool { setting_of(sett
 
 priv fn value_text(name: str, value: str) -> str {
     if sb_core.is_forwarding(name) { return if value.is_empty() { "none" } else { value.clone() } }
+    if name == "UserMetadata" { return sb_core.decoded(value) }
     if name == "Status" {
         for pair in STATUS_WORDS {
             let (typed, azure) = pair
@@ -62,7 +63,6 @@ priv fn value_text(name: str, value: str) -> str {
     }
     if value == "true" { return "yes" }
     if value == "false" { return "no" }
-    if name == "UserMetadata" { return sb_core.decoded(value) }
     value.clone()
 }
 

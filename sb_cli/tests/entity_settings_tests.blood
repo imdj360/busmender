@@ -131,3 +131,13 @@ test "changed settings and new queues are counted for the log" {
         assert act("create orders-2 --like orders")?.tally == .Some(Tally { count: 1 })
     }
 }
+
+test "metadata that reads true is shown as it is written" {
+    let store = settings_store()?
+    store.update_entity("orders", [sb_core.EntitySetting { name: "UserMetadata", value: "true" }])?
+    provide { sb_core.MemRead(store) } {
+        assert look("settings orders --json")?.text.contains("\"metadata\": \"true\"")
+        let lines = look("settings orders")?.text.split("\n")
+        assert lines.any({ l => l.contains("metadata") && l.contains("true") })
+    }
+}
