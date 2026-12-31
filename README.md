@@ -23,6 +23,8 @@ brew install imdj360/busmender/busmender
 
 That installs the `busmender` command line, and on a Mac also the window. Open it with `open "$(brew --prefix)/opt/busmender/BusMender.app"`.
 
+On Linux you need Debian 12, Ubuntu 24.04, Fedora 41, openSUSE Leap 15.6 or newer, also with Homebrew.
+
 Both this and the files below are version 0.8.1.
 
 Or get version 0.8.1 from the [release page](https://github.com/imdj360/busmender/releases/tag/v0.8.1), which also lists the checksums:
