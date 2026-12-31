@@ -19,6 +19,8 @@ const HELP: str = """
       purge [entity]       Permanently delete all dead letters, or with --active the active messages
       move [entity]        Move all messages to another queue or topic
       copy [entity]        Copy chosen messages to another namespace; the originals stay
+      compare              What differs from another namespace: queues, topics, subscriptions,
+                           their settings and filters. Only reads
       send [entity]        Send a message, now or later
       import [entity]      Send the messages of a file that was exported, or that 'peek --json' printed
       cancel [entity]      Cancel scheduled messages, by number or all of a queue
@@ -80,6 +82,11 @@ const HELP: str = """
                            A namespace that you sign in to with 'az login'. Never give a connection
                            string as an argument: other users of this computer can see it
       --yes                do it
+
+    compare takes the other namespace as copy does, with --to-saved or --to-namespace:
+      --filter <text>      Only queues, topics and subscriptions with this in their name
+      It ends with 0 when nothing differs, 1 when something does, and 2 when not everything
+      could be compared. SQL filters are compared as text
 
     import also only tells what it would send, until you add --yes:
       --file <path>        The JSON file; --file - reads it from standard input
@@ -149,8 +156,11 @@ const HELP: str = """
 pub fn main() -> u8 {
     let azure_folder = provide { std.sys.Host } { sb_client.azure_folder() }
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(sb_client.http_policy()), tls.Unaudited, sb_client.AmqpNative, sb_client.AzureCli(azure_folder), sb_vault.KeychainNative } {
+        // What an error ends with. For `compare`, 1 says that something differs.
+        let trouble: u8 = 1u8
         try {
             let call = parse_args(std.os.args())?
+            if call.command is .Compare { .. } { trouble = INCOMPLETE }
             let out = match call.command {
                 .Help => Output { text: HELP }
                 .Templates => templates_output(sb_core.load_templates(sb_core.templates_path(our_folder()))?, call.json)
@@ -206,6 +216,14 @@ pub fn main() -> u8 {
                                 .Err(e) => fail failed(e)
                             }
                         }
+                    } else if call.command is .Compare { to, .. } {
+                        let (conn, name) = match to {
+                            .Saved { name } => (provide { sb_vault.Keychain(sb_vault.KEYCHAIN_SERVICE) } { sb_vault.Vault.load(name)? }, name.clone())
+                            .Address { text } => (text.clone(), "")
+                        }
+                        let other = sb_core.parse_connection_string(conn) catch { e => fail failed(e) }
+                        let own = if call.source is .Saved { name: saved } { saved.clone() } else { cfg.display_target() }
+                        run_compare(call, cfg, other, own, if name.is_empty() { other.display_target() } else { name }) catch { e => fail failed(e) }
                     } else if call.command.is_policy() {
                         let terminal = std.sys.Stdio.is_tty(1)
                         let ran = try run_policy(read, cfg, terminal)
@@ -275,7 +293,7 @@ pub fn main() -> u8 {
                 let _ = std.sys.Stdio.write_out_or_broken_pipe(text.view_of())?
             }
             if !out.note.is_empty() { std.sys.Stdio.eprintln(out.note) }
-            if out.failed { 1u8 } else { 0u8 }
+            out.code()
         } catch {
             UsageError { detail } => {
                 std.sys.Stdio.eprintln("busmender: ${printable(detail)}\nRun 'busmender help' for the commands and options.")
@@ -283,31 +301,31 @@ pub fn main() -> u8 {
             }
             CommandFailed { detail } => {
                 std.sys.Stdio.eprintln("busmender: ${printable(detail)}")
-                1u8
+                trouble
             }
             sb_core.ImportError { detail } => {
                 std.sys.Stdio.eprintln("busmender: ${printable(detail)}")
-                1u8
+                trouble
             }
             sb_vault.VaultError { detail } => {
                 std.sys.Stdio.eprintln("busmender: Keychain: ${printable(detail)}")
-                1u8
+                trouble
             }
             sb_core.TemplateError { detail } => {
                 std.sys.Stdio.eprintln("busmender: ${printable(detail)}")
-                1u8
+                trouble
             }
             mcp.Error { message, .. } => {
                 std.sys.Stdio.eprintln("busmender: MCP: ${printable(message)}")
-                1u8
+                trouble
             }
             mcp.stdio.Error { message, .. } => {
                 std.sys.Stdio.eprintln("busmender: MCP: ${printable(message)}")
-                1u8
+                trouble
             }
             std.sys.IoError { kind, .. } => {
                 std.sys.Stdio.eprintln("busmender: could not read the input or write the output: $kind")
-                1u8
+                trouble
             }
         }
     }

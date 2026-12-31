@@ -38,7 +38,8 @@ pub fn is_forwarding(name: str) -> bool { name == "ForwardTo" || name == "Forwar
 
 /// `PT1H30M` as `1h 30m`. What cannot be shown exactly stays as it is.
 pub fn duration_text(iso: str) -> str {
-    if iso == FOREVER { return "never" }
+    // Some libraries round the last digits of FOREVER.
+    if iso.starts_with("P10675199DT2H48M5.47") { return "never" }
     if !iso.starts_with("P") { return iso.clone() }
     let bytes = std.bytes.of_str(iso)
     let out = ""

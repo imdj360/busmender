@@ -1,0 +1,93 @@
+namespace sb_cli
+
+fn space_config(host: str) -> sb_core.ConnectionConfig {
+    sb_core.ConnectionConfig { mode: .AzureCloud, endpoint_host: "$host.servicebus.windows.net", shared_access_key_name: "k", shared_access_key: "secret" }
+}
+
+/// The address of `resource`, as it is listed.
+fn listed_url(host: str, resource: str) -> str { "https://$host.servicebus.windows.net/$resource?api-version=2021-05&$$skip=0&$$top=100" }
+
+fn answer_url(url: str, status: u16, body: str) needs { http.ClientStubCtrl } { http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Url { url: url.clone() }, status, body)) }
+
+fn queue_list(queues: Vec<(str, str)>) -> str {
+    let out = "<feed>"
+    for (name, lock) in queues { out.push("<entry><title>$name</title><content><QueueDescription><LockDuration>$lock</LockDuration></QueueDescription></content></entry>") }
+    "$out</feed>"
+}
+
+fn serve_queues(host: str, queues: Vec<(str, str)>) needs { http.ClientStubCtrl } {
+    answer_url(listed_url(host, "$$Resources/Queues"), 200, queue_list(queues))
+    answer_url(listed_url(host, "$$Resources/Topics"), 200, "<feed></feed>")
+}
+
+fn compared(line: str) -> Output needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, sb_client.AccessTokens, std.tasks.Tasks } fails { sb_core.SbError, UsageError } {
+    run_compare(parse_args(line.split(" "))?, space_config("prod"), space_config("test"), "prod", "test")?
+}
+
+test "compare takes the other namespace and a filter, and changes nothing" {
+    let call = parse_args("--saved prod compare --to-saved test --filter orders --json".split(" "))?
+    assert call.command == .Compare { filter: "orders", to: .Saved { name: "test" } } && call.json
+    assert !call.command.changes() && !call.command.manages() && wanted(call.command) is .None
+    for (line, why) in [
+        ("compare", "--to-saved or --to-namespace"),
+        ("compare --to-saved a --to-namespace b.servicebus.windows.net", "--to-saved or --to-namespace"),
+        ("compare --to-saved a --demo", "sample data"),
+        ("compare --to-saved a --yes", "--yes does not apply"),
+        ("compare orders --to-saved a", "unexpected 'orders'"),
+        ("compare --to-namespace Endpoint=sb://x.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=hush", "other users of this computer"),
+    ] {
+        let .Err(e) = try parse_args(line.split(" ")) else { assert false; return }
+        assert e.detail.contains(why) && !e.detail.contains("hush")
+    }
+}
+
+test "the same namespaces end with 0, and different ones with 1" {
+    provide { std.tasks.PoolTasks, sb_client.AmqpNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
+        serve_queues("prod", [("orders", "PT1M")])
+        serve_queues("test", [("Orders", "PT60S")])
+        let same = compared("compare --to-saved test")?
+        assert same.code() == 0u8 && same.text == "Compared prod with test\nNo differences. 1 queue, topic or subscription is in both."
+    }
+    provide { std.tasks.PoolTasks, sb_client.AmqpNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
+        serve_queues("prod", [("orders", "PT1M"), ("old", "PT1M")])
+        serve_queues("test", [("orders", "PT30S")])
+        let other = compared("compare --to-saved test")?
+        assert other.code() == 1u8 && other.text.contains("Only in prod:\n  Queue old") && other.text.contains("    Lock duration: 1m → 30s")
+        let json = compared("compare --to-saved test --json")?
+        assert json.code() == 1u8 && json.text.contains("\"same\": false") && json.text.contains("\"name\": \"LockDuration\"")
+        assert compared("compare --to-saved test --filter nothing")?.code() == 0u8
+    }
+}
+
+test "a namespace that cannot be listed ends with 2 and names no missing queue" {
+    provide { std.tasks.PoolTasks, sb_client.AmqpNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
+        serve_queues("prod", [("orders", "PT1M")])
+        answer_url(listed_url("test", "$$Resources/Queues"), 401, "")
+        let out = compared("compare --to-saved test")?
+        assert out.code() == 2u8 && out.text.is_empty() && out.note.contains("Could not list the queues and topics of test")
+    }
+}
+
+test "what could not be read ends with 2, unless there are differences too" {
+    let topics = "<feed><entry><title>events</title><content><TopicDescription/></content></entry></feed>"
+    for lock in ["PT1M", "PT5M"] {
+        provide { std.tasks.PoolTasks, sb_client.AmqpNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
+            for (host, time) in [("prod", "PT1M"), ("test", lock.clone())] {
+                answer_url(listed_url(host, "$$Resources/Queues"), 200, queue_list([("orders", time.clone())]))
+                answer_url(listed_url(host, "$$Resources/Topics"), 200, topics)
+            }
+            answer_url(listed_url("prod", "events/Subscriptions"), 200, "<feed></feed>")
+            answer_url(listed_url("test", "events/Subscriptions"), 401, "")
+            let out = compared("compare --to-saved test")?
+            assert out.text.contains("the subscriptions of events in test")
+            assert out.code() == if lock == "PT1M" { 2u8 } else { 1u8 }
+        }
+    }
+}
+
+test "a namespace is not compared with itself" {
+    provide { std.tasks.PoolTasks, sb_client.AmqpNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
+        let call = parse_args(["compare", "--to-saved", "x"])?
+        assert (try run_compare(call, space_config("prod"), space_config("PROD"), "a", "b")) is .Err(_)
+    }
+}

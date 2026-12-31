@@ -91,6 +91,7 @@ It can also replay, purge, send, and manage settings, filters and policies. What
 ./target/busmender move orders --dlq --to parking --yes          # all dead letters; without --dlq the active messages
 ./target/busmender import orders --file failed.json --yes         # sends the messages of an exported file
 ./target/busmender copy orders --dlq --seq 12,15 --to orders --to-saved shop-test --yes    # to another namespace
+./target/busmender compare --to-saved shop-test    # what differs; ends with 0, 1 for differences, or 2 when it could not read everything
 ./target/busmender purge orders --yes                      # permanently deletes every dead letter
 ./target/busmender purge orders --active --yes             # permanently deletes the messages that are waiting
 ./target/busmender purge orders --seq 12,15 --yes          # only these two dead letters

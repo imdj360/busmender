@@ -204,3 +204,10 @@ test "the sample data is described like a namespace" {
         assert !read_for_comparison(.Rules { subscription: "nowhere" }).error.is_empty()
     }
 }
+
+test "never is never, also as Microsoft's Python library rounds it" {
+    assert duration_text("P10675199DT2H48M5.477539S") == "never" && duration_text("P10675199DT2H48M5.4775807S") == "never"
+    let left = described(.Queue, "q", [("DefaultMessageTimeToLive", "P10675199DT2H48M5.4775807S")])
+    let right = described(.Queue, "q", [("DefaultMessageTimeToLive", "P10675199DT2H48M5.477539S")])
+    assert compared_spaces(FakeSpace { entities: [left] }, FakeSpace { entities: [right] }, "").is_same()
+}

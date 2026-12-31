@@ -293,6 +293,8 @@ You see which queues, topics and subscriptions only one of them has, and which s
 - SQL filters are compared as text. Two that mean the same but are written in another way show up as different.
 - If something could not be read, for example because your account may not see it, it says so. It is never shown as missing or as the same.
 
+The command line can do this too, for example before a release: `busmender compare --saved production --to-saved test`. It ends with 0 when nothing differs, 1 when something does, and 2 when it could not read everything. Add `--json` to use the result in a script.
+
 ## Create and change queues, topics and subscriptions
 
 Click **+ New** above the list on the left and choose **Queue**, **Topic** or **Subscription**. To change a queue or subscription, open it, click **···** and then **Settings…**. For a topic, click **Settings** next to its name. Only what you changed is sent to Azure.

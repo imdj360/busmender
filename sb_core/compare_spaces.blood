@@ -291,7 +291,10 @@ priv fn is_duration(name: str) -> bool {
 priv fn is_same_setting(name: str, a: str, b: str) -> bool {
     if a == b { return true }
     if name == "UserMetadata" { return decoded(a) == decoded(b) }
-    if is_duration(name) && duration_secs(a) is .Some(x) && duration_secs(b) is .Some(y) { return x == y }
+    if is_duration(name) {
+        if duration_text(a) == duration_text(b) { return true }
+        if duration_secs(a) is .Some(x) && duration_secs(b) is .Some(y) { return x == y }
+    }
     std.text.eq_ignore_ascii_case(a, b)
 }
 
