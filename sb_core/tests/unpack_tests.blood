@@ -1,0 +1,63 @@
+namespace sb_core
+
+priv fn packed(bytes: Vec<u8>) -> ServiceBusMessage {
+    ServiceBusMessage { sequence_number: 1, body: std.enc.base64_str(bytes.view_of(), .Standard), body_format: .Binary }
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let bytes = std.bytes.of_str(text)
+    for i in 0..text.len() { out.push(bytes[i]) }
+    out
+}
+
+test "a body that Python compressed with gzip is unpacked" {
+    let m = ServiceBusMessage { sequence_number: 1, body: "H4sIAAAAAAACE6tWykxRsjLUUcpLzE1VslI6vFKpFgDGHWUbFAAAAA==", body_format: .Binary }
+    assert m.unpacked() == .Text { how: "gzip", text: "{\"id\":1,\"name\":\"é\"}" }
+}
+
+test "zlib is recognised, and raw deflate only when a property says so" {
+    let text = "hello hello hello hello"
+    let bytes = bytes_of(text)
+    assert packed(std.compress.deflate.deflate_zlib(bytes.view_of())).unpacked() == .Text { how: "zlib", text: text.clone() }
+    let raw = packed(std.compress.deflate.deflate(bytes.view_of()))
+    assert raw.unpacked() == .NotCompressed
+    for name in ["Content-Encoding", "ContentEncoding", "content-encoding"] {
+        raw.props = [MessageProp { key: name.clone(), value: "Deflate" }]
+        assert raw.unpacked() == .Text { how: "deflate", text: text.clone() }
+    }
+}
+
+test "a body is unpacked up to the limit and no further" {
+    let big: Vec<u8> = Vec.filled(UNPACK_LIMIT, 97u8)
+    assert packed(std.compress.gzip.compress(big.view_of())).unpacked() is .Text { .. }
+    big.push(97u8)
+    let gzip = packed(std.compress.gzip.compress(big.view_of()))
+    assert gzip.body.len() < 5000 && gzip.unpacked() == .TooLarge { how: "gzip" }
+    assert packed(std.compress.deflate.deflate_zlib(big.view_of())).unpacked() == .TooLarge { how: "zlib" }
+}
+
+test "what is damaged or holds no text says so" {
+    let whole = std.compress.gzip.compress(bytes_of("some text that is long enough").view_of())
+    for cut in [3u64, 12, whole.len() - 1] {
+        let part: Vec<u8> = []
+        for i in 0..cut { part.push(whole[i]) }
+        assert packed(part).unpacked() == .Damaged { how: "gzip" }
+    }
+    let wrong = whole.clone()
+    wrong[whole.len() - 6] = wrong[whole.len() - 6] ^ 1
+    assert packed(wrong).unpacked() == .Damaged { how: "gzip" }
+    let binary: Vec<u8> = [0u8, 255u8, 1u8]
+    let m = packed(std.compress.gzip.compress(binary.view_of()))
+    assert m.unpacked() == .NotText { how: "gzip" } && m.shown_note(m.unpacked(), true).contains("does not hold text")
+}
+
+test "other bodies are left alone" {
+    let none: Vec<u8> = []
+    for bytes in [none, [0x1Fu8], [0x1Fu8, 0x8Bu8], [0x78u8, 0x9Cu8, 1u8, 2u8, 3u8, 4u8, 5u8], [255u8, 254u8]] {
+        let m = packed(bytes)
+        assert m.unpacked() == .NotCompressed && m.shown_note(.NotCompressed, true) == m.body_note()
+    }
+    assert ServiceBusMessage { sequence_number: 1, body: "H4sI" }.unpacked() == .NotCompressed
+    assert ServiceBusMessage { sequence_number: 1, body: "not base64!", body_format: .Binary }.unpacked() == .NotCompressed
+}

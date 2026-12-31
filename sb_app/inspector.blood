@@ -39,6 +39,7 @@ fn draw_inspector(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
             }
         }
         if m.deferred { v.text_box("aside_note", set_aside_text(m), .Fill, .Hug, muted_st) }
+        let found: sb_core.Unpacked = if tab == .Properties { .NotCompressed } else { m.unpacked() }
         v.row("insp_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             v.row("tabs", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: segments_style(mut v) }) { mut v =>
                 if s.sub_queue.is_dlq() { v.button_styled("tab_failure", "Failure", segment_style(mut v, tab == .Failure), .SetInspectorTab { tab: .Failure }) }
@@ -46,15 +47,15 @@ fn draw_inspector(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
                 v.button_styled("tab_props", "Properties", segment_style(mut v, tab == .Properties), .SetInspectorTab { tab: .Properties })
             }
             v.spacer("it_sp", .Fill, .Hug)
-            if tab != .Properties { v.button_styled("btn_pretty", if s.pretty_json { "Show raw" } else { "Format JSON" }, quiet_button_style(mut v, true), .TogglePrettyJson) }
+            if tab != .Properties { v.button_styled("btn_pretty", if s.pretty_json { "Show raw" } else if found is .Text { .. } { "Unpack" } else { "Format JSON" }, quiet_button_style(mut v, true), .TogglePrettyJson) }
         }
         v.scroll("insp_scroll", ui.Box { w: .Fill, h: .Fill, gap: if tab == .Properties { 0.0 } else { 10.0 } }) { mut v =>
             match tab {
                 .Failure => {
                     draw_failure(m, mut v)
-                    draw_message_body(s, m, mut v)
+                    draw_message_body(s, m, found, mut v)
                 }
-                .Body => draw_message_body(s, m, mut v)
+                .Body => draw_message_body(s, m, found, mut v)
                 .Properties => draw_properties(m, mut v)
             }
         }
@@ -101,12 +102,15 @@ priv fn draw_failure(m: sb_core.ServiceBusMessage, mut v: ui.View<Msg>) needs { 
     }
 }
 
-priv fn draw_message_body(s: AppState, m: sb_core.ServiceBusMessage, mut v: ui.View<Msg>) needs { Look } {
+priv fn draw_message_body(s: AppState, m: sb_core.ServiceBusMessage, found: sb_core.Unpacked, mut v: ui.View<Msg>) needs { Look } {
     let code_st = v.style(ui.Style { bg: .Some(col_code_bg()), border: .Some(col_border()), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(12.0) })
-    let note = m.body_note()
-    let shown = if s.pretty_json && m.body_format == .Text { sb_core.pretty_json_or_raw(m.body) } else { m.body.clone() }
+    let note = m.shown_note(found, s.pretty_json)
+    let shown = m.body.clone()
+    if s.pretty_json {
+        if found is .Text { text, .. } { shown = sb_core.pretty_json_or_raw(text) } else if m.body_format == .Text { shown = sb_core.pretty_json_or_raw(m.body) }
+    }
     v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-        if !note.is_empty() { v.text("body_note", note, text_style(mut v, col_text_muted(), font_regular(12.0))) }
+        if !note.is_empty() { v.text_box("body_note", note, .Fill, .Hug, text_style(mut v, col_text_muted(), font_regular(12.0))) }
         v.row("body_box", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start, style: code_st }) { mut v =>
             v.text_box("body_txt", shown, .Fill, .Hug, text_style(mut v, col_text(), font_mono(12.0)))
             if !shown.is_empty() { draw_copy(mut v, "copy_body", shown, "the body") }

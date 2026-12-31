@@ -1,0 +1,21 @@
+namespace sb_app
+
+test "a compressed body is shown unpacked, and copied as it is shown" {
+    let s = demo_window()
+    let body = "H4sIAAAAAAACE6tWykxRsjLUUcpLzE1VslI6vFKpFgDGHWUbFAAAAA=="
+    for m in mut s.messages {
+        if m.sequence_number != s.selected_seq { continue }
+        m.body = body.clone()
+        m.body_format = .Binary
+    }
+    let copy = inspector_id().child("insp_scroll").child("body").child("body_box").child("copy_body")
+    assert s.copied(copy) == sb_core.pretty_json_or_raw("{\"id\":1,\"name\":\"é\"}")
+    send_msg(mut s, .TogglePrettyJson)
+    assert s.copied(copy) == body
+    let .Some(m) = s.selected_message() else { assert false; return }
+    assert m.body == body && sb_core.messages_to_json([m]).contains(body)
+    send_msg(mut s, .TogglePrettyJson)
+    s.read_only = false
+    send_msg(mut s, .OpenEditResend)
+    assert s.edited_draft().keep_body
+}

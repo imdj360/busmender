@@ -98,6 +98,8 @@ Common reasons:
 | `TTLExpiredException` | Nobody received the message before it expired. |
 | Anything else | The receiver put the message aside itself. The text below the reason is from that program. |
 
+A body that was compressed with gzip, zlib or deflate is shown unpacked, up to 1 MB. **Show raw** shows the original bytes as Base64. Replaying and saving always use those. The search does not look inside compressed bodies.
+
 BusMender loads 50 messages at a time. Click **Load more** at the end of the list for the next ones. The numbers next to the reasons only count what is loaded.
 
 Looking at messages does not lock or remove them, so you can do this while other programs are working.

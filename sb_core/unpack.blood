@@ -1,0 +1,68 @@
+namespace sb_core
+
+/// Longest text that is unpacked: a small message can expand to gigabytes.
+pub const UNPACK_LIMIT: u64 = 1_000_000
+
+/// What a body holds when it is compressed. `how` names the compression.
+@derive(Eq)
+pub enum Unpacked {
+    NotCompressed
+    Text { how: str, text: str }
+    NotText { how: str }
+    TooLarge { how: str }
+    Damaged { how: str }
+}
+
+/// Unpacks the body to look at it. The message itself keeps its bytes.
+pub fn ServiceBusMessage.unpacked(m: ServiceBusMessage) -> Unpacked {
+    if m.body_format != .Binary { return .NotCompressed }
+    let encoded = std.bytes.of_str(m.body)
+    let bytes = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch { std.Malformed => return .NotCompressed }
+    if bytes.len() >= 3 && bytes[0] == 0x1F && bytes[1] == 0x8B && bytes[2] == 8 {
+        return match try std.compress.gzip.decompress(bytes.view_of(), UNPACK_LIMIT) {
+            .Ok(out) => readable("gzip", out)
+            .Err(.OutputTooLarge) => .TooLarge { how: "gzip" }
+            .Err(_) => .Damaged { how: "gzip" }
+        }
+    }
+    if has_zlib_header(bytes) {
+        match try std.compress.deflate.inflate_zlib(bytes.view_of(), .{ max_out: UNPACK_LIMIT }) {
+            .Ok(out) => return readable("zlib", out)
+            .Err(.OutputTooLarge) => return .TooLarge { how: "zlib" }
+            // Two bytes are easily there by chance.
+            .Err(_) => {}
+        }
+    }
+    if !says_deflate(m.props) { return .NotCompressed }
+    match try std.compress.deflate.inflate_raw(bytes.view_of(), UNPACK_LIMIT) {
+        .Ok(out) => readable("deflate", out)
+        .Err(.OutputTooLarge) => .TooLarge { how: "deflate" }
+        .Err(_) => .Damaged { how: "deflate" }
+    }
+}
+
+priv fn readable(how: str, bytes: Vec<u8>) -> Unpacked {
+    if state_text(bytes) is .Some(text) { return .Text { how: how.clone(), text: text.clone() } }
+    .NotText { how: how.clone() }
+}
+
+priv fn has_zlib_header(bytes: Vec<u8>) -> bool {
+    bytes.len() >= 6 && bytes[0] % 16 == 8 && bytes[0] / 16 <= 7 && (bytes[0].to_u64() * 256 + bytes[1].to_u64()) % 31 == 0
+}
+
+/// Raw deflate has nothing to recognise it by, so only the sender can tell.
+priv fn says_deflate(props: Vec<MessageProp>) -> bool {
+    props.any { p => std.text.eq_ignore_ascii_case(p.key.replace("-", ""), "contentencoding") && std.text.eq_ignore_ascii_case(p.value.trim(), "deflate") }
+}
+
+/// Says what the body is and how it is shown; empty for text.
+pub fn ServiceBusMessage.shown_note(m: ServiceBusMessage, found: Unpacked, unpack: bool) -> str {
+    let size = base64_size(m.body)
+    match found {
+        .NotCompressed => m.body_note()
+        .Text { how, text } => if unpack { "Compressed with $how: $size bytes, ${text.len()} unpacked. Replay and export keep it compressed." } else { "Compressed with $how, $size bytes, shown as Base64" }
+        .NotText { how } => "Compressed with $how, $size bytes, but it does not hold text. Shown as Base64"
+        .TooLarge { how } => "Compressed with $how, $size bytes, and larger than 1 MB when unpacked. Shown as Base64"
+        .Damaged { how } => "Looks compressed with $how, $size bytes, but is damaged. Shown as Base64"
+    }
+}

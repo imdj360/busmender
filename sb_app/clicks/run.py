@@ -14,6 +14,7 @@ cannot hide itself.
 import argparse
 import base64
 import glob
+import gzip
 import json
 import os
 import subprocess
@@ -35,6 +36,7 @@ TOOL, TOOL_LIKE, TOOL_FAILED, TOOL_FILE, TOOL_TOPIC = "clicks-tool", "clicks-too
 TOOL_SESSIONS = "clicks-tool-sessions"
 NEW, FULL, TOPIC, TOPIC2 = "clicks-new", "clicks-full", "clicks-topic", "clicks-topic2"
 BINARY = bytes(range(256))
+PACKED = gzip.compress(b'{"packed": true}')
 FAILED = ServiceBusSubQueue.DEAD_LETTER
 
 
@@ -72,6 +74,7 @@ class Azure:
             self.admin.create_subscription(SEED, name)
         text = [message(f"m{n}", n=n) for n in range(1, 121)]
         text[1] = ServiceBusMessage(BINARY, message_id="m2", content_type="application/octet-stream")
+        text[3] = ServiceBusMessage(PACKED, message_id="m4", content_type="application/json")
         self.send(self.client.get_queue_sender(READ), text)
         self.send(self.client.get_queue_sender(DEAD), [message(f"d{n}", n=n) for n in range(1, 48)])
         self.send(self.client.get_queue_sender(DEDUP), [message(f"u{n}", n=n) for n in range(1, 4)])
@@ -225,11 +228,12 @@ class Checks:
 
     def resent(self):
         m = {x.message_id: x for x in self.a.waiting(READ)}
-        self.a.check(len(m) == 123 and body(m["m1"]) == b'{"n": 1}', "the originals are still there", sorted(m))
+        self.a.check(len(m) == 124 and body(m["m1"]) == b'{"n": 1}', "the originals are still there", sorted(m))
         copy = m["m1-copy"]
         got = body(copy), copy.subject, copy.correlation_id, typed(copy)
         self.a.check(got == (b'{\n  "fixed": true\n}', "OrderFixed", "c1", {"amount": (int, 7), "checked": (bool, True)}), "the copy has the new body, subject and properties, lacks the removed one and keeps the rest", got)
         self.a.check(body(m["m2-copy"]) == BINARY, "the binary copy has the same bytes", body(m["m2-copy"]))
+        self.a.check(body(m["m4-copy"]) == PACKED, "the copy of a compressed message has the same bytes", body(m["m4-copy"]))
         got = m["m3-copy"].subject, props(m["m3-copy"]), m["m3"].subject
         self.a.check(got == (None, {"tenant": "acme", "amount": 3}, "OrderCreated"), "a copy without the subject keeps its properties, and the original keeps its subject", got)
 

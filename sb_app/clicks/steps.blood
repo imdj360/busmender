@@ -268,6 +268,13 @@ fn resend(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_sub_col/sm_sub", "")
     d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
     d.check(s.modal == .None && !s.status_is_error, "sends a copy without the subject", s)
+    d.press(mut s, "$PANE/msg_scroll/#3")
+    let unpacked = if s.selected_message() is .Some(m) { m.unpacked() } else { sb_core.Unpacked.NotCompressed }
+    d.check(unpacked == .Text { how: "gzip", text: "{\"packed\": true}" }, "a compressed body can be read", s)
+    d.press(mut s, "$INSPECTOR/insp_actions/btn_clone_send")
+    d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_ids/sm_mid_col/sm_mid", "m4-copy")
+    d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
+    d.check(s.modal == .None && !s.status_is_error, "sends a copy of a compressed message", s)
     ask("resent")
 }
 
