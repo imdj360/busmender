@@ -109,9 +109,11 @@ fn draw_compare_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
                 for i in 0..c.apart.len() {
                     let f = c.apart[i]
                     v.row_ix(5000 + i, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                        v.text_box("name", f.name, ui.Sizing.fixed(120.0), .Hug, muted_st)
-                        v.text_box("left", f.left, ui.Sizing.fixed(280.0), .Hug, muted_st)
-                        v.text_box("right", f.right, ui.Sizing.fixed(280.0), .Hug, muted_st)
+                        v.row("older", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                            v.text_box("name", f.name, ui.Sizing.fixed(120.0), .Hug, muted_st)
+                            v.text_box("left", f.left, .Fill, .Hug, muted_st)
+                        }
+                        v.text_box("right", f.right, .Fill, .Hug, muted_st)
                     }
                 }
             }

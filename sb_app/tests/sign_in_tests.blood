@@ -67,3 +67,12 @@ test "the sign-in help fits in the smallest window" {
     let .Some(copy) = scene.rect_of(sign_in_card().child("si_steps").index(1).child("copy")) else { assert false; return }
     assert copy.right() <= card.right()
 }
+
+test "someone whose account is not in the tenant is told to name the tenant, unless the command does" {
+    for (command, shown) in [("az login --scope https://servicebus.azure.net/.default", true), ("az login --tenant contoso.com", false)] {
+        let s = connecting()
+        s.needs_sign_in(.{ command: command.clone() })
+        let scene = demo_scene(s)
+        assert scene.rect_of(sign_in_card().child("si_tenant")).is_some() == shown
+    }
+}

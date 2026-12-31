@@ -59,6 +59,8 @@ export BUSMENDER_CONNECTION_STRING="<namespace>.servicebus.windows.net"
 ./target/busmender-app
 ```
 
+If Microsoft says that your account does not exist in the tenant, use `az login --tenant <your tenant ID>`.
+
 Your account needs the role "Azure Service Bus Data Owner" to list a namespace; being Owner of the subscription is not enough. With a smaller role, such as "Azure Service Bus Data Receiver", open one entity: `<namespace>.servicebus.windows.net/orders`. Tokens stay in memory, and saving the connection stores only the address.
 
 You can also paste a connection string or an address into the Connect dialog. Give it a name there to save it in the macOS Keychain and open it later with one click. Or pass it with `--connection-string`. Other users of the same computer can see command-line arguments, so prefer the variable.

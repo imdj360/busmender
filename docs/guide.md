@@ -365,7 +365,7 @@ It never writes down message bodies, the values of properties, or keys. The file
 
 **The list is empty, but the queue has messages.** Look at the other tab, **Waiting** or **Failed**. Also clear the search box: it stays filled in when you open another queue.
 
-**Signing in fails.** When you are not signed in, BusMender shows the command to run. Copy it, run it in Terminal, and click **Try Again**. If that does not help, check the role with your administrator: it has to be **Azure Service Bus Data Owner**, and it can take a few minutes before a new role works.
+**Signing in fails.** When you are not signed in, BusMender shows the command to run. Copy it, run it in Terminal, and click **Try Again**. If Microsoft says that your account does not exist in the tenant, which happens with personal accounts such as outlook.com, name your tenant: `az login --tenant <your tenant ID>`. The Azure portal shows the ID under **Microsoft Entra ID**. If you still cannot connect, check the role with your administrator: it has to be **Azure Service Bus Data Owner**, and it can take a few minutes before a new role works.
 
 **You may only read one queue.** Type its full address, such as `myns.servicebus.windows.net/orders`. That works with the smaller role **Azure Service Bus Data Receiver**.
 

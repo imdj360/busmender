@@ -33,12 +33,17 @@ int32_t sb_window_choose_file(uint8_t *out, size_t cap, uint32_t *out_len) {
     *out_len = 0;
     id panel = ((send_get)objc_msgSend)((id)objc_getClass("NSOpenPanel"), sel_registerName("openPanel"));
     if (panel) {
+        id app = ((send_get)objc_msgSend)((id)objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+        id window = ((send_get)objc_msgSend)(app, sel_registerName("keyWindow"));
         const void *json = CFSTR("json");
         CFArrayRef types = CFArrayCreate(NULL, &json, 1, &kCFTypeArrayCallBacks);
         ((send_act)objc_msgSend)(panel, sel_registerName("setAllowedFileTypes:"), (id)types);
         CFRelease(types);
+        long answer = ((long (*)(id, SEL))objc_msgSend)(panel, sel_registerName("runModal"));
+        /* macOS does not give the keyboard back to the window by itself. */
+        if (window) ((send_act)objc_msgSend)(window, sel_registerName("makeKeyAndOrderFront:"), NULL);
         /* 1 is NSModalResponseOK. */
-        if (((long (*)(id, SEL))objc_msgSend)(panel, sel_registerName("runModal")) == 1) {
+        if (answer == 1) {
             id url = ((send_get)objc_msgSend)(panel, sel_registerName("URL"));
             const char *path = url ? ((const char *(*)(id, SEL))objc_msgSend)(url, sel_registerName("fileSystemRepresentation")) : NULL;
             size_t n = path ? strlen(path) : 0;

@@ -62,6 +62,9 @@ fn draw_sign_in_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
                 }
             }
             if !s.sign_in.detail.is_empty() { v.text("si_detail", "The Azure CLI said: ${s.sign_in.detail}", note_st) }
+            if !s.sign_in.command.contains("--tenant") {
+                v.text("si_tenant", "If Microsoft says that your account does not exist in the tenant, add --tenant and your tenant ID to the command. The Azure portal shows that ID under Microsoft Entra ID.", note_st)
+            }
             v.text("si_other", "You can also connect with a connection string, which needs no sign-in.", note_st)
             v.row("si_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.spacer("si_sp", .Fill, .Hug)
