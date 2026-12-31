@@ -106,3 +106,10 @@ test "changes read as sentences" {
     c.detail = ""
     assert c.sentence() == "Sent 1 message to billing. Stopped early"
 }
+
+test "the log and the templates are where each system keeps such files" {
+    assert data_folder("/Users/me", "", true) == "/Users/me/Library/Application Support/BusMender"
+    assert data_folder("/home/me", "", false) == "/home/me/.local/share/busmender"
+    assert data_folder("/home/me", "/data", false) == "/data/busmender"
+    assert change_log_path("/f") == "/f/changes.jsonl" && templates_path("/f") == "/f/templates.json"
+}

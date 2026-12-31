@@ -21,12 +21,15 @@ pub struct Change {
     detail: str = ""
 }
 
-/// Where the app keeps its files.
-pub fn data_folder(home: str) -> str { "$home/Library/Application Support/BusMender" }
+/// Where BusMender keeps its files. `xdg_data` is what `XDG_DATA_HOME` says on Linux, if anything.
+pub fn data_folder(home: str, xdg_data: str, on_mac: bool) -> str {
+    if on_mac { return "$home/Library/Application Support/BusMender" }
+    if xdg_data.is_empty() { "$home/.local/share/busmender" } else { "$xdg_data/busmender" }
+}
 
-pub fn change_log_path(home: str) -> str { "${data_folder(home)}/changes.jsonl" }
+pub fn change_log_path(folder: str) -> str { "$folder/changes.jsonl" }
 
-pub fn templates_path(home: str) -> str { "${data_folder(home)}/templates.json" }
+pub fn templates_path(folder: str) -> str { "$folder/templates.json" }
 
 priv fn old_log_path(path: str) -> str {
     if path.ends_with(".jsonl") { "${path[0..path.len() - 6]}.old.jsonl" } else { "$path.old" }

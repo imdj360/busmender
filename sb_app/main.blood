@@ -68,7 +68,7 @@ pub fn main() -> u8 {
             return ui.app.run("BusMender — Azure Service Bus Explorer", 1280.0, 800.0, move state, draw_app, apply_msg)
         }
 
-        let settings_path = "${std.sys.Env.var("HOME") ?? "."}/Library/Application Support/BusMender/settings.json"
+        let settings_path = "${sb_core.data_folder(std.sys.Env.var("HOME") ?? ".", "", true)}/settings.json"
         let remembered = load_settings(settings_path)
         if state.config.mode == .Demo { state.restore(remembered) } else { state.restore_look(remembered) }
         if light { state.light = true }
@@ -87,7 +87,7 @@ pub fn main() -> u8 {
             let home = std.sys.Env.var("HOME") ?? "."
             run_window(mut state, home, "$home/Downloads", settings_path, jobs, results, vault_jobs, vault_results)
             state.save_settings(settings_path)
-            let log_path = sb_core.change_log_path(home)
+            let log_path = sb_core.change_log_path(sb_core.data_folder(home, "", true))
             // Stopping a replay between the copy and the removal would leave a duplicate.
             while state.write_running {
                 let result = results.recv() catch { std.sync.ChannelClosed => break }
@@ -184,8 +184,8 @@ priv fn run_window(
                 r.restore_slot(ix, move slot)
             }
         }
-        let templated = state.pump_templates(sb_core.templates_path(home))
-        let logged = state.pump_changes(sb_core.change_log_path(home))
+        let templated = state.pump_templates(sb_core.templates_path(sb_core.data_folder(home, "", true)))
+        let logged = state.pump_changes(sb_core.change_log_path(sb_core.data_folder(home, "", true)))
         if watched || worked || templated || logged || saved || imported || connections { r.invalidate(.Main) }
         let idle = if state.is_working() || state.vault_running { LIVE_POLL_MS } else if state.has_unsaved_settings() { SETTINGS_POLL_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS }
         r.set_idle_wait_ms(state.idle_wait_ms(std.time.wall_ns(), idle))

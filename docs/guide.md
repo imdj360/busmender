@@ -348,7 +348,7 @@ Names such as `amount` are properties of the message, not fields in its body. `s
 
 BusMender writes down every change it makes to a namespace: what was done, where, how many messages, and how it ended. That includes changes from the command line and from AI assistants. Only a command that you interrupt with Ctrl-C is missing, although a part of it was done. Click **···** and then **Log of Changes…**.
 
-It never writes down message bodies, the values of properties, or keys. The file is `~/Library/Application Support/BusMender/changes.jsonl`, and only you can read it.
+It never writes down message bodies, the values of properties, or keys. The file is `~/Library/Application Support/BusMender/changes.jsonl`, or `~/.local/share/busmender/changes.jsonl` on Linux, and only you can read it.
 
 ## Keyboard shortcuts
 

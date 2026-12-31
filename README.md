@@ -16,7 +16,7 @@ If you need a Service Bus tool for daily work, good ones already exist: [Service
 
 Get version 0.5.0 from the [release page](https://github.com/imdj360/busmender/releases/tag/v0.5.0), which also lists the checksums:
 
-- **Mac** (Apple Silicon, macOS 15 or later): [BusMender-0.5.0-macos-arm64.zip](https://github.com/imdj360/busmender/releases/download/v0.5.0/BusMender-0.5.0-macos-arm64.zip), about 6 MB. Unzip it and move BusMender to Applications. The command line is inside, at `BusMender.app/Contents/MacOS/busmender`.
+- **Mac** (Apple Silicon, macOS 15 or later): [BusMender-0.5.0-macos-arm64.zip](https://github.com/imdj360/busmender/releases/download/v0.5.0/BusMender-0.5.0-macos-arm64.zip), about 7 MB. Unzip it and move BusMender to Applications. The command line is inside, at `BusMender.app/Contents/MacOS/busmender`.
 - **Linux** (Debian 12, Ubuntu 24.04, Fedora 41, openSUSE Leap 15.6 or newer): the `busmender` command line for [Intel and AMD](https://github.com/imdj360/busmender/releases/download/v0.5.0/busmender-0.5.0-linux-amd64.tar.gz) or [ARM](https://github.com/imdj360/busmender/releases/download/v0.5.0/busmender-0.5.0-linux-arm64.tar.gz). Unpack it and run `./busmender/busmender list --demo`. It needs the `ca-certificates` package to connect to Azure. There is no window yet, and connections cannot be saved.
 
 The scripts in [packaging](packaging) build these files.

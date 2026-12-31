@@ -144,8 +144,8 @@ pub fn main() -> u8 {
             let call = parse_args(std.os.args())?
             let out = match call.command {
                 .Help => Output { text: HELP }
-                .Templates => templates_output(sb_core.load_templates(sb_core.templates_path(home()))?, call.json)
-                .Log { max } => log_output(sb_core.read_changes(sb_core.change_log_path(home()), max.to_u64()), call.json)
+                .Templates => templates_output(sb_core.load_templates(sb_core.templates_path(our_folder()))?, call.json)
+                .Log { max } => log_output(sb_core.read_changes(sb_core.change_log_path(our_folder()), max.to_u64()), call.json)
                 .Saved => provide { sb_vault.Keychain(sb_vault.KEYCHAIN_SERVICE) } { saved_names(call.json)? }
                 _ => {
                     let cfg = match call.source {
@@ -165,7 +165,7 @@ pub fn main() -> u8 {
                     }
                     let read = Invocation { command: with_entity(call.command, cfg.entity_path)?, json: call.json }
                     let log = ChangeLog {
-                        path: if cfg.mode == .Demo { "" } else { sb_core.change_log_path(home()) }
+                        path: if cfg.mode == .Demo { "" } else { sb_core.change_log_path(our_folder()) }
                         from: "command line"
                         r#namespace: cfg.endpoint_host.clone()
                     }
@@ -220,7 +220,7 @@ pub fn main() -> u8 {
                             asked = .Send { entity: entity.clone(), draft: sent, at: at.clone() }
                         }
                         if !call.template.is_empty() {
-                            let templates = sb_core.load_templates(sb_core.templates_path(home()))?
+                            let templates = sb_core.load_templates(sb_core.templates_path(our_folder()))?
                             let random = std.sys.Random.bytes(16) catch { _ => fail UsageError { detail: "could not make random numbers" } }
                             let typed = Invocation { command: asked.clone(), source: call.source.clone(), template: call.template.clone(), typed: call.typed.clone() }
                             asked = from_template(typed, templates, random, std.time.wall_ns() / 1_000_000_000)?.command.clone()
@@ -304,7 +304,10 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "." }
+priv fn our_folder() -> str needs { std.sys.Env, std.sys.Fs } {
+    let on_mac: Option<bool> = try std.sys.Fs.exists("/System/Library/CoreServices")
+    sb_core.data_folder(std.sys.Env.var("HOME") ?? ".", std.sys.Env.var("XDG_DATA_HOME") ?? "", on_mac ?? false)
+}
 
 priv fn warn_if(warning: str) needs { std.sys.Stdio } {
     if !warning.is_empty() { std.sys.Stdio.eprintln(warning) }
