@@ -215,19 +215,19 @@ The others also do things that BusMender does not. Dispatched is in the app stor
 
 ## How fast it is
 
-The command line against Dispatched 0.1.0, on the same queue in a real Azure namespace (Standard tier), from a Mac at home on 31 December 2026. Each number is the median of 6 to 24 runs:
+The command line of BusMender 0.5.0 against Dispatched 0.1.0, on the same queue in a real Azure namespace (Standard tier), from a Mac at home on 31 December 2026. Each number is the median of 6 runs for deleting and replaying, 12 for reading, counting and listing, and 39 for starting:
 
 | | BusMender | Dispatched |
 |---|---|---|
-| Read 50 dead letters | **0.36 s** | 1.19 s |
-| Read 500 dead letters | **0.61 s** | 1.43 s |
-| Count 500 dead letters by reason | **0.62 s** | 1.48 s |
-| Delete 100 dead letters | **0.83 s** | 1.73 s |
-| Replay 100 dead letters | **14.4 s** | 19.5 s |
-| List queues and topics | 1.14 s | 1.08 s |
-| Start | 0.006 s | 0.006 s |
+| Read 50 dead letters | **0.40 s** | 1.24 s |
+| Read 500 dead letters | **0.62 s** | 1.35 s |
+| Count 500 dead letters by reason | **0.59 s** | 1.51 s |
+| Delete 100 dead letters | **0.92 s** | 1.90 s |
+| Replay 100 dead letters | **17.0 s** | 23.8 s |
+| List queues and topics | 1.15 s | **1.02 s** |
+| Start | 0.005 s | 0.006 s |
 
-Listing and starting take about the same time. Your numbers depend on your network and the distance to Azure. [bench/compare.py](bench/compare.py) repeats all of these except starting, and counts the messages after every deletion and replay.
+Dispatched lists a little faster, and starting takes about the same time. Your numbers depend on your network and the distance to Azure. [bench/compare.py](bench/compare.py) repeats all of these except starting, and counts the messages after every deletion and replay.
 
 ## What Blood made easier
 
