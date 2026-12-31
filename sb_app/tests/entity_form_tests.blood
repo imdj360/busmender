@@ -147,3 +147,19 @@ test "demo mode creates and edits entities" {
     send_msg(mut s, .EditEntity { path: "invoices" })
     assert s.entity_form.ttl == "14d"
 }
+
+test "a new queue opens on its waiting messages, as none can have failed yet" {
+    for demo in [false, true] {
+        let s = if demo { demo_window() } else { live_state(1u16, "orders") }
+        s.read_only = false
+        s.sub_queue = .DeadLetter
+        send_msg(mut s, .NewEntity)
+        send_msg(mut s, .SetEntityField { field: .Name, text: "fresh" })
+        send_msg(mut s, .SubmitEntity)
+        if !demo {
+            let change = s.take_change()
+            s.apply_live_result(.Manage { change, error: "" })
+        }
+        assert s.selected_entity == "fresh" && s.sub_queue == .Active
+    }
+}

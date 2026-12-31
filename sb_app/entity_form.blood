@@ -281,6 +281,7 @@ priv fn AppState.finish_change(mut s: AppState, c: sb_client.EntityChange, error
         .Create { kind, .. } => {
             if s.finish_form("Could not create ${c.path}", "Created ${c.path}", error) && kind != .Topic && c.config == s.config {
                 s.selected_entity = c.path.clone()
+                s.sub_queue = .Active
                 s.leave_view()
             }
         }
