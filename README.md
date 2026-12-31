@@ -1,12 +1,14 @@
 # BusMender
 
-Find out why your Service Bus messages failed, and replay them safely. BusMender is a native Mac app, a command line and an MCP server for AI assistants, built from scratch in [Blood](https://github.com/anomalyco/blood) with a small C layer for AMQP.
+BusMender is a test of [Blood](https://blood-lang.org), a pre-alpha programming language: what is it like to build a real desktop app in it? The result is an Azure Service Bus explorer with a native Mac app, a command line, and an MCP server for AI assistants.
 
 ![BusMender showing a dead-lettered order and the reason it failed](docs/screenshot.png)
 
-It lists queues, topics and subscriptions, shows the messages in them, and can put a dead letter back on its queue. It draws its own window with Blood's `ui` package and speaks AMQP through a small C layer over [Qpid Proton](https://qpid.apache.org/proton/).
+It shows the messages in your queues, topics and subscriptions, tells you why some failed, and sends them again. It draws its own window with Blood's `ui` package and speaks AMQP through a small C layer over [Qpid Proton](https://qpid.apache.org/proton/).
 
-This is a showcase: a real tool, built to find out what a desktop app in a pre-alpha language is like. If you need a more complete tool, look at [Service Bus Explorer](https://github.com/paolosalvatori/ServiceBusExplorer), the established choice on Windows, or [Dispatched](https://github.com/Horizon-Tech-doo/dispatched), which runs on macOS, Windows and Linux. Dispatched is a public preview, and its authors say it is not ready for production use yet.
+If you are here for the language, read [what Blood made easier](#what-blood-made-easier) and [what it made harder](#what-blood-made-harder).
+
+If you need a Service Bus tool for daily work, good ones already exist: [Service Bus Explorer](https://github.com/paolosalvatori/ServiceBusExplorer), the established choice on Windows, and [Dispatched](https://github.com/Horizon-Tech-doo/dispatched), which runs on macOS, Windows and Linux. Dispatched is a public preview, and its authors say it is not ready for production use yet.
 
 **New here?** [Using BusMender](docs/guide.md) starts with a five-minute tour on sample data.
 
