@@ -20,7 +20,7 @@ RUN CC=clang CXX=clang++ cmake -S qpid-proton-0.41.1 -B build -DCMAKE_BUILD_TYPE
         -DENABLE_LINKTIME_OPTIMIZATION=OFF -DPROACTOR=none -DSASL_IMPL=none -DSSL_IMPL=openssl \
         -DOPENSSL_ROOT_DIR=/work/deps -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--exclude-libs,ALL \
     && cmake --build build -j"$(nproc)" && cmake --install build && ldconfig
-RUN curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+RUN curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.29
 ENV PATH=/root/.blood/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 FROM deps AS build

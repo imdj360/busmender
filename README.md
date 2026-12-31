@@ -36,10 +36,10 @@ The Mac app is not signed with an Apple Developer account, so macOS blocks it th
 
 ## Build it
 
-You need an Apple Silicon Mac, Blood v0.0.28 and Qpid Proton:
+You need an Apple Silicon Mac, Blood v0.0.29 and Qpid Proton:
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.29
 export PATH="$HOME/.blood/bin:$PATH"
 brew install qpid-proton
 
