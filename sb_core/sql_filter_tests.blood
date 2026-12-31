@@ -45,7 +45,7 @@ test "comparisons with text, numbers and true or false" {
             ("region = 'eu'", "yes"), ("region = 'EU'", "no"), ("REGION = 'eu'", "yes"), ("region <> 'us'", "yes"), ("region != 'eu'", "no"),
             ("amount > 100", "yes"), ("amount >= 150", "yes"), ("amount < 150", "no"), ("amount <= 149.5", "no"), ("amount = 150.0", "yes"),
             ("amount = 1.5E2", "yes"), ("rate * 2 = 5", "yes"), ("express = TRUE", "yes"), ("express = false", "no"),
-            ("region > 'dz'", "yes"), ("code = '5'", "yes"), ("user.region = 'eu'", "yes"), ("USER.region = 'eu'", "yes"),
+            ("region > 'dz'", "no"), ("code = '5'", "yes"), ("user.region = 'eu'", "yes"), ("USER.region = 'eu'", "yes"),
             ("[Two Words] = 'it''s'", "yes"), ("\"Two Words\" = 'it''s'", "yes"), ("user.[region] = 'eu'", "yes"), ("1=1", "yes"), ("1 = 0", "no"),
         ])
 }
@@ -192,4 +192,12 @@ test "a refused filter says why and where" {
     let e = try RuleFilter.Sql { expression: "a = newid()" }.ready()
     let .Err(error) = e else { assert false; return }
     assert error_text(error) == "This filter cannot be tried here: BusMender cannot try the function newid() (column 5)."
+}
+
+test "text has no order in a filter, as in Azure" {
+    let msg = ServiceBusMessage { sequence_number: 1, props: [MessageProp { key: "region", value: "eu" }] }
+    for sql in ["region > 'a'", "region < 'z'", "region >= 'eu'", "region <= 'eu'", "NOT (region > 'a')"] {
+        assert parse_sql_filter(sql)?.test(msg) == .DoesNot
+    }
+    assert parse_sql_filter("region = 'eu' AND region <> 'us'")?.test(msg) == .Matches
 }

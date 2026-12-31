@@ -6,9 +6,12 @@ fn after(secs: i64) -> i64 { WATCH_T0 + secs * 1_000_000_000 }
 
 fn watch_button() -> ui.Id { ui.Id.root().child("root").child("app_root").child("main_body").child("queue_area").child("queue_bar").child("btn_watch") }
 
-/// `orders` with one failed message, watched since `WATCH_T0`.
-fn watched() -> AppState {
+/// `orders` with one waiting message, watched since `WATCH_T0`.
+fn watched() -> AppState { watched_tab(.Active) }
+
+fn watched_tab(sub_queue: sb_core.SubQueue) -> AppState {
     let s = live_state(1u16, "orders")
+    s.sub_queue = sub_queue
     send_msg(mut s, .Watch { act: .Toggle })
     let _ = s.pump_watch(WATCH_T0)
     s
@@ -51,7 +54,7 @@ test "watching peeks for newer messages every 5 seconds and keeps the ones liste
     assert s.is_watching() && s.status_text == "Watching orders. Messages that are taken stay listed until you refresh."
     assert s.watch_is_idle(4)
     let read = s.due_read(5)
-    assert read.watch && read.from_seq == 2 && read.entity == "orders" && read.sub_queue == .DeadLetter
+    assert read.watch && read.from_seq == 2 && read.entity == "orders" && read.sub_queue == .Active
     assert read.recount == ["orders"] && !read.list_entities
     assert !s.is_loading()
     s.answer_watch(read, 2, 4)
@@ -107,7 +110,7 @@ test "the watch stops when another queue, tab or namespace is opened" {
         let s = watched()
         match leave {
             0 => send_msg(mut s, .SelectEntity { path: "dedup" })
-            1 => send_msg(mut s, .SelectSubQueue { sq: .Active })
+            1 => send_msg(mut s, .SelectSubQueue { sq: .DeadLetter })
             _ => send_msg(mut s, .ConnectDemo)
         }
         assert !s.is_watching()
@@ -244,4 +247,39 @@ test "Watch stands next to Refresh and fits at the smallest window" {
     let .Some(refresh) = on.rect_of(bar.child("btn_refresh")) else { assert false; return }
     let .Some(watch) = on.rect_of(watch_button()) else { assert false; return }
     assert dots.right() <= row.right() && dots.w >= more.w - 0.5 && watch.x < refresh.x
+}
+
+fn numbered_messages(seqs: Vec<u64>) -> Vec<sb_core.ServiceBusMessage> {
+    let out: Vec<sb_core.ServiceBusMessage> = []
+    for seq in seqs { out.push(sb_core.ServiceBusMessage { sequence_number: seq, message_id: "msg-$seq" }) }
+    out
+}
+
+test "a failed message keeps its old number, so those tabs are read from the start" {
+    let s = watched_tab(.DeadLetter)
+    s.messages = numbered_messages([4, 9])
+    s.has_more = false
+    let read = s.due_read(5)
+    assert read.from_seq == 0 && read.wanted == 52
+    s.answer_watch(read, 7, 12)
+    assert seqs(s) == [4, 7, 8, 9, 10, 11]
+    assert s.is_new(7) && s.is_new(8) && s.is_new(10) && !s.is_new(9)
+}
+
+test "messages that were there but not loaded are not called new" {
+    let failed = watched_tab(.DeadLetter)
+    failed.messages = numbered_messages([4, 9])
+    failed.has_more = true
+    failed.answer_watch(failed.due_read(5), 8, 12)
+    assert seqs(failed) == [4, 8, 9, 10, 11] && failed.is_new(8) && !failed.is_new(10)
+
+    let waiting = watched()
+    waiting.has_more = true
+    waiting.answer_watch(waiting.due_read(5), 2, 52)
+    assert seqs(waiting).len() == 51 && !waiting.is_new(30)
+    assert waiting.watch_is_idle(6)
+    waiting.answer_watch(waiting.due_read(11), 52, 54)
+    assert !waiting.is_new(53) && waiting.watch_is_idle(12)
+    waiting.answer_watch(waiting.due_read(17), 54, 55)
+    assert waiting.is_new(54)
 }

@@ -148,9 +148,18 @@ priv fn AppState.after_loaded(s: AppState) -> u64 {
     if s.messages.is_empty() { 0 } else { s.messages[s.messages.len() - 1].sequence_number + 1 }
 }
 
+/// Where the watch reads from. A message keeps its number when it fails, so among the failed ones a
+/// new one can be anywhere.
+priv fn AppState.watch_from(s: AppState) -> u64 { if s.sub_queue.is_dlq() { 0 } else { s.after_loaded() } }
+
+priv fn AppState.watch_wanted(s: AppState) -> u32 {
+    if !s.sub_queue.is_dlq() { return sb_client.PEEK_LIMIT }
+    std.num.min(s.messages.len() + sb_client.PEEK_LIMIT.to_u64(), WATCH_MAX_MESSAGES).to_u32()
+}
+
 priv fn AppState.watch_demo(mut s: AppState) {
     s.reload_demo_entities()
-    let found = s.mem_store.peek(s.selected_entity, s.sub_queue, s.after_loaded(), sb_client.PEEK_LIMIT) catch {
+    let found = s.mem_store.peek(s.selected_entity, s.sub_queue, s.watch_from(), s.watch_wanted()) catch {
         e => {
             s.watch_failed("Could not peek ${s.selected_entity}: ${sb_core.error_text(e)}")
             return
@@ -178,7 +187,8 @@ fn AppState.take_watch_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         keep_status: true
         // Only Azure has counts to ask for.
         recount: if s.config.mode == .AzureCloud { [s.selected_entity.clone()] } else { [] }
-        from_seq: s.after_loaded()
+        from_seq: s.watch_from()
+        wanted: s.watch_wanted()
         watch: true
     } })
 }
@@ -197,8 +207,8 @@ fn AppState.apply_watch_read(mut s: AppState, r: sb_client.ReadResult) {
         s.watch.failures = 0
         s.watch_says(s.watch_note(), false)
     }
-    s.has_more = r.messages.len() >= r.request.wanted.to_u64()
     s.add_found(r.messages)
+    s.has_more = r.messages.len() >= r.request.wanted.to_u64()
 }
 
 priv fn AppState.watch_failed(mut s: AppState, error: str) {
@@ -223,12 +233,40 @@ fn AppState.append_newer(mut s: AppState, found: Vec<sb_core.ServiceBusMessage>)
     added
 }
 
+/// Lists what is not listed yet. With more messages in the queue than were loaded, those after the
+/// last one are not new.
 priv fn AppState.add_found(mut s: AppState, found: Vec<sb_core.ServiceBusMessage>) {
-    let added = s.append_newer(found)
-    if added.is_empty() { return }
-    for seq in added { s.watch.marks.push(NewMark { seq }) }
+    let end = s.after_loaded()
+    let listed: Set<u64> = Set.new<u64>()
+    for m in s.messages { let _ = listed.insert(m.sequence_number) }
+    let late: Vec<sb_core.ServiceBusMessage> = []
+    let marks: Vec<NewMark> = []
+    for m in found {
+        let seq = m.sequence_number
+        if listed.contains(seq) { continue }
+        if seq < end || !s.has_more { marks.push(NewMark { seq }) }
+        if seq < end { late.push(m.clone()) } else { s.messages.push(m.clone()) }
+    }
+    if late.is_empty() && s.after_loaded() == end { return }
+    s.insert_late(late)
+    for n in marks { s.watch.marks.push(n) }
     s.drop_oldest()
     s.ensure_selection_valid()
+}
+
+/// Puts messages where their numbers belong. Both lists are in order.
+priv fn AppState.insert_late(mut s: AppState, late: Vec<sb_core.ServiceBusMessage>) {
+    if late.is_empty() { return }
+    let merged: Vec<sb_core.ServiceBusMessage> = []
+    let next: u64 = 0
+    for m in s.messages {
+        while next < late.len() && late[next].sequence_number < m.sequence_number {
+            merged.push(late[next].clone())
+            next += 1
+        }
+        merged.push(m.clone())
+    }
+    s.messages = merged
 }
 
 priv fn AppState.drop_oldest(mut s: AppState) {

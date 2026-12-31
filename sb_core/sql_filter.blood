@@ -556,11 +556,9 @@ priv fn compare_values(how: SqlComparison, a: SqlValue, b: SqlValue) -> SqlValue
     let order: i64 = 0
     match (a, b) {
         (.Text { text: x }, .Text { text: y }) => {
-            order = match x.cmp(y) {
-                .Less => -1
-                .Equal => 0
-                .Greater => 1
-            }
+            // Azure accepts `region > 'a'`, and never delivers a message for it.
+            if how != .Equal && how != .NotEqual { return .Unknown }
+            order = if x == y { 0 } else { 1 }
         }
         (.Truth { value: x }, .Truth { value: y }) => {
             if how != .Equal && how != .NotEqual { return .Unknown }
