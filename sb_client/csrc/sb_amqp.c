@@ -680,6 +680,23 @@ static int64_t sb_response_status(pn_message_t *resp) {
     return status;
 }
 
+// `$cbs` and `$management` spell the keys differently. Without the entry, `out` stays as it is.
+static void sb_response_text(pn_message_t *resp, const char *name, const char *other_name, char *out, size_t cap) {
+    pn_data_t *p = pn_message_properties(resp);
+    pn_data_rewind(p);
+    if (!pn_data_next(p) || pn_data_type(p) != PN_MAP) return;
+    pn_bytes_t key;
+    pn_data_enter(p);
+    while (sb_next_map_entry(p, &key)) {
+        if (!sb_bytes_eq(key, name) && !sb_bytes_eq(key, other_name)) continue;
+        pn_type_t type = pn_data_type(p);
+        if (type != PN_STRING && type != PN_SYMBOL) continue;
+        pn_bytes_t text = type == PN_STRING ? pn_data_get_string(p) : pn_data_get_symbol(p);
+        if (text.size > 0) snprintf(out, cap, "%.*s", (int)text.size, text.start);
+    }
+    pn_data_exit(p);
+}
+
 // Operations run on several threads, so the process ID alone does not tell replies apart.
 static void sb_reply_address(char *out, size_t cap, const char *kind) {
     static atomic_uint_fast64_t next = 1;
@@ -1712,6 +1729,7 @@ static int sb_peek_pages(
                     snprintf(ctx->err, sizeof(ctx->err), "too many requests right now; try again in a moment");
                 } else {
                     snprintf(ctx->err, sizeof(ctx->err), "peek management call returned status %lld", (long long)status);
+                    sb_response_text(resp, "statusDescription", "status-description", ctx->err, sizeof(ctx->err));
                 }
             }
             pn_message_free(resp);
@@ -1959,23 +1977,6 @@ int32_t sb_amqp_send(
 }
 
 // ── Scheduled messages ────────────────────────────────────────────────────────
-
-// `$cbs` and `$management` spell the keys differently. Without the entry, `out` stays as it is.
-static void sb_response_text(pn_message_t *resp, const char *name, const char *other_name, char *out, size_t cap) {
-    pn_data_t *p = pn_message_properties(resp);
-    pn_data_rewind(p);
-    if (!pn_data_next(p) || pn_data_type(p) != PN_MAP) return;
-    pn_bytes_t key;
-    pn_data_enter(p);
-    while (sb_next_map_entry(p, &key)) {
-        if (!sb_bytes_eq(key, name) && !sb_bytes_eq(key, other_name)) continue;
-        pn_type_t type = pn_data_type(p);
-        if (type != PN_STRING && type != PN_SYMBOL) continue;
-        pn_bytes_t text = type == PN_STRING ? pn_data_get_string(p) : pn_data_get_symbol(p);
-        if (text.size > 0) snprintf(out, cap, "%.*s", (int)text.size, text.start);
-    }
-    pn_data_exit(p);
-}
 
 // Sends one request to `$management` of `entity_path` and returns the answer when it is a success,
 // or NULL with ctx->err. *refused tells that the service said no, and *sent that it was asked. The

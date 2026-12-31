@@ -195,3 +195,15 @@ test "a slow sign-in leaves the peek its whole time" {
         assert amqp_peek(cfg, "orders", .DeadLetter, 0, 10, token, 1_000u32)?.len() == 2
     }
 }
+
+test "an entity that forwards its messages says why there is nothing to see" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 1, forwards: true })
+        defer b.stop()
+        let refused = match try peek_all(b, .Active) {
+            .Err(e) => sb_core.error_text(e)
+            .Ok(_) => ""
+        }
+        assert refused.contains("forwards its messages") && !refused.contains("400") && !refused.contains("TrackingId")
+    }
+}

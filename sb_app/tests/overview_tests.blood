@@ -79,9 +79,9 @@ test "the settings for the emulator are saved, with what differs beside them" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/home/Downloads")?
         assert s.save_overview("/home/Downloads") && !s.status_is_error
-        assert s.status_text.starts_with("Saved the emulator settings of dev as /home/Downloads/emulator-dev-")
-        let parts = s.status_text.replace("Saved the emulator settings of dev as ", "").split(". What differs from Azure is in ")
-        assert std.sys.Fs.read_text(parts[0])?.contains("sbemulatorns") && std.sys.Fs.read_text(parts[1])?.contains("1 hour instead of longer: orders")
+        assert s.status_text.starts_with("Saved emulator-dev-") && s.status_text.ends_with(".json in /home/Downloads. The notes beside it say what differs from Azure")
+        let name = s.status_text.replace("Saved ", "").split(".json")[0].clone()
+        assert std.sys.Fs.read_text("/home/Downloads/$name.json")?.contains("sbemulatorns") && std.sys.Fs.read_text("/home/Downloads/$name-notes.txt")?.contains("1 hour instead of longer: orders")
     }
 }
 

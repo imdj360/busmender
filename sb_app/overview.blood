@@ -111,5 +111,5 @@ priv fn save_emulator_config(r: OverviewReport, dir: str) -> str needs { std.sys
     if made.notes.is_empty() { return "Saved the emulator settings of ${r.end.name} as $path" }
     let notes = unused_path("${path[0..path.len() - 5]}-notes", "txt")?
     std.sys.Fs.write_atomic(notes, std.bytes.of_str("${std.text.join(made.notes, "\n")}\n").view_of())?
-    "Saved the emulator settings of ${r.end.name} as $path. ${if made.starts { "What differs from Azure is in $notes" } else { "The emulator will not start with it; $notes says why" }}"
+    "Saved ${path[(path.rfind("/") ?? 0) + 1..]} in $dir. ${if made.starts { "The notes beside it say what differs from Azure" } else { "The emulator will not start with it; the notes beside it say why" }}"
 }

@@ -280,7 +280,8 @@ pub fn amqp_peek(
         fail sb_core.SbError.Refused { detail: text }
     }
     if rc != 0 && rc != BUFFER_TOO_SMALL {
-        fail sb_core.SbError.Transport { detail: text }
+        if text.contains("auto-forwarding enabled") { fail sb_core.SbError.Unsupported { detail: "this queue or subscription forwards its messages, so there are none to look at here. Open the one that it forwards to" } }
+        fail sb_core.SbError.Transport { detail: without_tracking(text) }
     }
     decode_peek_json(text)?
 }

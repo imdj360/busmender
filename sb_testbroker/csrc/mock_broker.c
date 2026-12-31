@@ -43,7 +43,7 @@ enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 
        FLAG_SLOW_RELEASES = 512, FLAG_SHORT_PEEKS = 1024, FLAG_PAUSING = 2048, FLAG_SECOND_SCHEDULED = 4096,
        FLAG_REJECT_THIRD = 8192, FLAG_STALLING = 16384,
        FLAG_TRICKLED_RELEASES = 32768, FLAG_IDLE_LIMIT = 65536, FLAG_ODD_PROPS = 131072, FLAG_BUSY_CANCELS = 262144,
-       FLAG_SESSIONS = 524288, FLAG_THIRD_DEFERRED = 1048576 };
+       FLAG_SESSIONS = 524288, FLAG_THIRD_DEFERRED = 1048576, FLAG_FORWARDS = 2097152 };
 enum { TRICKLE_MS = 100 };
 enum { STALL_AFTER = 100000, STALL_MS = 600 };
 enum { MAX_SCHEDULED = 64, FIRST_SCHEDULED_SEQ = 1001, TWICE_CANCELLED_SEQ = 777 };
@@ -878,7 +878,7 @@ static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
             put_status(c->b, c->mgmt_reply, "statusCode", "status-code", 503);
         } else {
             c->b->busy_answers = 0;
-            c->mgmt_reply = answer_peek(c->b, target, m);
+            c->mgmt_reply = c->b->flags & FLAG_FORWARDS ? refusal(400, "Cannot create a message receiver on an entity with auto-forwarding enabled. TrackingId:1, Timestamp:2") : answer_peek(c->b, target, m);
         }
     } else if (loses_connection(m)) {
         // The client sees the socket close with no verdict on this message.

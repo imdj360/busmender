@@ -62,6 +62,8 @@ pub struct BrokerOptions {
     sessions: bool = false
     /// Active message 3 was put aside by a receiver, and is only given out by its number.
     third_deferred: bool = false
+    /// Refuse every peek, as for an entity that forwards its messages.
+    forwards: bool = false
     /// Refuse every peek this many times as too busy before answering it.
     busy_peeks: u16 = 0
 }
@@ -94,6 +96,7 @@ pub fn Broker.start(o: BrokerOptions) -> Broker needs { MockBrokerNative } {
     if o.busy_cancels { flags += 262144 }
     if o.sessions { flags += 524288 }
     if o.third_deferred { flags += 1048576 }
+    if o.forwards { flags += 2097152 }
     flags += o.busy_peeks.to_u32() * 4194304
     let port: u16 = 0
     let handle = MockBrokerNative.start(o.dlq_messages, o.active_messages, o.body_size, o.sender_credit_delay_ms, flags, mut port)
