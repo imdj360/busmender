@@ -331,6 +331,9 @@ test "messages without the field stay, and the type follows the messages" {
     group_body(mut s, .Name { text: "n" })
     assert s.group.body.typed.kind == .Number && s.group.body.error.is_empty()
     send_msg(mut s, .ConfirmReplayGroup)
+    assert s.modal == .ReplayGroup && s.group.body.error == "Type the new value"
+    group_body(mut s, .Value { text: "x" })
+    send_msg(mut s, .ConfirmReplayGroup)
     assert s.modal == .ReplayGroup && s.group.body.error.contains("not a number")
     group_body(mut s, .Value { text: "7" })
     assert s.group_size() == 2 && s.group.body.plan.skipped == [3]
@@ -363,4 +366,18 @@ test "the sample data replays a group with a changed body" {
     let changed = false
     for b in s.mem_store.buckets { for m in b.active { if m.body.contains("\"USD\"") && m.body.contains("1299.00") { changed = true } } }
     assert changed
+}
+
+test "without a new value nothing is sent, so that no field is emptied by accident" {
+    let s = with_bodies("{\"s\":\"a\"}", "{\"s\":\"a\"}", "{\"s\":\"a\"}")
+    group_body(mut s, .Open)
+    group_body(mut s, .Name { text: "s" })
+    send_msg(mut s, .ConfirmReplayGroup)
+    assert s.modal == .ReplayGroup && s.group.body.error == "Type the new value" && s.take_live_job() is .None
+    let p = replayable_state("orders")
+    send_msg(mut p, .ReplayGroup { reason: "Common" })
+    group_prop(mut p, .Open)
+    group_prop(mut p, .Name { text: "tenant" })
+    send_msg(mut p, .ConfirmReplayGroup)
+    assert p.modal == .ReplayGroup && p.group.typed.error == "Type the new value" && p.take_live_job() is .None
 }

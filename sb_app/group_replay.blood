@@ -5,6 +5,7 @@ namespace sb_app
 const BATCH_SIZE: u64 = 50
 /// Messages that a trial replays before it waits for the user.
 const TRIAL_SIZE: u64 = 5
+const NO_VALUE: str = "Type the new value"
 /// Skipped messages named in the status bar.
 const MAX_NAMED: u64 = 5
 
@@ -262,6 +263,15 @@ fn GroupReplay.change_text(g: GroupReplay) -> str {
 /// Replays up to `pause_at` messages of the group in the dialog, and then waits when there are more.
 fn AppState.confirm_group(mut s: AppState, pause_at: u64) {
     let typed = s.group.typed
+    // An empty text could be meant, but wiping a value in a whole group by accident is worse.
+    if typed.open && !typed.remove && !typed.prop.name.trim().is_empty() && typed.prop.value.is_empty() {
+        s.group.typed.error = NO_VALUE
+        return
+    }
+    if s.group.body.open && !s.group.body.typed.name.trim().is_empty() && s.group.body.typed.value.is_empty() {
+        s.group.body.error = NO_VALUE
+        return
+    }
     if typed.open {
         s.group.change = typed.change() catch {
             e => {
