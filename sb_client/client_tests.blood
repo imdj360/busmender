@@ -184,3 +184,22 @@ test "the subscriptions part of a path may be in any case" {
         assert sb_core.send_target("events/subscriptions/billing") == "events"
     }
 }
+
+test "a topic that is deleted meanwhile does not spoil the list" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/$$Resources/Queues", 200, queue_feed(0, 1))
+        http.ClientStubCtrl.on_get("/$$Resources/Topics", 200, "<feed><entry><title>gone</title><content><TopicDescription/></content></entry><entry><title>kept</title><content><TopicDescription/></content></entry></feed>")
+        http.ClientStubCtrl.on_get("/gone/Subscriptions", 404, "")
+        http.ClientStubCtrl.on_get("/kept/Subscriptions", 200, "<feed></feed>")
+        let paths: Vec<str> = []
+        for e in list_cloud_entities(cloud_config(""), "key")? { paths.push(e.path.clone()) }
+        assert paths == ["q0", "kept"]
+    }
+}
+
+test "counts are only asked for a path that is safe in a URL" {
+    provide { http.Client.Stub(.empty()) } {
+        for bad in ["a/../b", "a?x=1", ""] { assert (try cloud_entity_counts(cloud_config(""), bad, "key")) is .Err(.Refused { .. }) }
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}

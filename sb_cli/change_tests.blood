@@ -335,3 +335,15 @@ test "a move that is refused says so and fails" {
         }
     }
 }
+
+test "a message for a subscription goes to its topic, now as well as later" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        provide { sb_core.MemRead(demo_store()), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            assert change("send order-events/Subscriptions/billing-sub --body x")?.text == "Sent 1 message to order-events."
+            b.wait_idle()
+            assert b.copied_message().contains("target=order-events\n")
+        }
+    }
+}

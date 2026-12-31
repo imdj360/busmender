@@ -58,7 +58,9 @@ priv fn run_trace(call: Invocation, id: str, max: u32, counts_known: bool) -> Ou
     let r = sb_core.trace_everywhere(id, max, counts_known)?
     let hits = r.hits.clone()
     let notes: Vec<str> = []
-    if hits.is_empty() { notes.push("No message has this ID. Messages that a receiver finished are gone.") }
+    if hits.is_empty() {
+        notes.push(if r.unread.is_empty() { "No message has this ID. Messages that a receiver finished are gone." } else { "No message with this ID was found, but not everything could be searched." })
+    }
     if call.trace_limit > 0 && hits.len() > call.trace_limit {
         notes.push("These are the oldest ${call.trace_limit} of ${hits.len()} messages.")
         hits = hits.slice(0, call.trace_limit)

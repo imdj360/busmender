@@ -108,6 +108,10 @@ int32_t sb_vault_load(const char *service, const char *account, uint8_t *out, si
     OSStatus status = SecItemCopyMatching(q, &data);
     CFRelease(q);
     if (status != errSecSuccess) return report(status, out, cap, len);
+    if (!data || CFGetTypeID(data) != CFDataGetTypeID()) {
+        if (data) CFRelease(data);
+        return report(errSecInternalError, out, cap, len);
+    }
     bool fits = put_bytes(out, cap, len, CFDataGetBytePtr(data), (size_t)CFDataGetLength(data));
     CFRelease(data);
     return fits ? 0 : report(errSecBufferTooSmall, out, cap, len);

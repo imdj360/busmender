@@ -183,3 +183,15 @@ test "peek reads an answer larger than the AMQP library buffers" {
         assert b.peeks() == 1
     }
 }
+
+test "a slow sign-in leaves the peek its whole time" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 2, require_tokens: true, sender_credit_delay_ms: 700 })
+        defer b.stop()
+        let cfg = broker_config(b)
+        cfg.shared_access_key_name = "Root"
+        cfg.shared_access_key = "secret"
+        let token = entity_sas(cfg, "orders", 4_000_000_000)
+        assert amqp_peek(cfg, "orders", .DeadLetter, 0, 10, token, 1_000u32)?.len() == 2
+    }
+}

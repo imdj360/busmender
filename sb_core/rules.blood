@@ -125,7 +125,7 @@ pub fn parse_rules(feed: str) -> Vec<SubscriptionRule> {
             "SqlFilter" | "TrueFilter" | "FalseFilter" => RuleFilter.Sql { expression: setting_value(inner, "SqlExpression") ?? "" }
             "CorrelationFilter" => {
                 let (conditions, problem) = parse_conditions(inner)
-                fixed = problem
+                if fixed.is_empty() { fixed = problem }
                 RuleFilter.Match { conditions }
             }
             _ => {

@@ -15,6 +15,7 @@ test "durations are shown and typed in plain words" {
     assert duration_iso("Never") is .Some("P10675199DT2H48M5.4775807S")
     // Shown as it is, as rounding would change it.
     assert duration_text("PT1.5S") == "PT1.5S"
+    assert duration_text("P1é") == "P1é"
     for bad in ["", "5", "m", "5 minutes", "-5m", "5m5m", "1s 1h", "1.5h", "PT5M<", "99999999999999999999d"] {
         assert duration_iso(bad) is .None
     }

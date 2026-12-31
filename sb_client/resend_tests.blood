@@ -62,7 +62,7 @@ test "resend reports a rejected copy" {
         let b = sb_testbroker.Broker.start(.{ active_messages: 1, reject_sends: true })
         defer b.stop()
         let res = try resend(b, 1, sb_core.MessageDraft { body: "x" })
-        assert "$res".contains("rejected by broker")
+        assert "$res".contains("The queue is full.")
     }
 }
 

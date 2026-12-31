@@ -204,5 +204,6 @@ test "trace says what it may have missed" {
     provide { LimitedRead(demo_store(), 0) } {
         let out = run_with(.Trace { id: "nope", max: 500 }, false, true)?
         assert out.failed && out.note.contains("Could not search orders (waiting)")
+        assert out.note.starts_with("No message with this ID was found, but not everything could be searched.")
     }
 }

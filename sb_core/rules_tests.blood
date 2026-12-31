@@ -21,6 +21,9 @@ test "a filter that would lose something when it is written again cannot be chan
     assert rules[4].filter.text().contains("NewFilter")
     let with_parameters = parse_rules(RULES_FEED.replace("<Parameters/>", "<Parameters><KeyValueOfstringanyType/></Parameters>"))
     assert !with_parameters[1].can_change()
+    let action = "<Action i:type=\"SqlRuleAction\"><SqlExpression>SET a = @a</SqlExpression><Parameters><KeyValueOfstringanyType/></Parameters></Action><Name>corr</Name>"
+    let matched = parse_rules(RULES_FEED.replace("<Action i:type=\"EmptyRuleAction\"/><Name>corr</Name>", action))
+    assert matched[2].name == "corr" && matched[2].fixed == "it has parameters"
     assert (try rule_entry(rules[3])).is_err()
 }
 

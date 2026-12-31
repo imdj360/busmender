@@ -18,10 +18,13 @@ pub fn list_cloud_entities(
     }
     let out = queues
     for t in fetch_pages(cfg, "$$Resources/Topics", .Topic, "", authorization)? {
-        out.push(t.clone())
-        for sub in fetch_pages(cfg, "${t.name}/Subscriptions", .Subscription, t.name, authorization)? {
-            out.push(sub.clone())
+        let subscriptions = fetch_pages(cfg, "${t.name}/Subscriptions", .Subscription, t.name, authorization) catch {
+            // Deleted since the topics were listed.
+            sb_core.SbError.EntityNotFound { .. } => continue
+            e => fail e
         }
+        out.push(t.clone())
+        for sub in subscriptions { out.push(sub.clone()) }
     }
     out
 }
@@ -32,7 +35,7 @@ pub fn cloud_entity_counts(
     path: str,
     authorization: str,
 ) -> sb_core.EntityCounts needs { http.Client } fails { sb_core.SbError } {
-    let xml = fetch_atom("${management_base(cfg)}/$path?api-version=2021-05", authorization)?
+    let xml = fetch_atom(entity_url(cfg, path)?, authorization)?
     let found = sb_core.parse_atom_entities(xml, .Queue, "")?
     if found.is_empty() { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
     sb_core.EntityCounts { active: found[0].active_count, dead_letter: found[0].dlq_count, scheduled: found[0].scheduled_count }

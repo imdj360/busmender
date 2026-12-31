@@ -87,8 +87,7 @@ test "a new message can carry a session ID" {
     send_msg(mut s, .OpenSendModal)
     send_msg(mut s, .SubmitSend)
     assert s.modal == .Send
-    assert s.status_is_error
-    assert s.status_text.contains("session ID")
+    assert s.send_error.contains("session ID")
 
     send_msg(mut s, .SetSendSessionId { text: "acct-1" })
     send_msg(mut s, .SubmitSend)

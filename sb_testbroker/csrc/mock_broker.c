@@ -104,6 +104,8 @@ typedef struct {
     int audience_count;
     uint64_t next_tag;
     bool client_closed;
+    char *arriving;  // The part of a client's message that has arrived.
+    size_t arriving_len;
 } conn_state;
 
 static int64_t mono_ms(void) {
@@ -243,13 +245,16 @@ static void send_message(conn_state *c, pn_link_t *link, pn_message_t *m, void *
     pn_message_free(m);
 }
 
-static pn_message_t *read_message(pn_delivery_t *d) {
+// Returns NULL until the message has arrived completely.
+static pn_message_t *read_message(conn_state *c, pn_delivery_t *d) {
     size_t n = pn_delivery_pending(d);
-    char *buf = malloc(n ? n : 1);
-    pn_link_recv(pn_delivery_link(d), buf, n);
+    c->arriving = realloc(c->arriving, c->arriving_len + n + 1);
+    if (n > 0) pn_link_recv(pn_delivery_link(d), c->arriving + c->arriving_len, n);
+    c->arriving_len += n;
+    if (pn_delivery_partial(d)) return NULL;
     pn_message_t *m = pn_message();
-    pn_message_decode(m, buf, n);
-    free(buf);
+    pn_message_decode(m, c->arriving, c->arriving_len);
+    c->arriving_len = 0;
     return m;
 }
 
@@ -480,7 +485,7 @@ static void on_link_open(conn_state *c, pn_link_t *l) {
         }
         *slot = l;
         pn_link_open(l);
-        if (!broker_sends) pn_link_flow(l, 10);
+        if (!broker_sends) add_sender(c, l);
         return;
     }
     if (!authorised(c, address)) {
@@ -665,8 +670,9 @@ static pn_message_t *answer_cancel(broker *b, pn_message_t *req) {
 }
 
 static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
-    if (!pn_delivery_readable(d) || pn_delivery_partial(d)) return;
-    pn_message_t *m = read_message(d);
+    if (!pn_delivery_readable(d)) return;
+    pn_message_t *m = read_message(c, d);
+    if (!m) return;
     const char *target = or_empty(pn_terminus_get_address(pn_link_remote_target(l)));
     uint64_t outcome = PN_ACCEPTED;
     if (strcmp(target, "$cbs") == 0) {
@@ -843,6 +849,7 @@ static void serve(broker *b, int fd) {
         if (open) poll(&p, 1, 2);
     }
     if (c.mgmt_reply) pn_message_free(c.mgmt_reply);
+    free(c.arriving);
     pn_connection_driver_destroy(&c.driver);
     close(fd);
     pthread_mutex_lock(&b->mu);

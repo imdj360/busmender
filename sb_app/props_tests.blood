@@ -124,3 +124,20 @@ test "the buttons of a property work" {
     click_corner(mut again, mut s, row.child("p_del"))
     assert s.send_props.is_empty()
 }
+
+test "a message needs a queue or topic to go to, and the dialog says so" {
+    let s = send_dialog()
+    send_msg(mut s, .SetSendEntity { text: " / " })
+    send_msg(mut s, .SubmitSend)
+    assert s.modal == .Send && s.pending_write is .None
+    assert s.send_error == "Enter the queue or topic to send to"
+    send_msg(mut s, .SetSendEntity { text: "orders" })
+    assert s.send_error == ""
+}
+
+test "the dialog says why a message has to wait" {
+    let s = send_dialog()
+    s.write_running = true
+    send_msg(mut s, .SubmitSend)
+    assert s.modal == .Send && s.send_error == "The previous change has not finished yet"
+}

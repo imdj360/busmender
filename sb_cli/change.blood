@@ -217,8 +217,9 @@ pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
             cancelled(target, seqs.len(), sb_core.ServiceBusWrite.cancel_scheduled(target, seqs)?, call.json)
         }
         .Send { entity, draft, .. } => {
-            sb_core.ServiceBusWrite.send(entity, draft)?
-            Output { text: if call.json { result_json("sent", 1, [], [], false, "") } else { "Sent 1 message to ${printable(entity)}." } }
+            let target = sb_core.send_target(entity)
+            sb_core.ServiceBusWrite.send(target, draft)?
+            Output { text: if call.json { result_json("sent", 1, [], [], false, "") } else { "Sent 1 message to ${printable(target)}." } }
         }
         .Replay { entity, pick, first, confirmed: true } => replay_all(plan_replay(entity, pick, first)?, call.json)
         .Purge { entity, sub_queue: .DeadLetter, confirmed: true } => {

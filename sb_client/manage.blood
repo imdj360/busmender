@@ -150,7 +150,7 @@ priv fn put_entry(cfg: sb_core.ConnectionConfig, path: str, entry: str) -> http.
     with_header(move request, "Authorization", authorization_for(cfg, path)?)?
 }
 
-priv fn entity_url(cfg: sb_core.ConnectionConfig, path: str) -> str fails { sb_core.SbError } {
+fn entity_url(cfg: sb_core.ConnectionConfig, path: str) -> str fails { sb_core.SbError } {
     if !sb_core.is_entity_path(path) {
         fail sb_core.SbError.Refused { detail: "a name can only have letters, digits, and . _ - /" }
     }

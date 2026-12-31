@@ -31,7 +31,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <time.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -199,9 +198,9 @@ static int32_t write_err(uint8_t *buf, size_t cap, uint32_t *out_len, const char
 // ── Time & POSIX socket helpers ───────────────────────────────────────────────
 
 static int64_t now_ms(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (int64_t)tv.tv_sec * 1000LL + (int64_t)(tv.tv_usec / 1000);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000);
 }
 
 static int connect_tcp_timeout(const char *host, uint16_t port, uint32_t timeout_ms, char *err, size_t err_cap) {
@@ -246,8 +245,11 @@ static int connect_tcp_timeout(const char *host, uint16_t port, uint32_t timeout
             pfd.fd = s;
             pfd.events = POLLOUT;
             pfd.revents = 0;
-            int64_t left = deadline - now_ms();
-            int pr = poll(&pfd, 1, left > 0 ? (int)left : 0);
+            int pr;
+            do {
+                int64_t left = deadline - now_ms();
+                pr = poll(&pfd, 1, left > 0 ? (int)left : 0);
+            } while (pr < 0 && errno == EINTR);
             if (pr > 0) {
                 int so_err = 0;
                 socklen_t sl = sizeof(so_err);
@@ -281,6 +283,7 @@ typedef struct {
     pn_connection_driver_t driver;
     pn_ssl_domain_t *ssl_domain;
     int64_t deadline_ms;
+    int64_t answer_ms;  // Time allowed for each answer to a peek.
     bool failed;
     bool busy;
     char err[512];
@@ -336,7 +339,8 @@ static int sb_ctx_open(
 ) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->fd = -1;
-    ctx->deadline_ms = now_ms() + (int64_t)(timeout_ms > 0 ? timeout_ms : 10000);
+    ctx->answer_ms = timeout_ms > 0 ? timeout_ms : 10000;
+    ctx->deadline_ms = now_ms() + ctx->answer_ms;
 
     ctx->fd = connect_tcp_timeout(host, port, timeout_ms, err, err_cap);
     if (ctx->fd < 0) return -1;
@@ -563,6 +567,30 @@ static pn_bytes_t sb_recv_delivery_bytes(pn_delivery_t *dlv, size_t *out_len) {
     res.size = got;
     *out_len = got;
     return res;
+}
+
+// Adds what has arrived of `dlv` to `arriving`, and returns whether that is all of it. Proton ends
+// the connection when it has to hold more than 4 MiB, so a large message cannot wait until it is
+// complete.
+static bool sb_take_bytes(sb_strbuf *arriving, pn_delivery_t *dlv) {
+    size_t len = 0;
+    pn_bytes_t raw = sb_recv_delivery_bytes(dlv, &len);
+    sb_sb_append_len(arriving, raw.start, len);
+    free((void *)raw.start);
+    return !pn_delivery_partial(dlv);
+}
+
+// Makes room for the rest of a message whose content does not matter.
+static void sb_drop_bytes(pn_delivery_t *dlv) {
+    size_t len = 0;
+    free((void *)sb_recv_delivery_bytes(dlv, &len).start);
+}
+
+static bool sb_decode_arrived(sb_strbuf *arriving, pn_message_t *msg) {
+    bool decoded = !arriving->oom && arriving->len > 0 && pn_message_decode(msg, arriving->data, arriving->len) == 0;
+    sb_sb_free(arriving);
+    arriving->oom = false;
+    return decoded;
 }
 
 // ── Management and CBS responses ──────────────────────────────────────────────
@@ -1139,6 +1167,7 @@ typedef struct {
     size_t current;  // Index in `found` of the item being replayed.
     uint32_t granted;  // Messages the broker may send in all.
     uint32_t scanned;
+    sb_strbuf arriving;
     int64_t last_arrival_ms;
     int64_t item_ms;  // Time allowed for each item.
     bool copy_sent;
@@ -1179,23 +1208,28 @@ static void sb_replay_grant(sb_replay *r, uint32_t more) {
 
 // Non-matching messages stay locked while scanning: releasing one straight away makes the
 // broker redeliver it, and the scan never gets past the head of the queue.
-static void sb_replay_scan(sb_replay *r, pn_delivery_t *dlv) {
-    if (r->found_count == r->count || pn_delivery_partial(dlv) || !pn_delivery_readable(dlv)) return;
-    size_t len = 0;
-    pn_bytes_t raw = sb_recv_delivery_bytes(dlv, &len);
+static void sb_replay_scan(sb_amqp_ctx *ctx, sb_replay *r, pn_delivery_t *dlv) {
+    if (!pn_delivery_readable(dlv)) return;
+    if (r->found_count == r->count) {
+        if (pn_delivery_partial(dlv)) sb_drop_bytes(dlv);
+        return;
+    }
+    r->last_arrival_ms = now_ms();
+    if (!sb_take_bytes(&r->arriving, dlv)) {
+        ctx->deadline_ms = r->last_arrival_ms + r->item_ms;
+        return;
+    }
     pn_link_advance(r->rx);
     r->scanned++;
-    r->last_arrival_ms = now_ms();
 
     pn_message_t *msg = pn_message();
     sb_replay_item *item = NULL;
-    if (raw.start && pn_message_decode(msg, raw.start, len) == 0) {
+    if (sb_decode_arrived(&r->arriving, msg)) {
         uint64_t seq = sb_message_sequence(msg);
         for (size_t i = 0; i < r->count && !item; i++) {
             if (r->items[i].seq == seq && !r->items[i].original) item = &r->items[i];
         }
     }
-    free((void *)raw.start);
     // Every message fetched in vain has to be unlocked again, which is slow. So only ask for as many
     // as are missing, and for more with each one that is not wanted.
     if (!item) sb_replay_grant(r, 2);
@@ -1209,12 +1243,12 @@ static void sb_replay_scan(sb_replay *r, pn_delivery_t *dlv) {
 }
 
 static void sb_rejection(pn_delivery_t *dlv, char *why, size_t cap) {
-    snprintf(why, cap, "the broker rejected the copy");
+    snprintf(why, cap, "the broker rejected the message");
     pn_condition_t *cond = pn_disposition_condition(pn_delivery_remote(dlv));
     if (pn_delivery_remote_state(dlv) != PN_REJECTED || !pn_condition_is_set(cond)) return;
     const char *name = pn_condition_get_name(cond);
     const char *desc = pn_condition_get_description(cond);
-    snprintf(why, cap, "the broker rejected the copy: %s: %s", name ? name : "amqp-error", desc ? desc : "no description");
+    snprintf(why, cap, "the broker rejected the message: %s: %s", name ? name : "amqp-error", desc ? desc : "no description");
 }
 
 static void sb_replay_on_outcome(sb_amqp_ctx *ctx, sb_replay *r, sb_replay_item *item, pn_delivery_t *dlv) {
@@ -1245,7 +1279,7 @@ static void sb_replay_on_event(sb_amqp_ctx *ctx, sb_replay *r, pn_event_t *ev) {
     sb_replay_item *item = sb_replay_current(r);
     if (pn_event_link(ev) == r->rx) {
         if (!item || dlv != item->original || !r->copy_accepted) {
-            sb_replay_scan(r, dlv);
+            sb_replay_scan(ctx, r, dlv);
         } else if (pn_delivery_updated(dlv)) {
             uint64_t state = pn_delivery_remote_state(dlv);
             if (state == PN_ACCEPTED || (state == 0 && pn_delivery_settled(dlv))) {
@@ -1332,6 +1366,7 @@ static bool sb_wind_down(sb_amqp_ctx *ctx) {
 static bool sb_may_receive(pn_link_t *rx) {
     pn_delivery_t *d;
     while ((d = pn_link_current(rx)) != NULL && !pn_delivery_partial(d)) pn_link_advance(rx);
+    if (d) sb_drop_bytes(d);
     return pn_link_credit(rx) > 0;
 }
 
@@ -1451,7 +1486,8 @@ static int sb_peek_pages(
     pn_link_flow(rx, 1);
     pn_link_open(rx);
 
-    const int64_t page_ms = ctx->deadline_ms - now_ms();
+    const int64_t page_ms = ctx->answer_ms;
+    ctx->deadline_ms = now_ms() + page_ms;
     uint32_t pages = 0, refusals = 0;
     int64_t ask_at_ms = 0;
     bool request_due = true;
@@ -1464,20 +1500,16 @@ static int sb_peek_pages(
             pn_delivery_t *dlv = pn_event_delivery(ev);
             if (!pn_delivery_readable(dlv)) continue;
 
-            // Proton ends the connection when it has to hold more than 4 MiB, so take what is there.
-            size_t len = 0;
-            pn_bytes_t raw = sb_recv_delivery_bytes(dlv, &len);
-            sb_sb_append_len(answer, raw.start, len);
-            free((void *)raw.start);
+            bool complete = sb_take_bytes(answer, dlv);
             ctx->deadline_ms = now_ms() + page_ms;
-            if (pn_delivery_partial(dlv)) continue;
+            if (!complete) continue;
 
             pn_delivery_update(dlv, PN_ACCEPTED);
             pn_delivery_settle(dlv);
             pn_message_t *resp = pn_message();
             int rc = -1;
             sb_peek_page page = {0, 0};
-            if (answer->oom || answer->len == 0 || pn_message_decode(resp, answer->data, answer->len) != 0) {
+            if (!sb_decode_arrived(answer, resp)) {
                 snprintf(ctx->err, sizeof(ctx->err), "failed to decode peek response");
             } else {
                 int64_t status = sb_response_status(resp);
@@ -1498,7 +1530,6 @@ static int sb_peek_pages(
                 }
             }
             pn_message_free(resp);
-            answer->len = 0;
             if (rc != 0 && request_due) {
                 pn_link_flow(rx, 1);
                 continue;
@@ -1562,10 +1593,11 @@ static int sb_send_and_confirm(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *
                 pn_delivery_t *dlv = pn_event_delivery(ev);
                 if (!pn_delivery_updated(dlv)) continue;
                 uint64_t state = pn_delivery_remote_state(dlv);
+                sb_rejection(dlv, ctx->err, sizeof(ctx->err));
                 pn_delivery_settle(dlv);
-                if (state == PN_ACCEPTED) return 0;
-                snprintf(ctx->err, sizeof(ctx->err), "message rejected by broker (state=%llu)", (unsigned long long)state);
-                return -1;
+                if (state != PN_ACCEPTED) return -1;
+                ctx->err[0] = '\0';
+                return 0;
             }
         }
         if (sb_ctx_pump(ctx) != 0) return -1;
@@ -1739,7 +1771,7 @@ static void sb_response_reason(pn_message_t *resp, char *out, size_t cap) {
         if (!sb_bytes_eq(key, "statusDescription") && !sb_bytes_eq(key, "status-description")) continue;
         if (pn_data_type(p) != PN_STRING) continue;
         pn_bytes_t text = pn_data_get_string(p);
-        snprintf(out, cap, "%.*s", (int)text.size, text.start);
+        if (text.size > 0) snprintf(out, cap, "%.*s", (int)text.size, text.start);
     }
     pn_data_exit(p);
 }
@@ -2099,6 +2131,7 @@ static int sb_replay_run(
     }
     for (size_t i = 0; i < count; i++) pn_message_free(items[i].copy);
     free(r.found);
+    sb_sb_free(&r.arriving);
     sb_ctx_close(&ctx);
     return stopped ? -1 : 0;
 }
@@ -2207,6 +2240,10 @@ static void sb_purge_accept(sb_amqp_ctx *ctx, sb_purge *p) {
         }
         sb_purge_progress(ctx, p);
     }
+    if (d && pn_delivery_readable(d)) {
+        sb_drop_bytes(d);
+        sb_purge_progress(ctx, p);
+    }
 }
 
 static void sb_purge_on_event(sb_amqp_ctx *ctx, sb_purge *p, pn_event_t *ev) {
@@ -2239,7 +2276,7 @@ static bool sb_count_message(void *user, pn_message_t *msg) {
 // Whether a peek shows that nothing is left. When it cannot tell, the answer is no.
 static bool sb_looks_empty(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, bool dead_letters, int64_t item_ms) {
     uint32_t left = 0;
-    ctx->deadline_ms = now_ms() + item_ms / 4;
+    ctx->answer_ms = item_ms / 4;
     bool answered = sb_peek_messages(ctx, ssn, entity_path, dead_letters, 1, 1, 0, sb_count_message, &left) == 0;
     if (!answered && (!ctx->failed || now_ms() >= ctx->deadline_ms)) {
         ctx->failed = false;
@@ -2365,6 +2402,7 @@ typedef struct {
     uint32_t granted;  // Messages the broker may send in all. Never above `max`, so none is locked in vain.
     uint32_t moved;
     uint64_t arrivals;
+    sb_strbuf arriving;
     sb_move_slot slots[SB_MOVE_WINDOW];
     int64_t item_ms;
     int64_t last_progress_ms;
@@ -2392,7 +2430,7 @@ static void sb_move_refuse(sb_move *m, sb_move_slot *slot, const char *why) {
 
 static void sb_move_receive(sb_amqp_ctx *ctx, sb_move *m) {
     pn_delivery_t *d;
-    while ((d = pn_link_current(m->rx)) != NULL && !pn_delivery_partial(d) && pn_delivery_readable(d)) {
+    while ((d = pn_link_current(m->rx)) != NULL && pn_delivery_readable(d)) {
         sb_move_slot *slot = NULL;
         for (size_t i = 0; i < SB_MOVE_WINDOW && !slot; i++) if (m->slots[i].state == SB_MOVE_FREE) slot = &m->slots[i];
         // Credit is only given for free slots, so a broker that sends more is at fault.
@@ -2400,15 +2438,12 @@ static void sb_move_receive(sb_amqp_ctx *ctx, sb_move *m) {
             sb_replay_fail(ctx, "the broker sent more messages than it was asked for");
             return;
         }
-        size_t len = 0;
-        pn_bytes_t raw = sb_recv_delivery_bytes(d, &len);
+        sb_move_progress(ctx, m);
+        if (!sb_take_bytes(&m->arriving, d)) return;
         pn_link_advance(m->rx);
         *slot = (sb_move_slot){ .state = SB_MOVE_READY, .order = m->arrivals++, .original = d, .copy = pn_message() };
-        bool readable = raw.start && pn_message_decode(slot->copy, raw.start, len) == 0;
-        free((void *)raw.start);
-        if (readable) slot->seq = sb_message_sequence(slot->copy);
+        if (sb_decode_arrived(&m->arriving, slot->copy)) slot->seq = sb_message_sequence(slot->copy);
         else sb_move_refuse(m, slot, "it could not be read");
-        sb_move_progress(ctx, m);
     }
 }
 
@@ -2594,6 +2629,7 @@ int32_t sb_amqp_move(
     if (m.refusal[0]) snprintf(err, sizeof(err), "%s", m.refusal);
     else if (failed) snprintf(err, sizeof(err), "%s", ctx.err[0] ? ctx.err : "the move failed");
     for (size_t i = 0; i < SB_MOVE_WINDOW; i++) pn_message_free(m.slots[i].copy);
+    sb_sb_free(&m.arriving);
     sb_ctx_close(&ctx);
     if (failed) return write_err(err_buf, err_cap, err_len, err);
     *err_len = 0;

@@ -836,14 +836,23 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.send_error = ""
             s.modal = .Send
         }
-        .SetSendEntity { text } => { s.send_entity = text }
+        .SetSendEntity { text } => {
+            s.send_entity = text
+            s.send_error = ""
+        }
         .SetSendMsgId { text } => { s.send_msg_id = text }
         .SetSendCorrId { text } => { s.send_corr_id = text }
-        .SetSendSessionId { text } => { s.send_session_id = text }
+        .SetSendSessionId { text } => {
+            s.send_session_id = text
+            s.send_error = ""
+        }
         .SetSendContentType { text } => { s.send_content_type = text }
         .SetSendSubject { text } => { s.send_subject = text }
         .EditBody { act } => { s.edit_body(move act) }
-        .SetSendAt { text } => { s.send_at = text }
+        .SetSendAt { text } => {
+            s.send_at = text
+            s.send_error = ""
+        }
         .EditProps { edit } => { s.edit_props(move edit) }
         .AskCancelScheduled => { s.ask_cancel_scheduled() }
         .ConfirmCancelScheduled => { s.start_cancel(s.selected_entity.clone(), s.selected_seq) }
@@ -855,12 +864,19 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.modal = .None
                 return
             }
-            if s.write_must_wait() { return }
+            s.send_error = ""
+            if s.write_must_wait() {
+                s.send_error = s.status_text.clone()
+                return
+            }
             if !s.props_are_ready() { return }
             s.send_entity = sb_core.trim_entity_path(s.send_entity)
+            if s.send_entity.is_empty() {
+                s.send_error = "Enter the queue or topic to send to"
+                return
+            }
             if s.lacks_session_id() {
-                s.status_text = "${s.send_entity} only accepts messages with a session ID"
-                s.status_is_error = true
+                s.send_error = "${s.send_entity} only accepts messages with a session ID"
                 return
             }
             if s.edit_repeats_id() {
@@ -876,8 +892,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.send_mode == .New && !s.send_at.trim().is_empty() {
                 due_ms = sb_core.parse_send_time(s.send_at, s.clock_secs) catch {
                     e => {
-                        s.status_text = sb_core.error_text(e)
-                        s.status_is_error = true
+                        s.send_error = sb_core.error_text(e)
                         return
                     }
                 }
@@ -885,8 +900,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.config.mode == .Demo {
                 let seq = s.send_in_demo(due_ms) catch {
                     e => {
-                        s.status_text = "Send failed: $e"
-                        s.status_is_error = true
+                        s.send_error = "Send failed: $e"
                         return
                     }
                 }

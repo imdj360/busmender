@@ -116,3 +116,14 @@ test "a move from an empty queue ends soon, and one that cannot connect says why
         assert amqp_move(cfg, "orders", .Active, "parking", 100, false, "", "", 1_000u32)?.stopped != ""
     }
 }
+
+test "a move carries messages larger than the AMQP library buffers" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, body_size: 6_000_000 })
+        defer b.stop()
+        let r = amqp_move(broker_config(b), "orders", .DeadLetter, "parking", 10, false, "", "", 5_000u32)?
+        b.wait_idle()
+        assert r.moved == 3 && r.stopped == ""
+        assert b.copies() == 3 && b.dlq_remaining() == 0
+    }
+}

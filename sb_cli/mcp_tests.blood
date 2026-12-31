@@ -188,3 +188,12 @@ test "an assistant gets at most 50 traced messages, and is told so" {
     let part = call("trace_messages", r#"{"id":"busy","max":10}"#, store, "")?
     assert part.contains("Raise max to search more") && part.contains("orders (waiting)")
 }
+
+test "a trace that could not search everything is an error to an assistant" {
+    let answer = provide { std.sys.Stdio.Capture, LimitedRead(demo_store(), 0) } {
+        std.sys.Stdio.Capture.feed_text("${tool_call("\"name\":\"trace_messages\",\"arguments\":{\"id\":\"nope\"}")}\n")
+        serve_mcp("", true)?
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+    assert answer.contains("\"isError\":true") && answer.contains("Could not search orders (waiting)")
+}

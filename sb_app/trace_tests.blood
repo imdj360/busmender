@@ -100,7 +100,7 @@ test "long queues are named, and can be searched further" {
     let first = s.take_search()
     let next = sb_core.TracePlace { entity: "a", sub_queue: .DeadLetter, from_seq: 600, skipped: 500 }
     s.apply_live_result(.Trace { request: first.request.clone(), place: first.place.clone(), find: .{ next: .Some(next) }, error: "" })
-    assert s.trace_status() == "No message has this ID"
+    assert s.trace_status() == "No message with this ID was found yet"
     assert s.trace_notes() == ["These hold more messages than were searched: a (failed)."]
     send_msg(mut s, .TraceFurther)
     let second = s.take_search()
@@ -137,6 +137,7 @@ test "a message that was found opens in its queue" {
     for i in 1..122u64 { msgs.push(sb_core.ServiceBusMessage { sequence_number: i, message_id: "m-$i" }) }
     s.apply_live_result(.Read { result: sb_client.ReadResult { request: r, entity: "dedup", messages: msgs } })
     assert s.selected_seq == 120 && s.reveal_pending && !s.status_is_error
+    assert s.opening_rows == 0
 }
 
 test "a message that was taken since the trace is not mistaken for another" {
@@ -252,4 +253,26 @@ test "the list scrolls to the message that was opened, once it is drawn" {
     let .Some(row) = scene.rect_of(message_list().index(70)) else { assert false; return }
     assert row.y >= list.y && row.bottom() <= list.bottom()
     assert !s.reveal_pending
+}
+
+test "a trace of a few lists says that it is searching them" {
+    let s = live_state(1u16, "orders")
+    s.look_for("abc")
+    s.answer_places([place_of("a")])
+    let only = s.take_search()
+    assert s.trace_status() == "0 messages so far, 1 list still to search…"
+    s.finish_search(only, [])
+    assert s.trace_status() == "No message has this ID"
+}
+
+test "a trace that is stopped before the lists are known searches none" {
+    let s = live_state(1u16, "orders")
+    s.look_for("abc")
+    let .Some(.TracePlaces { request }) = s.take_live_job() else { assert false; return }
+    send_msg(mut s, .StopTrace)
+    s.apply_live_result(.TracePlaces { request: request.clone(), places: [place_of("a")], error: "" })
+    assert s.take_live_job() is .None && !s.trace.is_busy()
+    assert s.trace_status() == "No message with this ID was found yet"
+    send_msg(mut s, .TraceFurther)
+    assert s.take_search().place.entity == "a"
 }

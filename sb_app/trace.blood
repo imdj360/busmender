@@ -16,6 +16,9 @@ pub struct Trace {
     /// The lists to search have yet to be asked for.
     to_list: bool = false
     waiting: Vec<sb_core.TracePlace> = []
+    /// The lists to search are known.
+    listed: bool = false
+    stopped: bool = false
     /// Jobs of this trace that have yet to answer.
     running: u32 = 0
     searched: u64 = 0
@@ -54,6 +57,7 @@ fn AppState.start_trace(mut s: AppState) {
 /// Searches the next messages of the lists that hold more than was searched.
 fn AppState.trace_further(mut s: AppState) {
     if s.trace.is_busy() || s.trace.found.further.is_empty() { return }
+    s.trace.stopped = false
     s.trace.waiting = std.mem.take(mut s.trace.found.further)
 }
 
@@ -61,6 +65,7 @@ fn AppState.trace_further(mut s: AppState) {
 fn AppState.stop_trace(mut s: AppState) {
     for p in std.mem.take(mut s.trace.waiting) { s.trace.found.further.push(p.clone()) }
     s.trace.to_list = false
+    s.trace.stopped = true
 }
 
 fn AppState.take_trace_job(mut s: AppState) -> Option<sb_client.LiveJob> {
@@ -82,7 +87,9 @@ fn AppState.apply_trace_places(mut s: AppState, id: u64, places: Vec<sb_core.Tra
     if s.trace.id != id { return }
     s.trace.running -= 1
     s.trace.error = error.clone()
+    s.trace.listed = error.is_empty()
     s.trace.waiting = places.clone()
+    if s.trace.stopped { s.stop_trace() }
 }
 
 fn AppState.apply_trace(mut s: AppState, id: u64, place: sb_core.TracePlace, find: sb_core.TraceFind, error: str) {
@@ -127,6 +134,7 @@ fn AppState.finish_opening(mut s: AppState) -> bool {
     if s.opening_seq == 0 { return true }
     let seq = s.opening_seq
     s.opening_seq = 0
+    s.opening_rows = 0
     if !(s.messages.any { m => m.sequence_number == seq }) {
         s.status_text = "Message #$seq is no longer in ${s.selected_entity}"
         s.status_is_error = true
@@ -146,10 +154,13 @@ fn AppState.trace_status(s: AppState) -> str {
     let found = if count == 1 { "1 message" } else { "$count messages" }
     if t.is_busy() {
         let left = t.waiting.len() + t.running.to_u64()
-        if t.searched == 0 && t.waiting.is_empty() { return "Looking which queues hold messages…" }
+        if !t.listed { return "Looking which queues hold messages…" }
         return "$found so far, $left ${if left == 1 { "list" } else { "lists" }} still to search…"
     }
-    if count == 0 { return "No message has this ID" }
+    if count == 0 {
+        let complete = !t.stopped && t.found.further.is_empty() && t.found.unread.is_empty()
+        return if complete { "No message has this ID" } else { "No message with this ID was found yet" }
+    }
     if count > TRACE_ROWS { "$found, of which the first $TRACE_ROWS are shown" } else { found }
 }
 
