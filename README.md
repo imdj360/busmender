@@ -76,6 +76,7 @@ blood build sb_cli.main -o ./target/busmender
 ./target/busmender reasons orders --demo             # dead letters, counted by reason
 ./target/busmender peek orders --dlq --max 10        # uses BUSMENDER_CONNECTION_STRING
 ./target/busmender peek orders --saved prod --json   # a connection the app saved, whole messages as JSON
+./target/busmender trace corr-checkout-88a1 --demo   # one correlation ID, in every queue and subscription
 ```
 
 It can also replay, purge, send, manage filters and delete entities. Whatever removes something only tells what it would do, until you add `--yes`:
@@ -105,7 +106,7 @@ Results go to standard output and everything else to standard error, so the JSON
 
 ### From an AI assistant
 
-`busmender mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with three read-only tools: list entities, peek at messages, and count dead letters by reason. For example, in Claude Code:
+`busmender mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with four read-only tools: list entities, peek at messages, count dead letters by reason, and trace a correlation ID through every queue. For example, in Claude Code:
 
 ```sh
 claude mcp add busmender -- "$PWD/target/busmender" mcp --saved prod
@@ -122,6 +123,7 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 - **Browse** queues, topics and subscriptions, with message counts from Azure.
 - **Open several namespaces** side by side in one list, and search them all at once. Each has its own Read-Only lock, and dialogs that change something name the namespace. A replay or purge goes on in its own namespace while you look at another.
 - **Peek** at active and dead-lettered messages without locking them, 50 at a time, and filter them by ID, body, reason or property.
+- **Trace** a correlation ID or message ID through all queues and subscriptions of a namespace, waiting and failed, oldest first. It searches the first 500 messages of each list, says where there are more, and can search further. Messages that a receiver finished are gone, so it cannot show those.
 - **Use the keyboard**: ↑ and ↓ move through the messages, ⌘F searches them, ⌘R refreshes, and Escape closes a dialog.
 - **Group** dead letters by reason, most common first. Click a reason to hide or show its messages. The counts cover the messages that are loaded, not the whole queue.
 - **Export** one message, a group or everything shown as JSON to your Downloads folder. Bodies are kept exactly as sent, and property values are written as text. Binary bodies are Base64.

@@ -928,6 +928,10 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
     sb_sb_append(out, dc_buf);
     sb_sb_append(out, ",\"enqueued_time_utc\":");
     sb_sb_append_json_str(out, enq_buf);
+    char ms_buf[32];
+    snprintf(ms_buf, sizeof(ms_buf), "%lld", enqueued_ms > 0 ? (long long)enqueued_ms : 0);
+    sb_sb_append(out, ",\"enqueued_ms\":");
+    sb_sb_append(out, ms_buf);
     sb_sb_append(out, ",\"scheduled_for_utc\":");
     sb_sb_append_json_str(out, sched_buf);
     sb_sb_append(out, ",\"dead_letter_reason\":");

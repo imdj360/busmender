@@ -38,6 +38,7 @@ pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_co
                 next_seq
             }
         }
+        .Trace { id, max } => run_trace(call, id, max, counts_known)?
         .Reasons { entity, max } => {
             let msgs = sb_core.peek_up_to(entity, .DeadLetter, 0, max)?
             let groups = sb_core.group_by_reason(msgs)
@@ -51,6 +52,36 @@ pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_co
             }
         }
     }
+}
+
+priv fn run_trace(call: Invocation, id: str, max: u32, counts_known: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let r = sb_core.trace_everywhere(id, max, counts_known)?
+    let hits = r.hits.clone()
+    let notes: Vec<str> = []
+    if hits.is_empty() { notes.push("No message has this ID. Messages that a receiver finished are gone.") }
+    if call.trace_limit > 0 && hits.len() > call.trace_limit {
+        notes.push("These are the oldest ${call.trace_limit} of ${hits.len()} messages.")
+        hits = hits.slice(0, call.trace_limit)
+    }
+    if !r.further.is_empty() { notes.push("Searched only the first $max messages of ${sb_core.labels_of(r.further, r.further.len())}. Use --max to search more.") }
+    for u in r.unread { notes.push("Could not search ${u.place.label()}: ${u.error}") }
+    let note = ""
+    for n in notes { note = if note.is_empty() { n.clone() } else { "$note\n$n" } }
+    if call.json {
+        for h in mut hits { h.message = shorten_bodies([h.message.clone()], call.body_limit)[0].clone() }
+    }
+    Output { text: if call.json { sb_core.hits_to_json(hits) } else { trace_table(hits) }, note, failed: !r.unread.is_empty() }
+}
+
+priv fn trace_table(hits: Vec<sb_core.TraceHit>) -> str {
+    let rows: Vec<Vec<str>> = [["ENQUEUED", "ENTITY", "STATE", "SEQUENCE", "MESSAGE ID", "SUBJECT OR REASON"]]
+    for h in hits {
+        let m = h.message
+        let failed = h.place.sub_queue.is_dlq()
+        let state = if failed { "dead letter" } else if m.scheduled_for_utc.is_empty() { "active" } else { "scheduled" }
+        rows.push([printable(sb_core.precise_time(m)), printable(h.place.entity), state, "${m.sequence_number}", printable(m.message_id), printable(if failed { m.dead_letter_reason } else { m.subject })])
+    }
+    table(rows)
 }
 
 priv fn shorten_bodies(msgs: Vec<sb_core.ServiceBusMessage>, limit: u64) -> Vec<sb_core.ServiceBusMessage> {

@@ -217,3 +217,22 @@ test "all failed messages move to another queue" {
         assert s.messages.is_empty()
     }
 }
+
+test "a message is found in every queue, and opens from the trace" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 90, active_messages: 2 })
+        defer b.stop()
+        std.sys.write_text("Config.json", r#"{"UserConfig":{"Namespaces":[{"Name":"n","Queues":[{"Name":"orders"},{"Name":"dedup"}]}]}}"#)?
+        let s = live_state(b.port, "orders")
+        s.config.emulator_config_path = "Config.json"
+        send_msg(mut s, .AskTrace { id: "corr-80" })
+        while s.trace.is_busy() { run_pending(mut s) }
+        assert s.trace.searched == 4 && s.trace.found.unread.is_empty()
+        assert s.trace.found.hits.len() == 2
+        send_msg(mut s, .OpenHit { ix: 0 })
+        run_pending(mut s)
+        assert s.selected_entity == "dedup" && s.messages.len() == 80
+        assert s.selected_seq == 80 && s.messages[79].correlation_id == "corr-80"
+        assert b.dlq_remaining() == 90 && b.dlq_locked() == 0
+    }
+}

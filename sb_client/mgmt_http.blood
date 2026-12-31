@@ -48,10 +48,10 @@ fn entity_sas(cfg: sb_core.ConnectionConfig, path: str, expiry_unix_sec: u64) ->
 priv fn unlisted_entity(path: str) -> sb_core.EntityInfo {
     let topic = sb_core.send_target(path)
     if topic == path {
-        return sb_core.EntityInfo { kind: .Queue, name: path.clone(), path: path.clone() }
+        return sb_core.EntityInfo { kind: .Queue, name: path.clone(), path: path.clone(), uncounted: true }
     }
     let name: view str = path[(topic.len() + "/Subscriptions/".len())..]
-    sb_core.EntityInfo { kind: .Subscription, name: name.to_owned(), path: path.clone(), parent_topic: topic }
+    sb_core.EntityInfo { kind: .Subscription, name: name.to_owned(), path: path.clone(), parent_topic: topic, uncounted: true }
 }
 
 priv fn fetch_pages(

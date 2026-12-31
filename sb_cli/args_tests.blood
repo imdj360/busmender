@@ -148,3 +148,12 @@ test "a move needs a target and says what it takes" {
     assert usage_error("move orders") == "--to is missing; it takes the queue or topic to move the messages to"
     assert usage_error("purge orders --to parking") == "--to does not apply to 'purge'"
 }
+
+test "trace takes an ID instead of an entity" {
+    assert parsed("trace abc")?.command == .Trace { id: "abc", max: 500 }
+    assert parsed("trace abc --max 2000 --json --saved prod")?.command == .Trace { id: "abc", max: 2000 }
+    assert with_entity(parsed("trace abc")?.command, "orders")? == .Trace { id: "abc", max: 500 }
+    assert usage_error("trace") == "name the correlation ID or message ID to trace"
+    assert usage_error("trace abc def") == "unexpected 'def'"
+    assert usage_error("trace abc --dlq") == "--dlq does not apply to 'trace'"
+}

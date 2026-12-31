@@ -6,6 +6,7 @@ This guide starts with a five-minute tour on sample data, so you need no Azure a
 - [Connect to Azure](#connect-to-azure)
 - [Work with several namespaces](#work-with-several-namespaces)
 - [Find out why messages failed](#find-out-why-messages-failed)
+- [Follow one order through all queues](#follow-one-order-through-all-queues)
 - [Send failed messages again](#send-failed-messages-again)
 - [Delete failed messages](#delete-failed-messages)
 - [Empty a live queue](#empty-a-live-queue)
@@ -82,6 +83,20 @@ Common reasons:
 BusMender loads 50 messages at a time. Click **Load more** at the end of the list for the next ones. The numbers next to the reasons only count what is loaded.
 
 Looking at messages does not lock or remove them, so you can do this while other programs are working.
+
+## Follow one order through all queues
+
+Programs that work together often give their messages the same **correlation ID**. BusMender can find every message with that ID, wherever it is.
+
+1. Click a message, then **Trace** above its body. Or click **Trace ID…** at the top right, paste an ID and press Return.
+2. BusMender lists the messages with that ID from all queues and subscriptions, waiting and failed, oldest first.
+3. Click one to open it in its queue.
+
+It also finds the message that has this ID as its own message ID, which is often the one that started it all.
+
+- **Only messages that are still there can be found.** A message that a receiver has finished is gone.
+- **Long queues:** BusMender searches the first 500 waiting and the first 500 failed messages of each queue. It names the queues that hold more, and **Search Further** goes on from there.
+- Only the namespace that you are in is searched.
 
 ## Send failed messages again
 

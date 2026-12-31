@@ -25,7 +25,7 @@ fn draw_inspector(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
                 v.text("im_seq", "#${m.sequence_number}", muted_st)
             }
         }
-        draw_message_actions(s, mut v)
+        draw_message_actions(s, m, mut v)
         if !m.scheduled_for_utc.is_empty() {
             v.col("sched_banner", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: warning_box_style(mut v) }) { mut v =>
                 v.text("sched_txt", "Scheduled for ${m.scheduled_for_utc}. Receivers do not see it before then.", text_style(mut v, col_alert(), font_regular(12.0)))
@@ -54,7 +54,7 @@ fn draw_inspector(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
     }
 }
 
-priv fn draw_message_actions(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+priv fn draw_message_actions(s: AppState, m: sb_core.ServiceBusMessage, mut v: ui.View<Msg>) needs { Look } {
     let unlocked = s.can_write()
     let is_subscription = sb_core.send_target(s.selected_entity) != s.selected_entity
     v.row("insp_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -65,6 +65,8 @@ priv fn draw_message_actions(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             v.button_styled("btn_clone_send", "Edit & Resend", btn_primary_style(mut v, unlocked), .OpenEditResend)
         }
         v.spacer("ia_sp", .Fill, .Hug)
+        let id = trace_id_of(m)
+        if !id.is_empty() { v.button_styled("btn_trace", "Trace", quiet_button_style(mut v, true), .AskTrace { id }) }
         v.button_styled("btn_export", "Export", quiet_button_style(mut v, true), .ExportSelected)
     }
     let note_st = text_style(mut v, col_text_muted(), font_regular(11.5))
@@ -117,6 +119,13 @@ priv fn draw_prop_row(mut v: ui.View<Msg>, ix: u64, key: str, value: str) needs 
     v.col_ix(ix, ui.Box { w: .Fill, h: .Hug }) { mut v =>
         v.row("pair", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(2.0, 7.0) }) { mut v =>
             v.text_box("pk", key, ui.Sizing.fixed(126.0), .Hug, text_style(mut v, col_text_muted(), font_regular(12.0)))
+            if key == "CorrelationId" && !value.is_empty() {
+                v.row("trace", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                    v.on_click(.AskTrace { id: value.clone() })
+                    v.text("trace_id", value, text_style(mut v, col_accent(), font_mono(11.5)))
+                }
+                return
+            }
             v.text_box("pv", if value.is_empty() { "—" } else { value }, .Fill, .Hug, text_style(mut v, col_text(), font_mono(11.5)))
         }
         draw_divider_h(mut v, "line")

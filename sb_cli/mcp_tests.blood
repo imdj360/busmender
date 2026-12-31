@@ -41,12 +41,12 @@ test "a client from before July 2026 can connect" {
     assert answers[1].contains("\"list_entities\"")
 }
 
-test "a current client finds three tools, all marked read-only" {
+test "a current client finds four tools, all marked read-only" {
     let answers = served(["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$META}}"], demo_store(), "")?
     assert answers.len() == 1
-    for name in ["list_entities", "peek_messages", "count_dead_letter_reasons"] { assert answers[0].contains("\"name\":\"$name\"") }
-    assert answers[0].split("\"inputSchema\"").len() == 4
-    assert answers[0].split("\"readOnlyHint\":true").len() == 4
+    for name in ["list_entities", "peek_messages", "count_dead_letter_reasons", "trace_messages"] { assert answers[0].contains("\"name\":\"$name\"") }
+    assert answers[0].split("\"inputSchema\"").len() == 5
+    assert answers[0].split("\"readOnlyHint\":true").len() == 5
 }
 
 test "tools answer with JSON" {
@@ -149,8 +149,8 @@ test "an assistant can send, but not purge" {
         defer b.stop()
         provide { sb_core.MemRead(store_with(2, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
             let list = served_with_changes(["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$META}}"])?
-            assert list.split("\"inputSchema\"").len() == 6
-            assert list.split("\"readOnlyHint\":true").len() == 4 && list.split("\"destructiveHint\":true").len() == 3
+            assert list.split("\"inputSchema\"").len() == 7
+            assert list.split("\"readOnlyHint\":true").len() == 5 && list.split("\"destructiveHint\":true").len() == 3
             assert !list.contains("purge")
             let sent = served_with_changes([tool_call(r#""name":"send_message","arguments":{"body":"hi","message_id":"m9","subject":"Paid","properties":["tenant=acme","amount:number=5"]}"#)])?
             assert text_of(sent)?.contains("\"sent\": 1")
@@ -166,4 +166,25 @@ test "an assistant can send, but not purge" {
             assert b.dlq_remaining() == 2 && b.copies() == 1
         }
     }
+}
+
+test "an assistant can trace an ID through every queue" {
+    let found = text_of(call("trace_messages", r#"{"id":"corr-checkout-88a1"}"#, demo_store(), "")?)?
+    assert found.contains("\"entity\": \"payments\"") && found.contains("ord-2026-9841")
+    let none = call("trace_messages", r#"{"id":"nope"}"#, demo_store(), "")?
+    assert none.contains("No message has this ID") && !none.contains("--max")
+    assert call("trace_messages", r#"{"id":" "}"#, demo_store(), "")?.contains("\"isError\":true")
+}
+
+test "an assistant gets at most 50 traced messages, and is told so" {
+    let store = demo_store()
+    for b in mut store.buckets {
+        if b.entity.path != "orders" { continue }
+        for i in 0..70u64 { b.active.push(sb_core.ServiceBusMessage { sequence_number: 5000 + i, correlation_id: "busy" }) }
+    }
+    let answer = call("trace_messages", r#"{"id":"busy"}"#, store, "")?
+    assert text_of(answer)?.split("\"sequenceNumber\"").len() == 51
+    assert answer.contains("These are the oldest 50 of 70 messages")
+    let part = call("trace_messages", r#"{"id":"busy","max":10}"#, store, "")?
+    assert part.contains("Raise max to search more") && part.contains("orders (waiting)")
 }

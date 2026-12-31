@@ -166,7 +166,7 @@ static pn_message_t *make_message(const broker *b, uint32_t seq, bool dead) {
     pn_data_put_map(a);
     pn_data_enter(a);
     put_sym(a, "x-opt-enqueued-time");
-    pn_data_put_timestamp(a, 1000);
+    pn_data_put_timestamp(a, 1000 + seq);
     put_sym(a, "x-opt-sequence-number");
     pn_data_put_long(a, seq);
     put_sym(a, "x-opt-partition-key");

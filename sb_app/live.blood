@@ -8,7 +8,7 @@ const MAX_RECOUNTS: u64 = 10
 /// hangs does not block the namespace in use.
 const MAX_LISTINGS: u32 = 2
 /// Threads needed to run every job at once; writes run one at a time.
-pub const LIVE_WORKERS: u32 = MAX_READS + MAX_LISTINGS + 1
+pub const LIVE_WORKERS: u32 = MAX_READS + MAX_LISTINGS + MAX_TRACES + 1
 
 /// What to read from the live namespace next.
 @derive(Copy, Eq, Hash)
@@ -65,10 +65,15 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         s.reads_running += 1
         return .Some(.ReadRules { request })
     }
-    if s.pending_read == .None || s.reads_running >= MAX_READS { return s.take_listing() }
+    if s.pending_read == .None || s.reads_running >= MAX_READS {
+        if s.take_listing() is .Some(job) { return .Some(job) }
+        return s.take_trace_job()
+    }
     s.last_read_id += 1
     let more = s.pending_read == .More && !s.messages.is_empty()
     let shown = s.messages.len()
+    // A refresh must not throw away pages that were loaded before.
+    let rows = std.num.max(shown, s.opening_rows)
     let request = sb_client.ReadRequest {
         id: s.last_read_id
         namespace_id: s.namespace_id
@@ -79,8 +84,7 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         keep_status: s.read_keeps_status
         recount: std.mem.take(mut s.pending_recount)
         from_seq: if more { s.messages[shown - 1].sequence_number + 1 } else { 0 }
-        // A refresh must not throw away pages that were loaded before.
-        wanted: if !more && shown > sb_client.PEEK_LIMIT.to_u64() { shown.to_u32() } else { sb_client.PEEK_LIMIT }
+        wanted: if !more && rows > sb_client.PEEK_LIMIT.to_u64() { rows.to_u32() } else { sb_client.PEEK_LIMIT }
     }
     s.pending_read = .None
     s.read_keeps_status = false
@@ -93,7 +97,7 @@ pub fn AppState.is_loading(s: AppState) -> bool {
 }
 
 pub fn AppState.is_working(s: AppState) -> bool {
-    s.reads_running > 0 || s.listings_running > 0 || s.write_running
+    s.reads_running > 0 || s.listings_running > 0 || s.traces_running > 0 || s.write_running
 }
 
 pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult) {
@@ -117,6 +121,8 @@ pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult)
         }
         .ReadRules { request, rules, error } => s.apply_rules(request, rules, error)
         .ReadSettings { request, settings, error } => s.apply_settings(request, settings, error)
+        .Trace { request, place, find, error } => s.apply_trace(request.id, place, find, error)
+        .TracePlaces { request, places, error } => s.apply_trace_places(request.id, places, error)
         .Write { write, error, report } => {
             s.apply_write(write, error, report)
             s.name_status(write.config)
@@ -157,7 +163,7 @@ priv fn AppState.apply_read(mut s: AppState, r: sb_client.ReadResult) {
         s.messages = r.messages.clone()
     }
     s.ensure_selection_valid()
-    if r.request.keep_status { return }
+    if !s.finish_opening() || r.request.keep_status { return }
     s.status_is_error = false
     if r.request.from_seq > 0 {
         s.status_text = "Loaded $count more messages from ${s.selected_entity} (${s.messages.len()} in total)"
@@ -247,6 +253,8 @@ pub fn AppState.leave_view(mut s: AppState) {
     s.messages = []
     s.has_more = false
     s.selected_seq = 0
+    s.opening_seq = 0
+    s.opening_rows = 0
 }
 
 /// Applies finished work and hands over new work, without waiting for either. Returns whether

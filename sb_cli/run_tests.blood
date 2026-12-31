@@ -169,3 +169,40 @@ test "many messages are read over one connection" {
         }
     }
 }
+
+test "trace lists the messages with one ID, oldest first" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let out = run_with(.Trace { id: "corr-checkout-88a1", max: 500 }, false, true)?
+        let lines = out.text.split("\n")
+        assert lines.len() == 4
+        assert lines[0].starts_with("ENQUEUED") && lines[0].contains("ENTITY") && lines[0].contains("STATE")
+        assert lines[1].contains("orders") && lines[1].contains("1042") && lines[1].contains("active")
+        assert lines[2].contains("order-events/Subscriptions/billing-sub")
+        assert lines[3].contains("payments") && lines[3].contains("PaymentCaptured")
+        assert out.note == "" && !out.failed
+        let failed = run_with(.Trace { id: "corr-checkout-74e2", max: 500 }, false, true)?.text
+        assert failed.contains("dead letter") && failed.contains("MaxDeliveryCountExceeded")
+        assert run_with(.Trace { id: "corr-checkout-88b4", max: 500 }, false, true)?.text.contains("scheduled")
+    }
+}
+
+test "trace as JSON says where each message is" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let json = run_with(.Trace { id: "corr-checkout-74e2", max: 500 }, true, true)?.text
+        assert json.contains("\"entity\": \"orders\"") && json.contains("\"deadLetter\": true")
+        assert run_with(.Trace { id: "nope", max: 500 }, true, true)?.text == "[]"
+    }
+}
+
+test "trace says what it may have missed" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let none = run_with(.Trace { id: "nope", max: 500 }, false, true)?
+        assert none.note == "No message has this ID. Messages that a receiver finished are gone."
+        let part = run_with(.Trace { id: "nope", max: 3 }, false, true)?
+        assert part.note.contains("Searched only the first 3 messages of orders (waiting), orders (failed). Use --max to search more.")
+    }
+    provide { LimitedRead(demo_store(), 0) } {
+        let out = run_with(.Trace { id: "nope", max: 500 }, false, true)?
+        assert out.failed && out.note.contains("Could not search orders (waiting)")
+    }
+}

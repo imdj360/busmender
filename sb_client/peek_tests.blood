@@ -26,6 +26,16 @@ test "peek reads dead letters without removing or locking them" {
     }
 }
 
+test "peek tells the millisecond a message arrived" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 2 })
+        defer b.stop()
+        let msgs = peek_all(b, .Active)?
+        assert msgs[0].enqueued_ms == 1001 && msgs[1].enqueued_ms == 1002
+        assert msgs[1].enqueued_time_utc == "1970-01-01T00:00:01Z"
+    }
+}
+
 test "peek reports the delivery count the broker stores" {
     provide { AmqpNative, sb_testbroker.MockBrokerNative } {
         let b = sb_testbroker.Broker.start(.{ active_messages: 1 })

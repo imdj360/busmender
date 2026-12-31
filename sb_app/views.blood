@@ -49,6 +49,7 @@ priv fn draw_window(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             .ReplayGroup => draw_replay_group_modal(s, mut v)
             .Purge => draw_purge_modal(s, mut v)
             .Move => draw_move_modal(s, mut v)
+            .Trace => draw_trace_modal(s, mut v)
             .Entity => draw_entity_modal(s, mut v)
             .CancelScheduled => draw_cancel_scheduled_modal(s, mut v)
             .ScheduledOnTopic => draw_scheduled_on_topic_modal(s, mut v)
@@ -113,6 +114,9 @@ fn message_pane_id() -> ui.Id {
     ui.Id.root().child("root").child("app_root").child("main_body").child("queue_area").child("panes").child("msg_pane")
 }
 
+/// Turns to wait for the row of a message, which is not drawn yet when its queue was just opened.
+const REVEAL_WAITS: u32 = 5
+
 /// Scrolls the list just far enough to show the selected message.
 fn reveal_selected(mut scene: ui.Scene<Msg>, mut s: AppState) {
     if !s.reveal_pending { return }
@@ -122,7 +126,12 @@ fn reveal_selected(mut scene: ui.Scene<Msg>, mut s: AppState) {
     for l in s.listed_messages() { if l.seq == s.selected_seq { index = .Some(l.index) } }
     let .Some(at) = index else { return }
     let .Some(list) = scene.rect_of(list_id) else { return }
-    let .Some(card) = scene.rect_of(list_id.index(at)) else { return }
+    let .Some(card) = scene.rect_of(list_id.index(at)) else {
+        s.reveal_pending = s.reveal_waits < REVEAL_WAITS
+        s.reveal_waits = if s.reveal_pending { s.reveal_waits + 1 } else { 0 }
+        return
+    }
+    s.reveal_waits = 0
     let .Some(range) = scene.scroll_range_of(list_id) else { return }
     // A little of the neighbour stays visible, to show that the list goes on.
     let margin: f32 = 12.0

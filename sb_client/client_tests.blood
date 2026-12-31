@@ -21,12 +21,13 @@ test "amqp_peek handles unreachable host cleanly without crashing" {
 }
 
 test "decodes AMQP peek JSON array" {
-    let sample = r#"[{"sequence_number":77,"message_id":"m-77","correlation_id":"c-1","session_id":"","content_type":"application/json","subject":"OrderCreated","delivery_count":3,"enqueued_time_utc":"2026-12-30T15:00:00Z","dead_letter_reason":"MaxDeliveryCountExceeded","dead_letter_error_description":"boom","body":"{\"ok\":true}","props":[{"key":"env","value":"prod"}]}]"#
+    let sample = r#"[{"sequence_number":77,"message_id":"m-77","correlation_id":"c-1","session_id":"","content_type":"application/json","subject":"OrderCreated","delivery_count":3,"enqueued_time_utc":"2026-12-30T15:00:00Z","enqueued_ms":1798642800123,"dead_letter_reason":"MaxDeliveryCountExceeded","dead_letter_error_description":"boom","body":"{\"ok\":true}","props":[{"key":"env","value":"prod"}]}]"#
     let msgs = decode_peek_json(sample)?
     assert msgs.len() == 1
     assert msgs[0].sequence_number == 77
     assert msgs[0].message_id == "m-77"
     assert msgs[0].delivery_count == 3
+    assert msgs[0].enqueued_ms == 1_798_642_800_123
     assert msgs[0].dead_letter_reason == "MaxDeliveryCountExceeded"
     assert msgs[0].props.len() == 1
     assert msgs[0].props[0].key == "env"
@@ -134,11 +135,11 @@ test "a key for one entity lists that entity" {
         let queue = list_cloud_entities(cloud_config("orders"), "key")?
         assert queue.len() == 1
         assert queue[0].path == "orders"
-        assert queue[0].duplicate_detection == .Unknown
+        assert queue[0].duplicate_detection == .Unknown && queue[0].uncounted
         let subscription = list_cloud_entities(cloud_config("events/Subscriptions/billing"), "key")?
         assert subscription[0].kind == .Subscription
         assert subscription[0].parent_topic == "events"
-        assert subscription[0].name == "billing"
+        assert subscription[0].name == "billing" && subscription[0].uncounted
     }
 }
 

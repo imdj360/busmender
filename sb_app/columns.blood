@@ -58,13 +58,30 @@ fn friendly_time(utc: str, now_secs: i64) -> str {
     let day: view str = utc[0..10]
     if day == day_of(now_secs) { return "Today ${utc[11..19]}" }
     if day == day_of(now_secs - 86_400) { return "Yesterday ${utc[11..16]}" }
+    let date = short_date(utc)
+    if date.is_empty() { return utc.clone() }
+    let year: view str = utc[0..4]
+    if year == day_of(now_secs)[0..4] { return "$date ${utc[11..16]}" }
+    if day > day_of(now_secs) { "$date $year ${utc[11..16]}" } else { "$date $year" }
+}
+
+/// `30 Dec`, or nothing when `utc` is not a time.
+priv fn short_date(utc: str) -> str {
+    if utc.len() < 19 || utc.byte(10) != 'T' { return "" }
     let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     let month = std.num.parse_u64(utc[5..7]) ?? 0
     let date = std.num.parse_u64(utc[8..10]) ?? 0
-    if month == 0 || month > 12 { return utc.clone() }
-    let year: view str = utc[0..4]
-    if year == day_of(now_secs)[0..4] { return "$date ${months[month - 1]} ${utc[11..16]}" }
-    if day > day_of(now_secs) { "$date ${months[month - 1]} $year ${utc[11..16]}" } else { "$date ${months[month - 1]} $year" }
+    if month == 0 || month > 12 { "" } else { "$date ${months[month - 1]}" }
+}
+
+/// `30 Dec 14:12:33.048`, as messages of one chain often arrive within a second.
+fn exact_time(utc: str, ms: u64) -> str {
+    let date = short_date(utc)
+    if date.is_empty() { return utc.clone() }
+    let time = "$date ${utc[11..19]}"
+    if ms == 0 { return time }
+    let rest = "${1000 + ms % 1000}"
+    "$time.${rest[1..]}"
 }
 
 priv fn day_of(secs: i64) -> str { sb_core.utc_text(std.num.max(secs, 0).to_u64() * 1000)[0..10].clone() }

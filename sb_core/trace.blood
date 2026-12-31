@@ -1,0 +1,136 @@
+namespace sb_core
+
+/// Messages searched at a time in each list of waiting or failed messages.
+pub const TRACE_REACH: u32 = 500
+
+/// The waiting or the failed messages of a queue or subscription, from `from_seq` on.
+@derive(Eq)
+pub struct TracePlace {
+    entity: str
+    sub_queue: SubQueue
+    from_seq: u64 = 0
+    /// Messages before `from_seq`, which were searched already.
+    skipped: u64 = 0
+}
+
+/// `orders (failed)`
+pub fn TracePlace.label(p: TracePlace) -> str { "${p.entity} (${if p.sub_queue.is_dlq() { "failed" } else { "waiting" }})" }
+
+/// `a (failed), b (waiting) and 4 more`, with at most `most` names.
+pub fn labels_of(places: Vec<TracePlace>, most: u64) -> str {
+    let out = ""
+    for i in 0..std.num.min(places.len(), most) { out = if i == 0 { places[i].label() } else { "$out, ${places[i].label()}" } }
+    if places.len() > most { "$out and ${places.len() - most} more" } else { out }
+}
+
+/// A message that has the ID.
+pub struct TraceHit {
+    place: TracePlace
+    message: ServiceBusMessage
+    /// Messages ahead of it in its list.
+    position: u64 = 0
+}
+
+@derive(std.Default)
+pub struct TraceFind {
+    hits: Vec<TraceHit> = []
+    /// Where to go on, when the list may hold more.
+    next: Option<TracePlace> = .None
+}
+
+pub struct TraceMiss {
+    place: TracePlace
+    error: str
+}
+
+@derive(std.Default)
+pub struct TraceReport {
+    /// Oldest first.
+    hits: Vec<TraceHit> = []
+    /// Lists that may hold more than was searched.
+    further: Vec<TracePlace> = []
+    /// Lists that could not be read.
+    unread: Vec<TraceMiss> = []
+}
+
+pub fn TraceReport.add(mut r: TraceReport, find: TraceFind) {
+    for h in find.hits { r.hits.push(h.clone()) }
+    if find.next is .Some(p) { r.further.push(p.clone()) }
+    r.hits.sort_by { a, b =>
+        if a.message.enqueued_time_utc != b.message.enqueued_time_utc {
+            a.message.enqueued_time_utc.cmp(b.message.enqueued_time_utc)
+        } else if a.message.enqueued_ms != b.message.enqueued_ms {
+            a.message.enqueued_ms.cmp(b.message.enqueued_ms)
+        } else if a.place.entity != b.place.entity {
+            a.place.entity.cmp(b.place.entity)
+        } else {
+            a.message.sequence_number.cmp(b.message.sequence_number)
+        }
+    }
+}
+
+pub fn TraceReport.miss(mut r: TraceReport, place: TracePlace, error: str) {
+    r.unread.push(TraceMiss { place: place.clone(), error: error.clone() })
+}
+
+/// Where a trace has to look. A list that is known to be empty is left out, as every list takes a
+/// connection. `counts_known` is false when the namespace does not report message counts.
+pub fn trace_places(entities: Vec<EntityInfo>, counts_known: bool) -> Vec<TracePlace> {
+    let out: Vec<TracePlace> = []
+    for e in entities {
+        if e.kind == .Topic { continue }
+        let guess = !counts_known || e.uncounted
+        if guess || e.active_count + e.scheduled_count > 0 { out.push(TracePlace { entity: e.path.clone(), sub_queue: .Active }) }
+        if guess || e.dlq_count > 0 { out.push(TracePlace { entity: e.path.clone(), sub_queue: .DeadLetter }) }
+    }
+    out
+}
+
+/// Searches the next `max` messages of `place` for those with the correlation ID or message ID `id`.
+pub fn trace_in(place: TracePlace, id: str, max: u32) -> TraceFind needs { ServiceBusRead } fails { SbError } {
+    let wanted = id.trim()
+    let msgs = peek_up_to(place.entity, place.sub_queue, place.from_seq, max)?
+    let out = TraceFind {}
+    for i in 0..msgs.len() {
+        let m = msgs[i].clone()
+        if wanted.is_empty() || !(std.text.eq_ignore_ascii_case(m.correlation_id, wanted) || std.text.eq_ignore_ascii_case(m.message_id, wanted)) { continue }
+        out.hits.push(TraceHit { place: place.clone(), message: m, position: place.skipped + i })
+    }
+    if msgs.len() == max.to_u64() {
+        out.next = .Some(TracePlace { entity: place.entity.clone(), sub_queue: place.sub_queue, from_seq: msgs[msgs.len() - 1].sequence_number + 1, skipped: place.skipped + msgs.len() })
+    }
+    out
+}
+
+/// Searches the first `max` messages of every list, one list after another.
+pub fn trace_everywhere(id: str, max: u32, counts_known: bool) -> TraceReport needs { ServiceBusRead } fails { SbError } {
+    let r = TraceReport {}
+    for place in trace_places(ServiceBusRead.list_entities()?, counts_known) {
+        try { r.add(trace_in(place, id, max)?) } catch { e => r.miss(place, error_text(e)) }
+    }
+    r
+}
+
+/// Like `messages_to_json`, with the queue or subscription that holds each message.
+pub fn hits_to_json(hits: Vec<TraceHit>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for h in hits {
+        w.begin_object()
+        w.field_str("entity", h.place.entity)
+        w.field_bool("deadLetter", h.place.sub_queue.is_dlq())
+        write_fields(mut w, h.message)
+        w.end_object()
+    }
+    w.end_array()
+    let compact = w.finish()
+    std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+}
+
+/// `2026-12-30T14:12:33.048Z`, without the milliseconds when they are not known.
+pub fn precise_time(m: ServiceBusMessage) -> str {
+    let utc = m.enqueued_time_utc.clone()
+    if m.enqueued_ms == 0 || !utc.ends_with("Z") { return utc }
+    let rest = "${1000 + m.enqueued_ms % 1000}"
+    "${utc[0..utc.len() - 1]}.${rest[1..]}Z"
+}

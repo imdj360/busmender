@@ -95,6 +95,13 @@ pub struct CopyCheck {
     trail: sb_core.CopyTrail
 }
 
+/// Looks for the messages with the ID `wanted`. `id` tells the answers apart.
+pub struct TraceRequest {
+    id: u64
+    config: sb_core.ConnectionConfig
+    wanted: str
+}
+
 @derive(Eq)
 pub enum EntityAction {
     Create { kind: sb_core.EntityKind, settings: Vec<sb_core.EntitySetting> }
@@ -122,6 +129,9 @@ pub enum LiveJob {
     Read { request: ReadRequest }
     ReadRules { request: SettingsRequest }
     ReadSettings { request: SettingsRequest }
+    Trace { request: TraceRequest, place: sb_core.TracePlace }
+    /// Asks where the trace has to look.
+    TracePlaces { request: TraceRequest }
     Write { write: LiveWrite }
 }
 
@@ -134,6 +144,8 @@ pub enum LiveResult {
     Read { result: ReadResult }
     ReadRules { request: SettingsRequest, rules: Vec<sb_core.SubscriptionRule>, error: str }
     ReadSettings { request: SettingsRequest, settings: Vec<sb_core.EntitySetting>, error: str }
+    Trace { request: TraceRequest, place: sb_core.TracePlace, find: sb_core.TraceFind, error: str }
+    TracePlaces { request: TraceRequest, places: Vec<sb_core.TracePlace>, error: str }
     /// `error` is empty when the write succeeded. `report` is only about `write.items`.
     Write { write: LiveWrite, error: str, report: sb_core.ReplayReport }
 }
@@ -168,6 +180,22 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
                     let rules = sb_core.ServiceBusRead.rules(request.path)?
                     .ReadRules { request: request.clone(), rules, error: "" }
                 } catch { e => .ReadRules { request: request.clone(), rules: [], error: sb_core.error_text(e) } }
+            }
+        }
+        .Trace { request, place } => {
+            provide { BrokerRead(request.config.clone()) } {
+                try {
+                    let find = sb_core.trace_in(place, request.wanted, sb_core.TRACE_REACH)?
+                    .Trace { request: request.clone(), place: place.clone(), find, error: "" }
+                } catch { e => .Trace { request: request.clone(), place: place.clone(), find: sb_core.TraceFind {}, error: sb_core.error_text(e) } }
+            }
+        }
+        .TracePlaces { request } => {
+            provide { BrokerRead(request.config.clone()) } {
+                try {
+                    let places = sb_core.trace_places(sb_core.ServiceBusRead.list_entities()?, request.config.mode == .AzureCloud)
+                    .TracePlaces { request: request.clone(), places, error: "" }
+                } catch { e => .TracePlaces { request: request.clone(), places: [], error: sb_core.error_text(e) } }
             }
         }
         .Manage { change } => {
@@ -228,7 +256,7 @@ fn run_read(request: ReadRequest) -> ReadResult needs { sb_core.ServiceBusRead }
         out.entities = .Some(listed)
     }
     if out.entity.is_empty() || request.wanted == 0 { return out }
-    out.messages = sb_core.ServiceBusRead.peek(out.entity, request.sub_queue, request.from_seq, request.wanted) catch {
+    out.messages = sb_core.peek_up_to(out.entity, request.sub_queue, request.from_seq, request.wanted) catch {
         e => {
             out.error = "Could not peek ${out.entity}: ${sb_core.error_text(e)}"
             return out

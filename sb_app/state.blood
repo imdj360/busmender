@@ -21,6 +21,7 @@ pub enum ModalKind {
     ReplayGroup
     Purge
     Move
+    Trace
     Entity
     CancelScheduled
     /// Shows the number of a message scheduled on a topic, which cannot be looked up later.
@@ -111,11 +112,18 @@ pub enum Msg {
     ExportReason { reason: str }
     ExportSelected
     GenerateReplayId
-    /// Asks whether to delete all dead letters of the selected entity.
+    /// Opens the trace, and looks for `id` unless it is empty.
+    AskTrace { id: str }
+    SetTraceId { text: str }
+    StartTrace
+    StopTrace
+    TraceFurther
+    OpenHit { ix: u64 }
     AskMove
     SetMoveTarget { text: str }
     ConfirmMove
     StopMove
+    /// Asks whether to delete all messages of the open list.
     AskPurge
     SetPurgeName { text: str }
     ConfirmPurge
@@ -151,8 +159,10 @@ pub struct AppState {
     selected_entity: str = "orders"
     sub_queue: sb_core.SubQueue = .DeadLetter
     selected_seq: u64 = 0
-    /// The list has yet to scroll to the message that the arrow keys selected.
+    /// The list has yet to scroll to the message that the arrow keys or a trace selected.
     reveal_pending: bool = false
+    /// Turns of the window's loop that waited for its row to be drawn.
+    reveal_waits: u32 = 0
     entity_filter: str = ""
     message_filter: str = ""
     collapsed_reasons: Vec<str> = []
@@ -170,6 +180,14 @@ pub struct AppState {
     purge: Purge = Purge {}
     /// The move that is running, or shown in the dialog that asks for its target.
     moving: Move = Move {}
+    trace: Trace = Trace {}
+    last_trace_id: u64 = 0
+    /// Trace jobs without an answer, also those of earlier traces.
+    traces_running: u32 = 0
+    /// The message that a trace led to, until the messages of its queue are loaded.
+    opening_seq: u64 = 0
+    /// How many messages to load for it to be among them.
+    opening_rows: u64 = 0
     entity_form: EntityForm = EntityForm {}
     rules: RulesDialog = RulesDialog {}
     /// The entity being deleted, or shown in the dialog that asks whether to.
@@ -937,6 +955,12 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ExportSelected => {
             if s.selected_message() is .Some(m) { s.request_export([m.clone()]) }
         }
+        .AskTrace { id } => { s.ask_trace(id) }
+        .SetTraceId { text } => { s.trace.typed = text }
+        .StartTrace => { s.start_trace() }
+        .StopTrace => { s.stop_trace() }
+        .TraceFurther => { s.trace_further() }
+        .OpenHit { ix } => { s.open_hit(ix) }
         .AskMove => { s.ask_move() }
         .SetMoveTarget { text } => { s.moving.target = text }
         .ConfirmMove => { s.start_move() }

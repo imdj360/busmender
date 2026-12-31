@@ -42,6 +42,7 @@ fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             v.text("mode", s.config.mode.label(), text_style(mut v, mode_fg, font_medium(11.0)))
         }
         v.spacer("tb_spacer", .Fill, .Hug)
+        v.button_styled("btn_trace_id", "Trace ID…", btn_secondary_style(mut v), .AskTrace { id: "" })
         v.button_styled("btn_connect", "Connect", btn_secondary_style(mut v), .OpenConnectModal)
         v.row("ro_toggle", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: lock_st }) { mut v =>
             v.on_click(.ToggleReadOnly)

@@ -10,6 +10,8 @@ const HELP: str = """
       list                 Queues, topics and subscriptions
       peek [entity]        Messages, without locking them
       reasons [entity]     Dead letters, counted by reason
+      trace <id>           Messages with this correlation ID or message ID, in every queue and
+                           subscription, oldest first
       replay [entity]      Put dead letters back on their queue or topic
       purge [entity]       Permanently delete all dead letters, or with --active the active messages
       move [entity]        Move all messages to another queue or topic
@@ -19,7 +21,7 @@ const HELP: str = """
       add-filter, change-filter, delete-filter [entity]
       delete <entity>      Permanently delete a queue, topic or subscription
       saved                Names of the connections saved by the app
-      mcp                  Let an AI assistant use list, peek and reasons (MCP over standard input)
+      mcp                  Let an AI assistant use list, peek, reasons and trace (MCP over standard input)
                            --allow-changes also lets it replay dead letters and send
 
     Where to read from (default: the connection string in BUSMENDER_CONNECTION_STRING):
@@ -37,6 +39,7 @@ const HELP: str = """
       --dlq                peek, move: dead letters instead of active messages
       --from <sequence>    peek: start at this sequence number
       --max <number>       peek, reasons: messages to read (default 50 and 500, at most 5000)
+                           trace: messages to search per queue, waiting and failed each (default 500)
 
     replay, purge, move, cancel, delete and delete-filter only tell what they would do, until you add --yes:
       --seq <n,n,...>      replay: the dead letters with these sequence numbers

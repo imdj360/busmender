@@ -46,6 +46,8 @@ pub struct EntityInfo {
     active_count: u64 = 0
     dlq_count: u64 = 0
     scheduled_count: u64 = 0
+    /// The counts are 0 because Azure did not tell them, as for a key that may only use this entity.
+    uncounted: bool = false
     requires_session: bool = false
     duplicate_detection: DuplicateDetection = .Unknown
     max_size_mb: u64 = 1024
@@ -114,6 +116,8 @@ pub struct ServiceBusMessage {
     /// Failed deliveries so far, so a new message has none.
     delivery_count: u32 = 0
     enqueued_time_utc: str = ""
+    /// The same time in milliseconds since 1970, or 0 when it is not known.
+    enqueued_ms: u64 = 0
     /// When Service Bus will deliver it; empty when it is not waiting for a time.
     scheduled_for_utc: str = ""
     dead_letter_reason: str = ""

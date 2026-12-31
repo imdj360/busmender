@@ -583,6 +583,7 @@ priv fn decode_message(m: std.json.Cursor) -> sb_core.ServiceBusMessage fails { 
         subject: m.str_or("subject", "")?
         delivery_count: m.u64_or("delivery_count", 0)?.to_u32()
         enqueued_time_utc: m.str_or("enqueued_time_utc", "")?
+        enqueued_ms: m.u64_or("enqueued_ms", 0)?
         scheduled_for_utc: m.str_or("scheduled_for_utc", "")?
         dead_letter_reason: m.str_or("dead_letter_reason", "")?
         dead_letter_error_description: m.str_or("dead_letter_error_description", "")?

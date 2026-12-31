@@ -1,0 +1,255 @@
+namespace sb_app
+
+fn trace_card() -> ui.Id { ui.Id.root().child("root").child("tr_backdrop").child("tr_card") }
+
+fn AppState.look_for(mut s: AppState, id: str) {
+    send_msg(mut s, .AskTrace { id: "" })
+    send_msg(mut s, .SetTraceId { text: id.clone() })
+    send_msg(mut s, .StartTrace)
+}
+
+/// Answers the question where the trace has to look.
+fn AppState.answer_places(mut s: AppState, places: Vec<sb_core.TracePlace>) {
+    let .Some(.TracePlaces { request }) = s.take_live_job() else { assert false; return }
+    s.apply_live_result(.TracePlaces { request: request.clone(), places: places.clone(), error: "" })
+}
+
+struct Search {
+    request: sb_client.TraceRequest
+    place: sb_core.TracePlace
+}
+
+fn AppState.take_search(mut s: AppState) -> Search {
+    if s.take_live_job() is .Some(.Trace { request, place }) { return Search { request: request.clone(), place: place.clone() } }
+    assert false
+    Search { request: sb_client.TraceRequest { id: 0, config: s.config.clone(), wanted: "" }, place: place_of("") }
+}
+
+fn place_of(entity: str) -> sb_core.TracePlace { sb_core.TracePlace { entity: entity.clone(), sub_queue: .DeadLetter } }
+
+fn AppState.finish_search(mut s: AppState, search: Search, seqs: Vec<u64>) {
+    let find = sb_core.TraceFind {}
+    for q in seqs { find.hits.push(sb_core.TraceHit { place: search.place.clone(), message: sb_core.ServiceBusMessage { sequence_number: q, message_id: "m-$q", enqueued_ms: q }, position: q }) }
+    s.apply_live_result(.Trace { request: search.request.clone(), place: search.place.clone(), find, error: "" })
+}
+
+test "a trace asks where to look, then searches three lists at once" {
+    let s = live_state(1u16, "orders")
+    s.look_for(" abc ")
+    assert s.modal == .Trace && s.trace.wanted == "abc"
+    assert s.trace_status() == "Looking which queues hold messages…"
+    s.answer_places([place_of("a"), place_of("b"), place_of("c"), place_of("d")])
+    let first = s.take_search()
+    let second = s.take_search()
+    let third = s.take_search()
+    assert first.place.entity == "a" && third.place.entity == "c" && first.request.wanted == "abc"
+    assert s.take_live_job() is .None
+    s.finish_search(second, [9])
+    assert s.trace_status() == "1 message so far, 3 lists still to search…"
+    let fourth = s.take_search()
+    s.finish_search(first, [12, 3])
+    s.finish_search(third, [])
+    s.finish_search(fourth, [])
+    assert !s.trace.is_busy() && s.trace_status() == "3 messages"
+    assert s.trace.found.hits[0].message.sequence_number == 3 && s.trace.found.hits[2].message.sequence_number == 12
+    assert !s.is_working() && s.trace_notes().is_empty()
+}
+
+test "a trace does not hold up opening a queue" {
+    let s = live_state(1u16, "orders")
+    s.look_for("abc")
+    s.answer_places([place_of("a"), place_of("b"), place_of("c")])
+    for _ in 0..3 { let _ = s.take_search() }
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .SelectEntity { path: "dedup" })
+    assert s.take_read().entity == "dedup"
+}
+
+test "answers of an earlier trace are ignored" {
+    let s = live_state(1u16, "orders")
+    s.look_for("old")
+    s.answer_places([place_of("a")])
+    let old = s.take_search()
+    s.look_for("new")
+    s.answer_places([place_of("a")])
+    s.finish_search(old, [1])
+    assert s.trace.found.hits.is_empty() && s.trace.is_busy()
+    let new = s.take_search()
+    s.finish_search(new, [2])
+    assert s.trace_status() == "1 message" && s.traces_running == 0
+}
+
+test "a trace can be stopped, and keeps what it found" {
+    let s = live_state(1u16, "orders")
+    s.look_for("abc")
+    s.answer_places([place_of("a"), place_of("b"), place_of("c"), place_of("d")])
+    let first = s.take_search()
+    s.finish_search(first, [1])
+    send_msg(mut s, .StopTrace)
+    assert s.take_live_job() is .None && !s.trace.is_busy()
+    assert s.trace_status() == "1 message"
+    assert s.trace_notes() == ["These hold more messages than were searched: b (failed), c (failed), d (failed)."]
+    send_msg(mut s, .TraceFurther)
+    assert s.take_search().place.entity == "b"
+}
+
+test "long queues are named, and can be searched further" {
+    let s = live_state(1u16, "orders")
+    s.look_for("abc")
+    s.answer_places([place_of("a")])
+    let first = s.take_search()
+    let next = sb_core.TracePlace { entity: "a", sub_queue: .DeadLetter, from_seq: 600, skipped: 500 }
+    s.apply_live_result(.Trace { request: first.request.clone(), place: first.place.clone(), find: .{ next: .Some(next) }, error: "" })
+    assert s.trace_status() == "No message has this ID"
+    assert s.trace_notes() == ["These hold more messages than were searched: a (failed)."]
+    send_msg(mut s, .TraceFurther)
+    let second = s.take_search()
+    assert second.place.from_seq == 600
+    s.finish_search(second, [700])
+    assert s.trace_notes().is_empty() && s.trace_status() == "1 message" && s.trace.searched == 1
+}
+
+test "a trace says what it could not search" {
+    let s = live_state(1u16, "orders")
+    s.look_for("abc")
+    s.answer_places([place_of("a")])
+    let first = s.take_search()
+    s.apply_live_result(.Trace { request: first.request.clone(), place: first.place.clone(), find: sb_core.TraceFind {}, error: "no answer" })
+    assert s.trace_notes() == ["Could not search a (failed): no answer"]
+    s.look_for("abc")
+    let .Some(.TracePlaces { request }) = s.take_live_job() else { assert false; return }
+    s.apply_live_result(.TracePlaces { request: request.clone(), places: [], error: "access denied" })
+    assert s.trace_status() == "Could not list the queues: access denied" && !s.trace.is_busy()
+}
+
+test "a message that was found opens in its queue" {
+    let s = live_state(1u16, "orders")
+    s.message_filter = "something else"
+    s.look_for("abc")
+    s.answer_places([place_of("dedup")])
+    let first = s.take_search()
+    s.finish_search(first, [120])
+    send_msg(mut s, .OpenHit { ix: 0 })
+    assert s.modal == .None && s.selected_entity == "dedup" && s.message_filter == ""
+    let r = s.take_read()
+    assert r.entity == "dedup" && r.sub_queue == .DeadLetter && r.wanted == 121
+    let msgs: Vec<sb_core.ServiceBusMessage> = []
+    for i in 1..122u64 { msgs.push(sb_core.ServiceBusMessage { sequence_number: i, message_id: "m-$i" }) }
+    s.apply_live_result(.Read { result: sb_client.ReadResult { request: r, entity: "dedup", messages: msgs } })
+    assert s.selected_seq == 120 && s.reveal_pending && !s.status_is_error
+}
+
+test "a message that was taken since the trace is not mistaken for another" {
+    let s = live_state(1u16, "orders")
+    s.look_for("abc")
+    s.answer_places([place_of("dedup")])
+    let first = s.take_search()
+    s.finish_search(first, [120])
+    send_msg(mut s, .OpenHit { ix: 0 })
+    let r = s.take_read()
+    s.apply_live_result(.Read { result: sb_client.ReadResult { request: r, entity: "dedup", messages: [.{ sequence_number: 130 }] } })
+    assert s.status_text == "Message #120 is no longer in dedup" && s.status_is_error
+}
+
+test "a trace belongs to the namespace in which it was started" {
+    let s = two_namespaces()
+    s.look_for("abc")
+    let other = s.parked[0].id
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .InNamespace { id: other, act: .Select { path: "orders" } })
+    assert s.trace.wanted == "" && !s.trace.is_busy()
+}
+
+test "a message leads to the others with its correlation ID" {
+    let s = demo_window()
+    send_msg(mut s, .SelectSubQueue { sq: .Active })
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, inspector_id().child("insp_actions").child("btn_trace"))
+    assert s.modal == .Trace && s.trace.wanted == "corr-checkout-88a1"
+    assert s.trace_status() == "3 messages"
+    let open = demo_scene(s)
+    click_corner(mut open, mut s, trace_card().child("tr_list").index(2))
+    assert s.modal == .None && s.selected_entity == "payments" && s.sub_queue == .Active && s.selected_seq == 410
+}
+
+test "the correlation ID among the properties can be clicked too" {
+    let s = demo_window()
+    send_msg(mut s, .SetInspectorTab { tab: .Properties })
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, inspector_id().child("insp_scroll").index(2).child("pair").child("trace"))
+    assert s.modal == .Trace && s.trace.found.hits.len() == 1
+}
+
+test "a message without a correlation ID is traced by its own" {
+    assert trace_id_of(.{ sequence_number: 1, message_id: "m", correlation_id: "c" }) == "c"
+    assert trace_id_of(.{ sequence_number: 1, message_id: "m" }) == "m"
+}
+
+test "an ID can be typed at the top, and Return starts the trace" {
+    let s = demo_window()
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, toolbar_id().child("btn_trace_id"))
+    assert s.modal == .Trace && s.trace_status() == ""
+    let open = demo_scene(s)
+    click_corner(mut open, mut s, trace_card().child("tr_ask").child("tr_id"))
+    open.input_with(mut s, .Commit { text: "corr-checkout-88b4" }, draw_app, handle_click)
+    press(mut open, mut s, .Enter, ui.Mods {})
+    assert s.trace_status() == "2 messages"
+}
+
+test "a trace shows the millisecond when it is known" {
+    assert exact_time("2026-12-30T14:12:33Z", 1_798_639_953_048) == "30 Dec 14:12:33.048"
+    assert exact_time("2026-12-30T14:12:33Z", 0) == "30 Dec 14:12:33"
+    assert exact_time("soon", 5) == "soon"
+}
+
+test "a subscription is shown with its topic" {
+    assert short_path("order-events/Subscriptions/billing") == "order-events / billing"
+    assert short_path("orders") == "orders"
+}
+
+test "the trace dialog fits in the smallest window with many messages and every note" {
+    let s = live_state(1u16, "orders")
+    s.look_for("abc")
+    s.answer_places([place_of("a")])
+    let first = s.take_search()
+    let many: Vec<u64> = []
+    for i in 1..401u64 { many.push(i) }
+    s.finish_search(first, many)
+    for name in ["b", "c", "d", "e"] {
+        s.trace.found.further.push(place_of("a-queue-with-quite-a-long-name-$name"))
+        s.trace.found.miss(place_of("another-queue-with-a-long-name-$name"), "connection failed: no answer from the server within ten seconds")
+    }
+    assert s.trace_status() == "400 messages, of which the first 300 are shown"
+    let scene = ui.Scene.open<Msg>(8192, 960.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let .Some(card) = scene.rect_of(trace_card()) else { assert false; return }
+    assert card.x >= 0.0 && card.right() <= 960.0 && card.y >= 0.0 && card.bottom() <= 600.0
+    let .Some(close) = scene.rect_of(trace_card().child("tr_btns").child("tr_close")) else { assert false; return }
+    assert close.bottom() <= card.bottom()
+}
+
+test "the list scrolls to the message that was opened, once it is drawn" {
+    let s = live_state(1u16, "orders")
+    s.look_for("abc")
+    s.answer_places([place_of("dedup")])
+    let first = s.take_search()
+    s.finish_search(first, [70])
+    let scene = demo_scene(s)
+    send_msg(mut s, .OpenHit { ix: 0 })
+    let r = s.take_read()
+    let msgs: Vec<sb_core.ServiceBusMessage> = []
+    for i in 1..81u64 { msgs.push(sb_core.ServiceBusMessage { sequence_number: i, message_id: "m-$i" }) }
+    s.apply_live_result(.Read { result: sb_client.ReadResult { request: r, entity: "dedup", messages: msgs } })
+    for _ in 0..3 {
+        reveal_selected(mut scene, mut s)
+        scene.invalidate()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    }
+    let .Some(list) = scene.rect_of(message_list()) else { assert false; return }
+    let .Some(row) = scene.rect_of(message_list().index(70)) else { assert false; return }
+    assert row.y >= list.y && row.bottom() <= list.bottom()
+    assert !s.reveal_pending
+}

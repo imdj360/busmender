@@ -1,0 +1,269 @@
+namespace sb_app
+
+/// Lists searched at once. Apart from the reads, so that a trace never holds up opening a queue.
+const MAX_TRACES: u32 = 3
+/// Rows that are drawn. More would make the window slow, and nobody reads them.
+const TRACE_ROWS: u64 = 300
+
+/// Looks for the messages with one ID in all queues and subscriptions of the namespace in use.
+@derive(std.Default)
+pub struct Trace {
+    typed: str = ""
+    /// The ID that is or was looked for; empty before the first search.
+    wanted: str = ""
+    /// Tells the answers of this trace from those of an earlier one.
+    id: u64 = 0
+    /// The lists to search have yet to be asked for.
+    to_list: bool = false
+    waiting: Vec<sb_core.TracePlace> = []
+    /// Jobs of this trace that have yet to answer.
+    running: u32 = 0
+    searched: u64 = 0
+    found: sb_core.TraceReport = sb_core.TraceReport {}
+    /// Why the lists to search are not known.
+    error: str = ""
+}
+
+pub fn Trace.is_busy(t: Trace) -> bool { t.to_list || t.running > 0 || !t.waiting.is_empty() }
+
+/// Opens the dialog, and looks for `id` unless it is empty.
+fn AppState.ask_trace(mut s: AppState, id: str) {
+    s.modal = .Trace
+    if id.trim().is_empty() || id == s.trace.wanted { return }
+    s.trace.typed = id.clone()
+    s.start_trace()
+}
+
+fn AppState.start_trace(mut s: AppState) {
+    let wanted = s.trace.typed.trim()
+    if wanted.is_empty() { return }
+    s.last_trace_id += 1
+    s.trace = Trace { typed: s.trace.typed.clone(), wanted, id: s.last_trace_id }
+    if s.config.mode != .Demo {
+        s.trace.to_list = true
+        return
+    }
+    provide { sb_core.MemRead(s.mem_store.clone()) } {
+        try {
+            s.trace.searched = sb_core.trace_places(s.mem_store.list_entities(), true).len()
+            s.trace.found = sb_core.trace_everywhere(s.trace.wanted, sb_core.TRACE_REACH, true)?
+        } catch { e => { s.trace.error = sb_core.error_text(e) } }
+    }
+}
+
+/// Searches the next messages of the lists that hold more than was searched.
+fn AppState.trace_further(mut s: AppState) {
+    if s.trace.is_busy() || s.trace.found.further.is_empty() { return }
+    s.trace.waiting = std.mem.take(mut s.trace.found.further)
+}
+
+/// Searches no other list. What was found stays.
+fn AppState.stop_trace(mut s: AppState) {
+    for p in std.mem.take(mut s.trace.waiting) { s.trace.found.further.push(p.clone()) }
+    s.trace.to_list = false
+}
+
+fn AppState.take_trace_job(mut s: AppState) -> Option<sb_client.LiveJob> {
+    if s.traces_running >= MAX_TRACES || !(s.trace.to_list || !s.trace.waiting.is_empty()) { return .None }
+    let request = sb_client.TraceRequest { id: s.trace.id, config: s.config.clone(), wanted: s.trace.wanted.clone() }
+    s.traces_running += 1
+    s.trace.running += 1
+    if s.trace.to_list {
+        s.trace.to_list = false
+        return .Some(.TracePlaces { request })
+    }
+    let place = s.trace.waiting[0].clone()
+    s.trace.waiting = s.trace.waiting.slice(1, s.trace.waiting.len())
+    .Some(.Trace { request, place })
+}
+
+fn AppState.apply_trace_places(mut s: AppState, id: u64, places: Vec<sb_core.TracePlace>, error: str) {
+    s.traces_running -= 1
+    if s.trace.id != id { return }
+    s.trace.running -= 1
+    s.trace.error = error.clone()
+    s.trace.waiting = places.clone()
+}
+
+fn AppState.apply_trace(mut s: AppState, id: u64, place: sb_core.TracePlace, find: sb_core.TraceFind, error: str) {
+    s.traces_running -= 1
+    if s.trace.id != id { return }
+    s.trace.running -= 1
+    if error.is_empty() {
+        s.trace.found.add(find)
+        if place.skipped == 0 { s.trace.searched += 1 }
+    } else {
+        s.trace.found.miss(place, error)
+    }
+}
+
+/// Opens the queue that holds a message that was found, and selects the message.
+fn AppState.open_hit(mut s: AppState, ix: u64) {
+    if ix >= s.trace.found.hits.len() { return }
+    let hit = s.trace.found.hits[ix].clone()
+    let seq = hit.message.sequence_number
+    s.modal = .None
+    s.leave_view()
+    s.selected_entity = hit.place.entity.clone()
+    s.sub_queue = hit.place.sub_queue
+    s.collapsed_reasons = []
+    s.message_filter = ""
+    s.opening_seq = seq
+    s.status_is_error = false
+    s.status_text = "Loading messages of ${s.selected_entity}…"
+    if s.config.mode == .Demo {
+        s.reload_demo_messages()
+        s.status_text = s.loaded_note()
+        let _ = s.finish_opening()
+        return
+    }
+    s.opening_rows = hit.position + 1
+    s.request_read(.Peek)
+}
+
+/// Selects the message that a trace led to, now that the messages of its queue are loaded. Returns
+/// false when it is no longer there.
+fn AppState.finish_opening(mut s: AppState) -> bool {
+    if s.opening_seq == 0 { return true }
+    let seq = s.opening_seq
+    s.opening_seq = 0
+    if !(s.messages.any { m => m.sequence_number == seq }) {
+        s.status_text = "Message #$seq is no longer in ${s.selected_entity}"
+        s.status_is_error = true
+        return false
+    }
+    s.selected_seq = seq
+    s.reveal_pending = true
+    true
+}
+
+/// How far the trace is, or what came of it.
+fn AppState.trace_status(s: AppState) -> str {
+    let t = s.trace
+    if t.wanted.is_empty() { return "" }
+    if !t.error.is_empty() { return "Could not list the queues: ${t.error}" }
+    let count = t.found.hits.len()
+    let found = if count == 1 { "1 message" } else { "$count messages" }
+    if t.is_busy() {
+        let left = t.waiting.len() + t.running.to_u64()
+        if t.searched == 0 && t.waiting.is_empty() { return "Looking which queues hold messages…" }
+        return "$found so far, $left ${if left == 1 { "list" } else { "lists" }} still to search…"
+    }
+    if count == 0 { return "No message has this ID" }
+    if count > TRACE_ROWS { "$found, of which the first $TRACE_ROWS are shown" } else { found }
+}
+
+/// What the trace may have missed.
+fn AppState.trace_notes(s: AppState) -> Vec<str> {
+    let r = s.trace.found
+    let notes: Vec<str> = []
+    if s.trace.is_busy() { return notes }
+    if !r.further.is_empty() { notes.push("These hold more messages than were searched: ${sb_core.labels_of(r.further, NAMED_PLACES)}.") }
+    if !r.unread.is_empty() {
+        let places: Vec<sb_core.TracePlace> = []
+        for u in r.unread { places.push(u.place.clone()) }
+        notes.push("Could not search ${sb_core.labels_of(places, NAMED_PLACES)}: ${sb_core.message_preview(r.unread[0].error, 120)}")
+    }
+    notes
+}
+
+/// Lists that a note names before it only counts them.
+const NAMED_PLACES: u64 = 3
+
+/// What links `m` to other messages. The first message of a chain often has no correlation ID, and
+/// the others carry its message ID.
+fn trace_id_of(m: sb_core.ServiceBusMessage) -> str {
+    if m.correlation_id.is_empty() { m.message_id.clone() } else { m.correlation_id.clone() }
+}
+
+const TRACE_CARD_W: f32 = 900.0
+const TRACE_ROW_H: f32 = 30.0
+/// Rows that are visible at once.
+const TRACE_SHOWN: u64 = 8
+const TRACE_TIME_W: f32 = 128.0
+const TRACE_WHERE_W: f32 = 210.0
+const TRACE_STATE_W: f32 = 70.0
+const TRACE_ID_W: f32 = 180.0
+const TRACE_ABOUT_W: f32 = 200.0
+
+fn draw_trace_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
+    let head_st = text_style(mut v, col_text_muted(), font_regular(11.0))
+    let hits = s.trace.found.hits
+    let notes = s.trace_notes()
+    let status = s.trace_status()
+    let shown = std.num.min(hits.len(), TRACE_ROWS)
+    let rows = std.num.min(shown, TRACE_SHOWN)
+    let ready = !s.trace.typed.trim().is_empty()
+
+    v.col("tr_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
+        v.key(.Enter, ui.Mods {}, .StartTrace)
+        v.col("tr_card", ui.Box { w: ui.Sizing.fixed(TRACE_CARD_W), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("tr_title", "Trace a message", text_style(mut v, col_text(), font_bold(15.0)))
+            draw_where(s, mut v)
+            v.text("tr_sub", "Finds the messages with this correlation ID or message ID that are still in a queue or subscription. Finished messages are gone.", sub_st)
+            v.row("tr_ask", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.field("tr_id", "Correlation ID or message ID", s.trace.typed, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.trace.typed) }, { move text => Msg.SetTraceId { text } })
+                if s.trace.is_busy() {
+                    v.button_styled("tr_stop", "Stop", btn_secondary_style(mut v), .StopTrace)
+                } else {
+                    v.button_styled("tr_go", "Trace", btn_primary_style(mut v, ready), .StartTrace)
+                }
+            }
+            if !status.is_empty() { v.text("tr_status", status, text_style(mut v, if s.trace.error.is_empty() { col_text() } else { col_red() }, font_semibold(12.5))) }
+            if shown > 0 {
+                v.row("tr_cols", ui.Box { w: .Fill, h: .Hug, gap: COLUMN_GAP, pad: ui.Insets.xy(ROW_PAD, 0.0) }) { mut v =>
+                    v.text_box("h_time", "Arrived (UTC)", ui.Sizing.fixed(TRACE_TIME_W), .Hug, head_st)
+                    v.text_box("h_where", "Queue or subscription", ui.Sizing.fixed(TRACE_WHERE_W), .Hug, head_st)
+                    v.text_box("h_state", "State", ui.Sizing.fixed(TRACE_STATE_W), .Hug, head_st)
+                    v.text_box("h_id", "Message ID", ui.Sizing.fixed(TRACE_ID_W), .Hug, head_st)
+                    v.text_box("h_about", "Subject, or why it failed", ui.Sizing.fixed(TRACE_ABOUT_W), .Hug, head_st)
+                }
+                v.scroll("tr_list", ui.Box { w: .Fill, h: ui.Sizing.fixed(rows.to_f32() * TRACE_ROW_H) }) { mut v =>
+                    for i in 0..shown { draw_hit(hits[i], mut v, i) }
+                }
+            }
+            if !notes.is_empty() {
+                v.col("tr_notes", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>
+                    for i in 0..notes.len() {
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("tr_note", notes[i], text_style(mut v, col_alert(), font_regular(12.0))) }
+                    }
+                }
+            }
+            v.row("tr_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("tr_hint", if shown > 0 { "Click a message to open it in its queue." } else { "" }, sub_st)
+                v.spacer("tr_sp", .Fill, .Hug)
+                if !s.trace.is_busy() && !s.trace.found.further.is_empty() { v.button_styled("tr_further", "Search Further", btn_secondary_style(mut v), .TraceFurther) }
+                v.button_styled("tr_close", "Close", btn_secondary_style(mut v), .CloseModal)
+            }
+        }
+    }
+}
+
+priv fn draw_hit(h: sb_core.TraceHit, mut v: ui.View<Msg>, ix: u64) needs { Look } {
+    let m = h.message
+    let failed = h.place.sub_queue.is_dlq()
+    let scheduled = !m.scheduled_for_utc.is_empty()
+    let (state, color) = if failed { ("Failed", col_red()) } else if scheduled { ("Scheduled", col_alert()) } else { ("Waiting", col_accent()) }
+    let about = if failed { if m.dead_letter_reason.is_empty() { sb_core.NO_REASON.clone() } else { m.dead_letter_reason.clone() } } else if m.subject.is_empty() { m.body.clone() } else { m.subject.clone() }
+    let st = v.style(ui.Style { bg: .Some(col_clear()), hover_bg: .Some(col_card_hover()), radius: 5.0, pad: ui.Insets.xy(ROW_PAD, 0.0) })
+    let (time_font, name_font, text_font) = (font_tabular(11.5), font_medium(12.5), font_regular(12.0))
+    v.row_ix(ix, ui.Box { w: .Fill, h: ui.Sizing.fixed(TRACE_ROW_H), gap: COLUMN_GAP, align: .Center, style: st }) { mut v =>
+        v.on_click(.OpenHit { ix })
+        v.text_box("time", exact_time(m.enqueued_time_utc, m.enqueued_ms), ui.Sizing.fixed(TRACE_TIME_W), .Hug, text_style(mut v, col_text_secondary(), time_font))
+        v.text_box("where", fit_text(mut v, short_path(h.place.entity), name_font, TRACE_WHERE_W), ui.Sizing.fixed(TRACE_WHERE_W), .Hug, text_style(mut v, col_text(), name_font))
+        v.text_box("state", state, ui.Sizing.fixed(TRACE_STATE_W), .Hug, text_style(mut v, color, font_medium(12.0)))
+        v.text_box("id", fit_text(mut v, m.message_id, text_font, TRACE_ID_W), ui.Sizing.fixed(TRACE_ID_W), .Hug, text_style(mut v, col_text_secondary(), text_font))
+        v.text_box("about", fit_text(mut v, about, text_font, TRACE_ABOUT_W), ui.Sizing.fixed(TRACE_ABOUT_W), .Hug, text_style(mut v, col_text_secondary(), text_font))
+    }
+}
+
+/// `topic / subscription` for a subscription, so that its name is not cut off.
+fn short_path(path: str) -> str {
+    let topic = sb_core.send_target(path)
+    if topic == path { return topic }
+    let name: view str = path[topic.len() + "/subscriptions/".len()..]
+    "$topic / $name"
+}

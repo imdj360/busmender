@@ -29,6 +29,8 @@ pub enum Command {
     /// An empty `entity` means the one in the connection string.
     Peek { entity: str, sub_queue: sb_core.SubQueue, from_seq: u64, max: u32, filter: str }
     Reasons { entity: str, max: u32 }
+    /// Looks for a correlation ID or message ID among the first `max` messages of every list.
+    Trace { id: str, max: u32 }
     /// Without `confirmed`, only tells what it would do. `first` limits how many; 0 is no limit.
     Replay { entity: str, pick: Pick, first: u64, confirmed: bool }
     /// Without `confirmed`, only tells what it would do.
@@ -61,6 +63,8 @@ pub struct Invocation {
     json: bool = false
     /// Longest message body to return, in bytes; 0 for no limit.
     body_limit: u64 = 0
+    /// Most messages that a trace returns; 0 for no limit.
+    trace_limit: u64 = 0
 }
 
 @derive(Eq)
@@ -222,6 +226,12 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             max_words = 2
             options.push("--max")
             Command.Reasons { entity, max: (max ?? 500).to_u32() }
+        }
+        "trace" => {
+            max_words = 2
+            options.push("--max")
+            if entity.trim().is_empty() { fail UsageError { detail: "name the correlation ID or message ID to trace" } }
+            Command.Trace { id: entity, max: (max ?? sb_core.TRACE_REACH.to_u64()).to_u32() }
         }
         "replay" => {
             max_words = 2

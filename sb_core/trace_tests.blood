@@ -1,0 +1,123 @@
+namespace sb_core
+
+fn failed_place(entity: str) -> TracePlace { TracePlace { entity: entity.clone(), sub_queue: .DeadLetter } }
+
+fn sequences_in(r: TraceReport) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in r.hits { out.push(h.message.sequence_number) }
+    out
+}
+
+test "a trace finds one order in every queue, oldest first" {
+    provide { MemRead(MemStore.seeded()) } {
+        let r = trace_everywhere("corr-checkout-88a1", TRACE_REACH, true)?
+        assert sequences_in(r) == [1042, 5012, 410]
+        assert r.hits[1].place.entity == "order-events/Subscriptions/billing-sub"
+        assert r.hits[2].place.entity == "payments" && r.hits[2].place.sub_queue == .Active
+        assert r.further.is_empty() && r.unread.is_empty()
+    }
+}
+
+test "failed and scheduled messages are found too" {
+    provide { MemRead(MemStore.seeded()) } {
+        let failed = trace_everywhere("corr-checkout-74e2", TRACE_REACH, true)?
+        assert sequences_in(failed) == [981] && failed.hits[0].place == failed_place("orders")
+        assert sequences_in(trace_everywhere("corr-checkout-88b4", TRACE_REACH, true)?) == [1043, 1045]
+    }
+}
+
+test "the message that started it has the ID as its message ID" {
+    provide { MemRead(MemStore.seeded()) } {
+        assert sequences_in(trace_everywhere(" ORD-2026-9841 ", TRACE_REACH, true)?) == [1042]
+        // Only the whole ID counts, or a short one would match unrelated messages.
+        assert trace_everywhere("ord-2026", TRACE_REACH, true)?.hits.is_empty()
+        assert trace_everywhere("", TRACE_REACH, true)?.hits.is_empty()
+    }
+}
+
+test "messages of the same second are ordered by the millisecond" {
+    let r = TraceReport {}
+    let second = "2026-12-30T10:00:00Z"
+    let late = ServiceBusMessage { sequence_number: 1, enqueued_time_utc: second.clone(), enqueued_ms: 1_798_624_800_900 }
+    let early = ServiceBusMessage { sequence_number: 2, enqueued_time_utc: second.clone(), enqueued_ms: 1_798_624_800_100 }
+    r.add(TraceFind { hits: [TraceHit { place: failed_place("a"), message: late }] })
+    r.add(TraceFind { hits: [TraceHit { place: failed_place("b"), message: early }] })
+    assert sequences_in(r) == [2, 1]
+}
+
+test "a trace says where it stopped, and can go on from there" {
+    let store = MemStore.seeded()
+    for b in mut store.buckets {
+        if b.entity.path != "orders" { continue }
+        b.dlq.clear()
+        for i in 1..8u64 { b.dlq.push(ServiceBusMessage { sequence_number: 10 * i, correlation_id: if i == 2 || i == 5 { "x" } else { "y" } }) }
+    }
+    provide { MemRead(store) } {
+        let first = trace_in(failed_place("orders"), "x", 3)?
+        assert first.hits.len() == 1 && first.hits[0].position == 1
+        let .Some(next) = first.next else { assert false; return }
+        assert next.from_seq == 31 && next.skipped == 3
+        let second = trace_in(next, "x", 3)?
+        assert second.hits.len() == 1 && second.hits[0].position == 4
+        let .Some(last) = second.next else { assert false; return }
+        assert trace_in(last, "x", 3)?.next is .None
+        let r = trace_everywhere("x", 3, true)?
+        assert r.further.any { p => p.entity == "orders" && p.sub_queue == .DeadLetter }
+    }
+}
+
+test "lists that are known to be empty are not searched" {
+    let entities = MemStore.seeded().list_entities()
+    let known = trace_places(entities, true)
+    assert !known.any { p => p.entity == "inventory-sync" && p.sub_queue == .DeadLetter }
+    assert !known.any { p => p.entity == "order-events" }
+    assert known.any { p => p.entity == "inventory-sync" && p.sub_queue == .Active }
+    let guessed = trace_places(entities, false)
+    assert guessed.len() == 10 && !guessed.any { p => p.entity == "order-events" }
+    let scheduled = EntityInfo { kind: .Queue, name: "later", path: "later", scheduled_count: 1 }
+    assert trace_places([scheduled], true).len() == 1
+    let uncounted = EntityInfo { kind: .Queue, name: "mine", path: "mine", uncounted: true }
+    assert trace_places([uncounted], true).len() == 2
+}
+
+/// Has no answer for the messages of `payments`.
+layer PartlyBroken(store: MemStore): ServiceBusRead {
+    fn list_entities() -> Vec<EntityInfo> fails { SbError } { store.list_entities() }
+    fn entity_counts(path: str) -> EntityCounts fails { SbError } { fail SbError.EntityNotFound { path: path.clone() } }
+    fn entity_settings(path: str) -> Vec<EntitySetting> fails { SbError } { store.entity_settings(path)? }
+    fn rules(path: str) -> Vec<SubscriptionRule> fails { SbError } { store.rules(path)? }
+    fn peek(entity_path: str, sub_queue: SubQueue, from_seq: u64, max_count: u32) -> Vec<ServiceBusMessage> fails { SbError } {
+        if entity_path == "payments" { fail SbError.Transport { detail: "no answer" } }
+        store.peek(entity_path, sub_queue, from_seq, max_count)?
+    }
+}
+
+test "a queue that cannot be read is named, and the others are searched" {
+    provide { PartlyBroken(MemStore.seeded()) } {
+        let r = trace_everywhere("corr-checkout-88a1", TRACE_REACH, true)?
+        assert sequences_in(r) == [1042, 5012]
+        assert r.unread.len() == 2 && r.unread[0].place.entity == "payments"
+        assert r.unread[0].error == "connection failed: no answer"
+    }
+}
+
+test "traced messages as JSON say where they are" {
+    provide { MemRead(MemStore.seeded()) } {
+        let json = hits_to_json(trace_everywhere("corr-checkout-74e2", TRACE_REACH, true)?.hits)
+        assert json.contains("\"entity\": \"orders\"")
+        assert json.contains("\"deadLetter\": true")
+        assert json.contains("\"sequenceNumber\": 981")
+        assert json.contains("\"lastErrorCode\": \"ERP_503\"")
+    }
+}
+
+test "a precise time has milliseconds when they are known" {
+    assert precise_time(.{ sequence_number: 1, enqueued_time_utc: "2026-12-30T14:12:33Z", enqueued_ms: 1_798_639_953_048 }) == "2026-12-30T14:12:33.048Z"
+    assert precise_time(.{ sequence_number: 1, enqueued_time_utc: "2026-12-30T14:12:33Z" }) == "2026-12-30T14:12:33Z"
+}
+
+test "a long list of places is cut short" {
+    let places: Vec<TracePlace> = [failed_place("a"), failed_place("b"), failed_place("c")]
+    assert labels_of(places, 3) == "a (failed), b (failed), c (failed)"
+    assert labels_of(places, 2) == "a (failed), b (failed) and 1 more"
+}

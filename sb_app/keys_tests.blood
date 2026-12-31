@@ -69,7 +69,7 @@ test "a dialog keeps the arrow keys from the list" {
 test "Escape closes every dialog" {
     let dialogs: Vec<ModalKind> = [
         .Welcome, .Connect, .Send, .ReplayNewId, .ReplayGroup, .Purge
-        .Entity, .CancelScheduled, .ScheduledOnTopic, .Rules, .DeleteEntity, .Menu
+        .Entity, .CancelScheduled, .ScheduledOnTopic, .Rules, .DeleteEntity, .Menu, .Move, .Trace
     ]
     for dialog in dialogs {
         let s = long_list()

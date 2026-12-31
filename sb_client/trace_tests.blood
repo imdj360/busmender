@@ -1,0 +1,35 @@
+namespace sb_client
+
+fn trace_request(b: sb_testbroker.Broker, wanted: str) -> TraceRequest {
+    TraceRequest { id: 7, config: broker_config(b), wanted: wanted.clone() }
+}
+
+test "a trace first lists the queues, then searches one list at a time" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, FixedToken("unused") } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 4, active_messages: 3 })
+        defer b.stop()
+        let request = trace_request(b, "corr-3")
+        request.config.emulator_config_path = "Config.json"
+        std.sys.write_text("Config.json", r#"{"UserConfig":{"Namespaces":[{"Name":"n","Queues":[{"Name":"orders","Properties":{}}],"Topics":[]}]}}"#)?
+        let .TracePlaces { request: listed, places, error } = run_live_job(.TracePlaces { request: request.clone() }) else { assert false; return }
+        assert listed.id == 7 && error == ""
+        assert places.len() == 2 && places[0].entity == "orders"
+        for place in places {
+            let .Trace { find, error: failure, .. } = run_live_job(.Trace { request: request.clone(), place: place.clone() }) else { assert false; return }
+            assert failure == "" && find.next is .None
+            assert find.hits.len() == 1 && find.hits[0].message.sequence_number == 3 && find.hits[0].position == 2
+        }
+        assert b.dlq_remaining() == 4 && b.dlq_locked() == 0
+    }
+}
+
+test "a list that cannot be read says why" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, FixedToken("unused") } {
+        let b = sb_testbroker.Broker.start(.{})
+        let request = trace_request(b, "corr-1")
+        b.stop()
+        let place = sb_core.TracePlace { entity: "orders", sub_queue: .DeadLetter }
+        let .Trace { find, error, .. } = run_live_job(.Trace { request, place }) else { assert false; return }
+        assert find.hits.is_empty() && error.contains("connection failed")
+    }
+}
