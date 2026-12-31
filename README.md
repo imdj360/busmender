@@ -103,6 +103,8 @@ It can also replay, purge, send, and manage settings, filters and policies. What
 ./target/busmender import orders --file failed.json --yes         # sends the messages of an exported file
 ./target/busmender copy orders --dlq --seq 12,15 --to orders --to-saved shop-test --yes    # to another namespace
 ./target/busmender overview --html > overview.html       # the whole namespace as a web page; --json for scripts
+./target/busmender export-emulator > Config.json          # the same queues for Microsoft's local emulator
+./target/busmender check                                 # mistakes in the setup; ends with 0, 1 for problems, or 2
 ./target/busmender compare --to-saved shop-test    # what differs; ends with 0, 1 for differences, or 2 when it could not read everything
 ./target/busmender purge orders --yes                      # permanently deletes every dead letter
 ./target/busmender purge orders --active --yes             # permanently deletes the messages that are waiting
@@ -138,7 +140,7 @@ Results go to standard output and everything else to standard error, so the JSON
 
 ### From an AI assistant
 
-`busmender mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with eight read-only tools. An assistant can list entities, peek at messages, count dead letters by reason, and trace a correlation ID through every queue. To find out why a message did not arrive, it can also read the settings of an entity and the filters of a subscription, try a filter on the messages that are there, and list sessions. For example, in Claude Code:
+`busmender mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with nine read-only tools. An assistant can list entities, peek at messages, count dead letters by reason, and trace a correlation ID through every queue. To find out why a message did not arrive, it can also check the whole namespace for mistakes, read the settings of an entity and the filters of a subscription, try a filter on the messages that are there, and list sessions. For example, in Claude Code:
 
 ```sh
 claude mcp add busmender -- "$PWD/target/busmender" mcp --saved prod
@@ -167,7 +169,9 @@ Replaying, moving, deleting and cancelling first tell what they would do, and th
 - **Watch** a queue: new messages appear within seconds, without locking any.
 - **Compare** two messages side by side, field by field and line by line.
 - **Compare two namespaces**, such as test and production: queues, topics and subscriptions that only one has, and settings and filters that differ. It only reads, and says what it could not read instead of calling it missing. Save the result as a web page to send or print.
-- **Overview** of a whole namespace as a web page: every queue, topic and subscription with its settings, filters and forwards. No messages and no keys.
+- **Overview** of a whole namespace as a web page: every queue, topic and subscription with its settings, filters and forwards, with a drawing of where messages go. No messages and no keys.
+- **Export for Microsoft's emulator**: a `Config.json` with the same queues, topics, subscriptions, filters and forwards as the real namespace, and a list of what differs there.
+- **Check** a namespace for mistakes: forwards to a missing or paused queue, circles, more than 4 forwards in a row, filters without effect, and topics that nobody listens to. In the overview, on the command line, and for AI assistants.
 - **Light or dark**, with columns that you can drag wider. The app remembers both, and opens the namespaces of last time again, read-only. `~/Library/Application Support/BusMender/settings.json` holds their names and addresses, never a key.
 - **Copy** a message ID, error, body or property with one click.
 - **Use the keyboard**: ↑ and ↓ move through the messages, ⌘F searches them, ⌘R refreshes, and Escape closes a dialog.

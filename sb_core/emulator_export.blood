@@ -1,0 +1,244 @@
+namespace sb_core
+
+/// The settings of Microsoft's local emulator, which reads them from `Config.json` when it starts.
+pub struct EmulatorConfig {
+    json: str
+    /// How the emulator will differ from the namespace, one sentence each.
+    notes: Vec<str> = []
+    /// Whether the emulator accepts so many queues, subscriptions and filters.
+    starts: bool = true
+}
+
+// The emulator does not start when a value in the file is over one of these.
+const EMULATOR_TTL_SECS: u64 = 3600
+const EMULATOR_WINDOW_SECS: u64 = 300
+const EMULATOR_TRIES: u64 = 10
+const EMULATOR_ENTITIES: u64 = 50
+const EMULATOR_SUBSCRIPTIONS: u64 = 50
+const EMULATOR_SQL_FILTERS: u64 = 70
+const EMULATOR_MATCH_FILTERS: u64 = 1000
+const EMULATOR_SQL_LENGTH: u64 = 1024
+
+/// Collects which entities each sort of note is about.
+struct EmulatorNotes {
+    blocking: Vec<str> = []
+    single: Vec<str> = []
+    short_lived: Vec<str> = []
+    short_window: Vec<str> = []
+    fewer_tries: Vec<str> = []
+    paused: Vec<str> = []
+    kept_when_idle: Vec<str> = []
+    partitioned: Vec<str> = []
+    queue_forwards: bool = false
+}
+
+/// `Config.json` for the queues and topics whose name contains `filter`, with all subscriptions of
+/// those topics. Has no messages and no keys.
+pub fn NamespaceOverview.to_emulator_config(o: NamespaceOverview, filter: str) -> EmulatorConfig {
+    let queues: Vec<EntityDescription> = []
+    let topics: Vec<EntityDescription> = []
+    let wanted = std.text.ascii_lower_str(filter.trim())
+    for e in o.entities {
+        if e.kind == .Subscription || !(wanted.is_empty() || contains_ci(e.path, wanted)) { continue }
+        if e.kind == .Queue { queues.push(e.clone()) } else { topics.push(e.clone()) }
+    }
+    let names: Set<str> = Set.new<str>()
+    for list in [queues.clone(), topics.clone()] { for e in list { let _ = names.insert(std.text.ascii_lower_str(e.path)) } }
+    let notes = EmulatorNotes {}
+    if names.len() > EMULATOR_ENTITIES { notes.blocking.push("The emulator will not start with this file: it takes at most $EMULATOR_ENTITIES queues and topics, and these are ${names.len()}.") }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("UserConfig")
+    w.begin_object()
+    w.key("Namespaces")
+    w.begin_array()
+    w.begin_object()
+    // The emulator's documentation says that this name cannot be changed.
+    w.field_str("Name", "sbemulatorns")
+    w.key("Queues")
+    w.begin_array()
+    for e in queues {
+        w.begin_object()
+        w.field_str("Name", e.path)
+        write_emulator_settings(mut w, e, names, mut notes)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("Topics")
+    w.begin_array()
+    for e in topics {
+        w.begin_object()
+        w.field_str("Name", e.path)
+        write_emulator_settings(mut w, e, names, mut notes)
+        o.write_emulator_subscriptions(mut w, e.path, names, mut notes)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.key("Logging")
+    w.begin_object()
+    w.field_str("Type", "File")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    for e in topics { if o.unread.any({ u => u.what == "the subscriptions of ${e.path}" }) { notes.single.push("Could not read the subscriptions of ${e.path}, so they are not in the file.") } }
+    let compact = w.finish()
+    let json = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+    EmulatorConfig { json, notes: notes.sentences(), starts: notes.blocking.is_empty() }
+}
+
+priv fn EmulatorNotes.sentences(n: EmulatorNotes) -> Vec<str> {
+    let out = n.blocking.clone()
+    for s in n.single { out.push(s.clone()) }
+    for (what, who) in [
+        ("Messages are kept for 1 hour instead of longer", n.short_lived.clone())
+        ("Duplicates are found for 5 minutes instead of longer", n.short_window.clone())
+        ("A message moves to Failed after 10 tries instead of more", n.fewer_tries.clone())
+        ("Paused in Azure, but not in the emulator", n.paused.clone())
+        ("Not deleted when unused, as in Azure", n.kept_when_idle.clone())
+        ("Without partitions, which the emulator does not have", n.partitioned.clone())
+    ] { if !who.is_empty() { out.push("$what: ${some_names(who)}.") } }
+    if n.queue_forwards { out.push("Forwarding works, but the emulator cannot list its queues for Microsoft's management library while a queue forwards.") }
+    out
+}
+
+/// The first ten, and how many there are besides.
+priv fn some_names(names: Vec<str>) -> str {
+    if names.len() <= 10 { return std.text.join(names, ", ") }
+    "${std.text.join(names.slice(0, 10), ", ")} and ${names.len() - 10} more"
+}
+
+/// Whether the duration is longer than `most`, or cannot be read.
+priv fn is_over(iso: str, most: u64) -> bool { if duration_secs(iso) is .Some(n) { n > most } else { true } }
+
+priv fn write_emulator_settings(mut w: std.json.Writer, e: EntityDescription, names: Set<str>, mut notes: EmulatorNotes) {
+    let duplicates = is_on(e.settings, "RequiresDuplicateDetection")
+    w.key("Properties")
+    w.begin_object()
+    for name in ["DeadLetteringOnMessageExpiration", "DefaultMessageTimeToLive", "DuplicateDetectionHistoryTimeWindow", "ForwardDeadLetteredMessagesTo", "ForwardTo", "LockDuration", "MaxDeliveryCount", "RequiresDuplicateDetection", "RequiresSession"] {
+        let value = setting_in(e.settings, name)
+        if value.is_empty() { continue }
+        match name {
+            "DefaultMessageTimeToLive" => {
+                let over = is_over(value, EMULATOR_TTL_SECS)
+                if over { notes.short_lived.push(e.path.clone()) }
+                w.field_str(name, if over { "PT1H" } else { value })
+            }
+            "DuplicateDetectionHistoryTimeWindow" => {
+                if !duplicates { continue }
+                let over = is_over(value, EMULATOR_WINDOW_SECS)
+                if over { notes.short_window.push(e.path.clone()) }
+                w.field_str(name, if over { "PT5M" } else { value })
+            }
+            "MaxDeliveryCount" => {
+                let read: Option<u64> = try std.num.parse_u64(value)
+                let .Some(tries) = read else { continue }
+                if tries > EMULATOR_TRIES { notes.fewer_tries.push(e.path.clone()) }
+                w.field_u64(name, if tries > EMULATOR_TRIES { EMULATOR_TRIES } else { tries })
+            }
+            "ForwardTo" | "ForwardDeadLetteredMessagesTo" => {
+                // The emulator takes messages for a missing target, and then they are gone.
+                if !names.contains(std.text.ascii_lower_str(value)) {
+                    notes.single.push("${e.path} does not forward ${if name == "ForwardTo" { "messages" } else { "failed messages" }} to $value, which is not in the file.")
+                    continue
+                }
+                if e.kind == .Queue { notes.queue_forwards = true }
+                w.field_str(name, value)
+            }
+            "LockDuration" => w.field_str(name, value)
+            _ => w.field_bool(name, is_on(e.settings, name))
+        }
+    }
+    w.end_object()
+    let status = setting_in(e.settings, "Status")
+    if !status.is_empty() && status != "Active" { notes.paused.push(e.path.clone()) }
+    let life = duration_text(setting_in(e.settings, "AutoDeleteOnIdle"))
+    if !life.is_empty() && life != "never" { notes.kept_when_idle.push(e.path.clone()) }
+    if is_on(e.settings, "EnablePartitioning") { notes.partitioned.push(e.path.clone()) }
+}
+
+priv fn NamespaceOverview.write_emulator_subscriptions(o: NamespaceOverview, mut w: std.json.Writer, topic: str, names: Set<str>, mut notes: EmulatorNotes) {
+    let start = "${std.text.ascii_lower_str(topic)}/subscriptions/"
+    let count: u64 = 0
+    let sql: u64 = 0
+    let matches: u64 = 0
+    w.key("Subscriptions")
+    w.begin_array()
+    for e in o.entities {
+        if e.kind != .Subscription || !std.text.ascii_lower_str(e.path).starts_with(start) { continue }
+        count += 1
+        w.begin_object()
+        w.field_str("Name", e.path[start.len()..])
+        write_emulator_settings(mut w, e, names, mut notes)
+        for r in o.write_emulator_rules(mut w, e.path, mut notes) { if r.filter is .Sql { .. } { sql += 1 } else { matches += 1 } }
+        w.end_object()
+    }
+    w.end_array()
+    for (n, most, what) in [(count, EMULATOR_SUBSCRIPTIONS, "subscriptions"), (sql, EMULATOR_SQL_FILTERS, "SQL filters"), (matches, EMULATOR_MATCH_FILTERS, "match filters")] {
+        if n > most { notes.blocking.push("The emulator will not start with this file: a topic takes at most $most $what, and $topic has $n.") }
+    }
+}
+
+/// Returns the filters that it wrote.
+priv fn NamespaceOverview.write_emulator_rules(o: NamespaceOverview, mut w: std.json.Writer, path: str, mut notes: EmulatorNotes) -> Vec<SubscriptionRule> {
+    if !o.filters.any({ f => f.path == path }) {
+        notes.single.push("Could not read the filters of $path, so it receives every message in the emulator.")
+        return []
+    }
+    let rules = o.filters_of(path)
+    if rules.len() == 1 && lets_all_through(rules[0]) { return [] }
+    let kept: Vec<SubscriptionRule> = []
+    let dropped: Vec<str> = []
+    for r in rules {
+        let too_long = r.action.len() > EMULATOR_SQL_LENGTH || (r.filter is .Sql { expression } && expression.len() > EMULATOR_SQL_LENGTH)
+        if r.fixed.is_empty() && !too_long {
+            kept.push(r.clone())
+        } else {
+            dropped.push("${r.name} (${if too_long { "its SQL is longer than $EMULATOR_SQL_LENGTH characters" } else { r.fixed.clone() }})")
+        }
+    }
+    if !dropped.is_empty() { notes.single.push("$path is without ${if dropped.len() == 1 { "a filter" } else { "filters" }} that cannot be written: ${std.text.join(dropped, ", ")}.${if kept.is_empty() { " It receives nothing in the emulator." } else { "" }}") }
+    // Without any filter, Azure lets nothing through but the emulator everything.
+    if kept.is_empty() { kept.push(SubscriptionRule { name: "$$Default", filter: .Sql { expression: "1=0" } }) }
+    w.key("Rules")
+    w.begin_array()
+    for r in kept {
+        w.begin_object()
+        w.field_str("Name", r.name)
+        w.key("Properties")
+        w.begin_object()
+        match r.filter {
+            .Match { conditions } => {
+                w.field_str("FilterType", "Correlation")
+                w.key("CorrelationFilter")
+                w.begin_object()
+                for c in conditions { if c.key.starts_with("sys.") { w.field_str(c.key[4..], c.value) } }
+                if conditions.any({ c => !c.key.starts_with("sys.") }) {
+                    w.key("Properties")
+                    w.begin_object()
+                    for c in conditions { if !c.key.starts_with("sys.") { w.field_str(c.key, c.value) } }
+                    w.end_object()
+                }
+                w.end_object()
+            }
+            _ => {
+                w.field_str("FilterType", "Sql")
+                w.key("SqlFilter")
+                w.begin_object()
+                w.field_str("SqlExpression", r.filter.text())
+                w.end_object()
+            }
+        }
+        if !r.action.trim().is_empty() {
+            w.key("Action")
+            w.begin_object()
+            w.field_str("SqlExpression", r.action)
+            w.end_object()
+        }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    kept
+}

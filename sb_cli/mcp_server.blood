@@ -92,6 +92,10 @@ struct EntityArgs {
     entity: Option<str> = .None
 }
 
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+struct NoArgs {}
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 struct TryFilterArgs {
@@ -402,6 +406,11 @@ priv fn read_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
             },"additionalProperties":false}"#,
         )?,
         read_tool(
+            "check_namespace",
+            "Look for what does not work or may surprise in the whole namespace: forwards to missing or paused queues, circles, filters without effect, topics that nobody listens to, and failed messages. Reads the setup and counts, no messages. In a large namespace this takes a while.",
+            r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        )?,
+        read_tool(
             "list_filters",
             "List the filters of a subscription, which decide what it receives from its topic. A message needs to match only one of them. A filter with cannotChangeBecause is not shown completely, for the reason given there. Returns at most $MCP_MAX_MESSAGES.",
             r#"{"type":"object","properties":{
@@ -487,6 +496,10 @@ priv fn command_of(call: mcp.Tool.Call) -> Command fails { UsageError } {
         "entity_settings" => {
             let a = call.decode<EntityArgs>() catch { e => fail bad_arguments(e) }
             .Settings { entity: a.entity ?? "" }
+        }
+        "check_namespace" => {
+            let _ = call.decode<NoArgs>() catch { e => fail bad_arguments(e) }
+            .Check
         }
         "list_filters" => {
             let a = call.decode<EntityArgs>() catch { e => fail bad_arguments(e) }

@@ -1,0 +1,134 @@
+namespace sb_core
+
+fn overview_of(space: FakeSpace) -> NamespaceOverview {
+    let run = OverviewRun.start()
+    finish_reading(mut run, space)
+    run.result()
+}
+
+/// What is said about `path`, one after another.
+fn said(o: NamespaceOverview, path: str) -> Vec<str> { check_health(o).filter({ f => f.path == path }).map({ f => f.detail.clone() }) }
+
+fn queues(list: Vec<(str, Vec<(str, str)>)>) -> NamespaceOverview {
+    let out: Vec<EntityDescription> = []
+    for (path, settings) in list { out.push(described(.Queue, path, settings)) }
+    overview_of(FakeSpace { entities: out })
+}
+
+test "a namespace where all is well has no findings" {
+    let s = topic_space([("Status", "Active"), ("MaxDeliveryCount", "10")], [sql_rule("$$Default", "1=1")])
+    s.entities.push(described(.Queue, "q", [("ForwardTo", "Other"), ("AutoDeleteOnIdle", "P10675199DT2H48M5.4775807S")]))
+    s.entities.push(plain_queue("other"))
+    assert check_health(overview_of(s)).is_empty()
+}
+
+test "a forward to something that is missing or takes no messages is a problem" {
+    let o = queues([
+        ("a", [("ForwardTo", "gone")]), ("b", [("ForwardDeadLetteredMessagesTo", "paused")]), ("c", [("ForwardTo", "no-sending")]), ("d", [("ForwardTo", "not-read")])
+        ("paused", [("Status", "Disabled")]), ("no-sending", [("Status", "SendDisabled")]), ("not-read", [("Status", "ReceiveDisabled")])
+        ("e", [("ForwardTo", "sb://other.servicebus.windows.net/x")]),
+    ])
+    assert said(o, "a") == ["Messages are forwarded to gone, which does not exist."]
+    assert said(o, "b") == ["Failed messages are forwarded to paused, which takes no messages: it is paused."]
+    assert said(o, "c") == ["Messages are forwarded to no-sending, which takes no messages: sending is switched off."]
+    // Another namespace cannot be seen from here, and receiving does not matter to who sends.
+    assert said(o, "d").is_empty() && said(o, "e").is_empty()
+    assert check_health(o).filter({ f => f.severity == .Problem }).len() == 3
+}
+
+test "forwarding in a circle, or further than Azure goes, is a problem" {
+    let circle = queues([("a", [("ForwardTo", "b")]), ("b", [("ForwardTo", "A")])])
+    assert said(circle, "a") == ["Messages are forwarded in a circle: a → b → a."] && said(circle, "b").is_empty()
+    let into_circle = queues([("a", [("ForwardTo", "b")]), ("b", [("ForwardTo", "c")]), ("c", [("ForwardTo", "b"), ("ForwardDeadLetteredMessagesTo", "b")])])
+    assert said(into_circle, "a").is_empty() && said(into_circle, "b") == ["Messages are forwarded in a circle: b → c → b."]
+    let far = queues([("a", [("ForwardTo", "b")]), ("b", [("ForwardTo", "c")]), ("c", [("ForwardTo", "d")]), ("d", [("ForwardTo", "e")]), ("e", [("ForwardTo", "f")]), ("f", [])])
+    assert said(far, "a") == ["Messages are forwarded more than 4 times in a row, and Azure stops after 4: a → b → c → d → e → f."] && said(far, "b").is_empty()
+    let through_topic = topic_space([("ForwardTo", "back")], [sql_rule("$$Default", "1=1")])
+    through_topic.entities.push(described(.Queue, "back", [("ForwardTo", "orders")]))
+    assert said(overview_of(through_topic), "back") == ["Messages are forwarded in a circle: back → orders → orders/Subscriptions/billing → back."]
+}
+
+test "filters that change nothing, and a subscription or topic that gets nothing, are told" {
+    let both = overview_of(topic_space([], [sql_rule("$$Default", "1=1"), sql_rule("eu", "region = 'eu'")]))
+    assert said(both, "orders/Subscriptions/billing") == ["Its filter $$Default lets every message through, so its other filters have no effect."]
+    // A filter that lets everything through may be there for what it changes.
+    let tagged = SubscriptionRule { name: "tag", filter: .Sql { expression: "1=1" }, action: "SET a = 1" }
+    assert said(overview_of(topic_space([], [tagged, sql_rule("eu", "x = 1")])), "orders/Subscriptions/billing").is_empty()
+    assert said(overview_of(topic_space([], [])), "orders/Subscriptions/billing") == ["It has no filter, so it receives nothing."]
+    let alone = FakeSpace { entities: [described(.Topic, "news", [])], subscriptions: [("news", [])] }
+    assert said(overview_of(alone), "news") == ["It has no subscriptions, so messages sent to it are lost."]
+}
+
+test "what was not read is not judged" {
+    let s = topic_space([], [])
+    s.rules = []
+    assert check_health(overview_of(s)).is_empty()
+    s.subscriptions = []
+    let o = overview_of(s)
+    assert o.unread.len() == 1 && check_health(o).is_empty()
+}
+
+test "settings that surprise are notices" {
+    let o = queues([("once", [("MaxDeliveryCount", "1")]), ("short", [("AutoDeleteOnIdle", "PT5M")]), ("long", [("AutoDeleteOnIdle", "P30D")])])
+    assert said(o, "once") == ["A message moves to Failed after its first failed try."]
+    assert said(o, "short") == ["Azure deletes it when nobody uses it for 5m."] && said(o, "long") == ["Azure deletes it when nobody uses it for 30d."]
+    assert check_health(o).all({ f => f.severity == .Notice })
+}
+
+test "messages that wait where nobody can take them, and failed ones, are told" {
+    let paused = described(.Queue, "p", [("Status", "Disabled")])
+    paused.counts = EntityCounts { active: 12 }
+    let deaf = described(.Queue, "r", [("Status", "ReceiveDisabled")])
+    deaf.counts = EntityCounts { active: 1 }
+    let failed = plain_queue("f")
+    failed.counts = EntityCounts { active: 5, dead_letter: 3 }
+    let o = overview_of(FakeSpace { entities: [paused, deaf, failed] })
+    assert said(o, "p") == ["It is paused: nobody can send or receive.", "12 messages wait, and nobody can receive them."]
+    assert said(o, "r") == ["Receiving is switched off.", "1 message waits, and nobody can receive it."]
+    assert said(o, "f") == ["It has 3 failed messages."]
+}
+
+test "problems come before notices" {
+    let o = queues([("a", [("MaxDeliveryCount", "1")]), ("b", [("ForwardTo", "gone")])])
+    let all = check_health(o)
+    assert all.len() == 2 && all[0].path == "b" && all[1].path == "a"
+}
+
+test "the report of a check says what was found, and what was not read" {
+    let o = queues([("a", [("MaxDeliveryCount", "1")]), ("b", [("ForwardTo", "gone")])])
+    let r = HealthReport.of(o)
+    assert r.summary() == "1 problem and 1 notice."
+    assert r.text() == "1 problem and 1 notice.\n\nProblems:\n  Queue b: Messages are forwarded to gone, which does not exist.\n\nNotices:\n  Queue a: A message moves to Failed after its first failed try."
+    assert r.to_json().contains("\"severity\": \"problem\"") && r.to_json().contains("\"entity\": \"b\"")
+    assert HealthReport.of(queues([("a", [])])).summary() == "Nothing stands out."
+    let part = topic_space([], [])
+    part.subscriptions = []
+    let missed = HealthReport.of(overview_of(part))
+    assert missed.summary() == "Nothing stands out in what could be read." && missed.text().contains("Could not read:\n  the subscriptions of orders: no answer")
+}
+
+test "the overview page has the findings that last, not those about messages" {
+    let q = described(.Queue, "a<b", [("ForwardTo", "gone")])
+    q.counts = EntityCounts { dead_letter: 3 }
+    let page = overview_of(FakeSpace { entities: [q] }).to_html(ReportEnd { name: "s", address: "a" }, "")
+    assert page.contains("<h2>Things to check</h2>") && page.contains("<td>Problem</td><td>Queue a&lt;b</td><td>Messages are forwarded to gone, which does not exist.</td>")
+    assert !page.contains("failed message")
+    assert !queues([("a", [])]).to_html(ReportEnd { name: "s", address: "a" }, "").contains("Things to check")
+}
+
+test "a forward to a subscription, and a circle of failed messages, are problems" {
+    let s = topic_space([], [sql_rule("$$Default", "1=1")])
+    s.entities.push(described(.Queue, "a", [("ForwardTo", "orders/Subscriptions/billing")]))
+    assert said(overview_of(s), "a") == ["Messages are forwarded to orders/Subscriptions/billing. Only queues and topics can take them."]
+    let o = queues([("x", [("ForwardDeadLetteredMessagesTo", "y")]), ("y", [("ForwardTo", "x")])])
+    assert said(o, "x") == ["Messages are forwarded in a circle: x → y → x."]
+}
+
+test "a filter that lets all through is recognised with spaces too" {
+    assert said(overview_of(topic_space([], [sql_rule("all", " 1 = 1 "), sql_rule("eu", "x = 1")])), "orders/Subscriptions/billing") == ["Its filter all lets every message through, so its other filters have no effect."]
+}
+
+test "the overview as JSON has the findings that last" {
+    let o = queues([("a", [("ForwardTo", "gone")])])
+    assert o.to_json().contains("\"summary\": \"Forward target is missing\"") && queues([("a", [])]).to_json().contains("\"findings\": []")
+}

@@ -21,9 +21,24 @@ const REPORT_STYLE: str = """
     th, td { padding: 7px 10px; border-bottom: 1px solid #d5dfdc; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
     th { background: #eef4f2; font-size: 13px; }
     th:first-child, td:first-child { width: 28%; }
+    .look th:first-child, .look td:first-child { width: 12%; }
+    .look th:nth-child(2) { width: 30%; }
     .pairs td:nth-child(odd) { width: 22%; color: #5d6e69; }
     a { color: #2f6f5e; }
-    @media print { body { padding: 0; } tr, h3 { break-inside: avoid; } h2, h3 { break-after: avoid; } }
+    .diagram { margin: 12px 0; overflow-x: auto; }
+    .diagram text { fill: #1d2b28; font-size: 13px; }
+    .diagram .word { fill: #5d6e69; font-size: 11px; }
+    .diagram rect { fill: #fff; stroke: #8fa39d; }
+    .diagram .topic rect { fill: #e2efeb; stroke: #2f6f5e; }
+    .diagram .subscription rect { fill: #f4f8f7; }
+    .diagram .paused rect { fill: #fdf3ec; stroke: #b4541f; stroke-width: 2; }
+    .diagram .missing rect { fill: #fdeeee; stroke: #b3261e; stroke-width: 2; stroke-dasharray: 5 4; }
+    .diagram .outside rect { stroke-dasharray: 5 4; }
+    .diagram path { fill: none; stroke: #2f6f5e; stroke-width: 1.5; }
+    .diagram .dead path { stroke: #b4541f; stroke-dasharray: 5 4; }
+    .diagram .line .tip { fill: #2f6f5e; stroke: none; }
+    .diagram .dead .tip { fill: #b4541f; }
+    @media print { .diagram svg { max-width: 100%; height: auto; } .diagram { break-inside: avoid; } body { padding: 0; } tr, h3 { break-inside: avoid; } h2, h3 { break-after: avoid; } }
     """
 
 /// The comparison as a web page of its own, to open, send or print. `when` is the time in UTC, as

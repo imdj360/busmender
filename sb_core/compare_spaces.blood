@@ -6,6 +6,8 @@ pub struct EntityDescription {
     kind: EntityKind
     path: str
     settings: Vec<EntitySetting> = []
+    /// As they were when it was read. Reports leave them out, as they change all the time.
+    counts: EntityCounts = EntityCounts {}
 }
 
 @derive(Copy, Eq, Hash)
@@ -109,7 +111,7 @@ pub fn parse_descriptions(feed: str, kind: EntityKind, parent_topic: str) -> Vec
         let entry = "${part[at..]}</entry>"
         let found = parse_atom_entities(entry, kind, parent_topic)?
         if found.len() != 1 { fail SbError.XmlParse { detail: "an entry has no name" } }
-        out.push(EntityDescription { kind, path: found[0].path.clone(), settings: parse_settings(entry) })
+        out.push(EntityDescription { kind, path: found[0].path.clone(), settings: parse_settings(entry), counts: EntityCounts { active: found[0].active_count, dead_letter: found[0].dlq_count, scheduled: found[0].scheduled_count } })
     }
     out
 }

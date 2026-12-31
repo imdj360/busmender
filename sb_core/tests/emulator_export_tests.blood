@@ -1,0 +1,89 @@
+namespace sb_core
+
+fn emulator_file(space: FakeSpace) -> EmulatorConfig { overview_of(space).to_emulator_config("") }
+
+/// The file without line breaks and indentation, as far as these tests need.
+fn squeezed(json: str) -> str {
+    let out = ""
+    for line in json.split("\n") { out.push(line.trim()) }
+    out.replace("\": ", "\":")
+}
+
+fn has_note(c: EmulatorConfig, text: str) -> bool { c.notes.any({ n => n.contains(text) }) }
+
+test "a queue keeps the settings that the emulator has, as numbers and yes or no" {
+    let c = emulator_file(FakeSpace { entities: [described(.Queue, "Sales/orders", [("LockDuration", "PT30S"), ("MaxDeliveryCount", "5"), ("DefaultMessageTimeToLive", "PT20M"), ("RequiresSession", "true"), ("DeadLetteringOnMessageExpiration", "false"), ("RequiresDuplicateDetection", "true"), ("DuplicateDetectionHistoryTimeWindow", "PT1M"), ("Status", "Active"), ("MaxSizeInMegabytes", "1024")])] })
+    assert squeezed(c.json) == r#"{"UserConfig":{"Namespaces":[{"Name":"sbemulatorns","Queues":[{"Name":"Sales/orders","Properties":{"DeadLetteringOnMessageExpiration":false,"DefaultMessageTimeToLive":"PT20M","DuplicateDetectionHistoryTimeWindow":"PT1M","LockDuration":"PT30S","MaxDeliveryCount":5,"RequiresDuplicateDetection":true,"RequiresSession":true}}],"Topics":[]}],"Logging":{"Type":"File"}}}"#
+    assert c.notes.is_empty() && c.starts
+}
+
+test "what is over a limit of the emulator is lowered and told once" {
+    let over: Vec<(str, str)> = [("DefaultMessageTimeToLive", FOREVER.clone()), ("MaxDeliveryCount", "100"), ("RequiresDuplicateDetection", "true"), ("DuplicateDetectionHistoryTimeWindow", "PT10M")]
+    let c = emulator_file(FakeSpace { entities: [described(.Queue, "a", over), described(.Queue, "b", over)] })
+    let text = squeezed(c.json)
+    assert text.contains("\"DefaultMessageTimeToLive\":\"PT1H\"") && text.contains("\"MaxDeliveryCount\":10") && text.contains("\"DuplicateDetectionHistoryTimeWindow\":\"PT5M\"")
+    assert c.notes.len() == 3 && c.starts
+    assert has_note(c, "1 hour instead of longer: a, b") && has_note(c, "10 tries") && has_note(c, "5 minutes")
+    for exact in ["PT1H", "PT60M", "P0DT1H"] {
+        let kept = emulator_file(FakeSpace { entities: [described(.Queue, "a", [("DefaultMessageTimeToLive", exact.clone())])] })
+        assert kept.notes.is_empty() && kept.json.contains("\"$exact\"")
+    }
+    assert emulator_file(FakeSpace { entities: [described(.Queue, "a", [("DefaultMessageTimeToLive", "P1DT0.5S")])] }).json.contains("\"PT1H\"")
+    // The window means nothing without duplicate detection.
+    let off = emulator_file(FakeSpace { entities: [described(.Queue, "a", [("RequiresDuplicateDetection", "false"), ("DuplicateDetectionHistoryTimeWindow", "PT10M")])] })
+    assert off.notes.is_empty() && !off.json.contains("HistoryTimeWindow")
+}
+
+test "subscriptions come with their topic, and filters in the way the emulator writes them" {
+    let c = emulator_file(topic_space([("MaxDeliveryCount", "3")], [
+        SubscriptionRule { name: "eu", filter: .Sql { expression: "region = \"eu\"" }, action: "SET x = 1" }
+        SubscriptionRule { name: "new", filter: .Match { conditions: [MessageProp { key: "sys.Label", value: "New" }, MessageProp { key: "tenant", value: "a<b" }] } }
+    ]))
+    let text = squeezed(c.json)
+    assert text.contains(r#""Topics":[{"Name":"orders","Properties":{},"Subscriptions":[{"Name":"billing","Properties":{"MaxDeliveryCount":3},"Rules":[{"Name":"eu","Properties":{"FilterType":"Sql","SqlFilter":{"SqlExpression":"region = \"eu\""},"Action":{"SqlExpression":"SET x = 1"}}},{"Name":"new","Properties":{"FilterType":"Correlation","CorrelationFilter":{"Label":"New","Properties":{"tenant":"a<b"}}}}]}]}]"#)
+    assert c.notes.is_empty()
+}
+
+test "a subscription receives in the emulator what it receives in Azure" {
+    assert !emulator_file(topic_space([], [sql_rule("$$Default", "1=1")])).json.contains("Rules")
+    // The emulator would let everything through.
+    assert squeezed(emulator_file(topic_space([], [])).json).contains(r#""Rules":[{"Name":"$Default","Properties":{"FilterType":"Sql","SqlFilter":{"SqlExpression":"1=0"}}}]"#)
+    let odd = SubscriptionRule { name: "odd", filter: .Match { conditions: [MessageProp { key: "n", value: "1" }] }, fixed: "the value of n is not text (int)" }
+    let dropped = emulator_file(topic_space([], [odd.clone()]))
+    assert dropped.json.contains("1=0") && has_note(dropped, "the value of n is not text (int)") && has_note(dropped, "receives nothing")
+    let kept = emulator_file(topic_space([], [odd, sql_rule("a", "a = 1")]))
+    assert !kept.json.contains("1=0") && !kept.json.contains("odd") && has_note(kept, "odd")
+    let long = emulator_file(topic_space([], [sql_rule("long", "a = '${"x".repeat(1100)}'"), sql_rule("a", "a = 1")]))
+    assert !long.json.contains("xxx") && has_note(long, "1024")
+}
+
+test "forwards stay when their target is in the file, and are told when not" {
+    let c = emulator_file(FakeSpace { entities: [described(.Queue, "a", [("ForwardTo", "B"), ("ForwardDeadLetteredMessagesTo", "gone")]), plain_queue("b"), described(.Queue, "c", [("ForwardTo", "sb://other.servicebus.windows.net/x")])] })
+    let text = squeezed(c.json)
+    assert text.contains("\"ForwardTo\":\"B\"") && !text.contains("gone") && !text.contains("other.servicebus")
+    assert has_note(c, "a does not forward failed messages to gone") && has_note(c, "c does not forward messages to sb://other.servicebus.windows.net/x")
+    assert has_note(c, "management library")
+    let part = overview_of(FakeSpace { entities: [described(.Queue, "orders", [("ForwardTo", "archive")]), plain_queue("archive")] }).to_emulator_config("ORD")
+    assert !part.json.contains("archive") && has_note(part, "orders does not forward messages to archive")
+}
+
+test "what the emulator cannot do, and what was not read, is told" {
+    let c = emulator_file(FakeSpace { entities: [described(.Queue, "a", [("Status", "Disabled"), ("AutoDeleteOnIdle", "PT1H"), ("EnablePartitioning", "true"), ("UserMetadata", "secret note")]), described(.Topic, "t", [("AutoDeleteOnIdle", FOREVER.clone())])] })
+    assert has_note(c, "Paused in Azure, but not in the emulator: a") && has_note(c, "deleted when unused") && has_note(c, "partition")
+    assert has_note(c, "Could not read the subscriptions of t") && !c.json.contains("secret note")
+    assert !c.notes.any({ n => n.contains("deleted when unused") && n.contains("t,") })
+}
+
+test "a file that the emulator would refuse says so first" {
+    let many: Vec<EntityDescription> = []
+    for i in 0..51 { many.push(described(.Queue, "q$i", [("Status", "Disabled")])) }
+    let c = emulator_file(FakeSpace { entities: many })
+    assert !c.starts && c.notes[0].contains("at most 50 queues and topics") && c.notes[0].contains("51")
+    assert has_note(c, " and 41 more.")
+    let s = topic_space([], [])
+    let rules: Vec<SubscriptionRule> = []
+    for i in 0..71 { rules.push(sql_rule("r$i", "a = $i")) }
+    s.rules = [("orders/Subscriptions/billing", rules)]
+    let filters = emulator_file(s)
+    assert !filters.starts && filters.notes[0].contains("at most 70 SQL filters")
+}

@@ -10,6 +10,41 @@ fn run_overview(call: Invocation, cfg: sb_core.ConnectionConfig, name: str) -> O
     Output { text, note: if missed { "Not everything could be read. The report says what is missing." } else { "" }, failed: missed }
 }
 
+/// Prints `Config.json` for Microsoft's local emulator. What will be different there is a note, so
+/// that the output can go to a file.
+fn run_export_emulator(cfg: sb_core.ConnectionConfig, name: str, filter: str) -> Output needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, sb_client.AccessTokens, std.tasks.Tasks } {
+    let run = if cfg.mode == .Demo { demo_overview() } else { overview_run(cfg) }
+    if !run.failure().is_empty() { return Output { text: "", note: "busmender: Could not read ${printable(name)}: ${printable(run.failure())}", failed: true } }
+    let overview = run.result()
+    let made = overview.to_emulator_config(filter)
+    Output { text: "${made.json}\n", note: std.text.join(made.notes.map({ n => printable(n) }), "\n"), failed: !made.starts || !overview.unread.is_empty() }
+}
+
+/// Looks for what does not work or may surprise.
+fn run_check(call: Invocation, cfg: sb_core.ConnectionConfig, name: str) -> Output needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, sb_client.AccessTokens, std.tasks.Tasks } {
+    check_output(if cfg.mode == .Demo { demo_overview() } else { overview_run(cfg) }, name, call.json)
+}
+
+/// Ends with 1 for problems, and with `INCOMPLETE` when there may be more that was not read.
+priv fn check_output(run: sb_core.OverviewRun, name: str, json: bool) -> Output {
+    if !run.failure().is_empty() { return Output { text: "", note: "busmender: Could not read ${printable(name)}: ${printable(run.failure())}", exit: INCOMPLETE } }
+    let report = sb_core.HealthReport.of(run.result())
+    let text = if json { report.to_json() } else {
+        let shown: Vec<str> = []
+        for line in report.text().split("\n") { shown.push(printable(line)) }
+        lines(shown)
+    }
+    Output { text, exit: if report.count(.Problem) > 0 { 1u8 } else if report.unread.is_empty() { 0u8 } else { INCOMPLETE } }
+}
+
+/// Reads the namespace part by part, with the right to read only.
+fn check_with_read(json: bool) -> Output needs { sb_core.ServiceBusRead } {
+    let run = sb_core.OverviewRun.start()
+    while run.take() is .Some(read) { run.answer(read, sb_core.read_for_comparison(read.part)) }
+    if !run.failure().is_empty() { return Output { text: "Could not read the namespace: ${run.failure()}", failed: true } }
+    check_output(run, "the namespace", json)
+}
+
 priv fn demo_overview() -> sb_core.OverviewRun {
     let run = sb_core.OverviewRun.start()
     provide { sb_core.MemRead(sb_core.MemStore.seeded()) } {

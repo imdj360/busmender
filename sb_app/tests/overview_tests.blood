@@ -67,3 +67,34 @@ test "the window does not sleep while a page waits to be saved" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } { assert s.save_overview("/nowhere") }
     assert s.idle_wait_ms(WATCH_T0, 60_000u64) == 60_000u64
 }
+
+test "the settings for the emulator are saved, with what differs beside them" {
+    let s = two_namespaces()
+    s.pending_listings = []
+    send_msg(mut s, .SaveForEmulator)
+    assert s.status_text == "Reading dev for its emulator settings…"
+    let first = s.take_part()
+    let forever = sb_core.EntityDescription { kind: .Queue, path: "orders", settings: [sb_core.EntitySetting { name: "DefaultMessageTimeToLive", value: "P14D" }] }
+    s.answer_part(first, .{ entities: [forever] })
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/home/Downloads")?
+        assert s.save_overview("/home/Downloads") && !s.status_is_error
+        assert s.status_text.starts_with("Saved the emulator settings of dev as /home/Downloads/emulator-dev-")
+        let parts = s.status_text.replace("Saved the emulator settings of dev as ", "").split(". What differs from Azure is in ")
+        assert std.sys.Fs.read_text(parts[0])?.contains("sbemulatorns") && std.sys.Fs.read_text(parts[1])?.contains("1 hour instead of longer: orders")
+    }
+}
+
+test "a page and the emulator settings need to be read only once" {
+    let s = two_namespaces()
+    s.pending_listings = []
+    send_msg(mut s, .SaveOverview)
+    send_msg(mut s, .SaveForEmulator)
+    let first = s.take_part()
+    s.answer_part(first, .{ entities: [entity_of(.Queue, "orders", "PT1M")] })
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/home/Downloads")?
+        assert s.save_overview("/home/Downloads")
+        assert s.status_text.contains("Saved the overview of dev") && s.status_text.contains("Saved the emulator settings of dev")
+    }
+}

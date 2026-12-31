@@ -53,7 +53,7 @@ pub fn live_descriptions(
             // For an unknown topic, Azure answers with this list instead of an error.
             if feed.contains("Publicly Listed Services") { fail sb_core.SbError.EntityNotFound { path: topic.clone() } }
             let found = sb_core.parse_descriptions(feed, kind, topic)?
-            for d in found { out.push(sb_core.EntityDescription { kind, path: d.path.clone(), settings: shown_forwards(cfg, d.settings) }) }
+            for d in found { out.push(sb_core.EntityDescription { kind, path: d.path.clone(), settings: shown_forwards(cfg, d.settings), counts: d.counts }) }
             if found.len() < PAGE_SIZE { break }
         }
     }

@@ -1,0 +1,31 @@
+namespace sb_cli
+
+fn check_line(line: str) -> Output needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, sb_client.AccessTokens, std.tasks.Tasks } fails { UsageError } {
+    run_check(parse_args(line.split(" "))?, space_config("prod"), "prod.servicebus.windows.net")
+}
+
+test "check ends with 0 for notices, 1 for problems, and 2 when it could not read everything" {
+    for (inner, code, found) in [("", 0u8, "Nothing stands out."), ("<MaxDeliveryCount>1</MaxDeliveryCount>", 0u8, "1 notice."), ("<ForwardTo>sb://prod.servicebus.windows.net/gone</ForwardTo>", 1u8, "forwarded to gone")] {
+        provide { std.tasks.PoolTasks, sb_client.AmqpNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
+            answer_url(listed_url("prod", "$$Resources/Queues"), 200, "<feed><entry><title>orders</title><content><QueueDescription>$inner</QueueDescription></content></entry></feed>")
+            answer_url(listed_url("prod", "$$Resources/Topics"), 200, "<feed></feed>")
+            let out = check_line("check")?
+            assert out.code() == code && out.text.contains(found)
+            assert check_line("check --json")?.text.contains("\"findings\"")
+        }
+    }
+    provide { std.tasks.PoolTasks, sb_client.AmqpNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sb_client.FixedToken("unused") } {
+        answer_url(listed_url("prod", "$$Resources/Queues"), 401, "")
+        let refused = check_line("check")?
+        assert refused.code() == 2u8 && refused.text.is_empty() && refused.note.contains("Could not read prod")
+    }
+    let call = parse_args(["check"])?
+    assert call.command == .Check && !call.command.changes() && !call.command.manages()
+}
+
+test "the sample data can be checked" {
+    provide { sb_core.MemRead(demo_store()) } {
+        let out = run_command(parse_args(["check", "--demo"])?, true)?
+        assert out.text.contains("failed message")
+    }
+}

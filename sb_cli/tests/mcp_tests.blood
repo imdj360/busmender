@@ -41,12 +41,12 @@ test "a client from before July 2026 can connect" {
     assert answers[1].contains("\"list_entities\"")
 }
 
-test "a current client finds eight tools, all marked read-only" {
+test "a current client finds nine tools, all marked read-only" {
     let answers = served(["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$META}}"], demo_store(), "")?
     assert answers.len() == 1
-    for name in ["list_entities", "peek_messages", "count_dead_letter_reasons", "trace_messages", "entity_settings", "list_filters", "try_filter", "list_sessions"] { assert answers[0].contains("\"name\":\"$name\"") }
-    assert answers[0].split("\"inputSchema\"").len() == 9
-    assert answers[0].split("\"readOnlyHint\":true").len() == 9 && answers[0].split("\"idempotentHint\":true").len() == 9 && answers[0].split("\"openWorldHint\":true").len() == 9
+    for name in ["list_entities", "peek_messages", "count_dead_letter_reasons", "trace_messages", "entity_settings", "check_namespace", "list_filters", "try_filter", "list_sessions"] { assert answers[0].contains("\"name\":\"$name\"") }
+    assert answers[0].split("\"inputSchema\"").len() == 10
+    assert answers[0].split("\"readOnlyHint\":true").len() == 10 && answers[0].split("\"idempotentHint\":true").len() == 10 && answers[0].split("\"openWorldHint\":true").len() == 10
 }
 
 test "tools answer with JSON" {
@@ -149,8 +149,8 @@ test "an assistant can send, but not purge" {
         defer b.stop()
         provide { sb_core.MemRead(store_with(2, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
             let list = served_with_changes(["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$META}}"])?
-            assert list.split("\"inputSchema\"").len() == 12
-            assert list.split("\"readOnlyHint\":true").len() == 9 && list.split("\"destructiveHint\":true").len() == 4
+            assert list.split("\"inputSchema\"").len() == 13
+            assert list.split("\"readOnlyHint\":true").len() == 10 && list.split("\"destructiveHint\":true").len() == 4
             assert !list.contains("purge") && !list.contains("delete_messages") && !list.contains("cancel_scheduled")
             assert list.contains("not from here")
             let sent = served_with_changes([tool_call(r#""name":"send_message","arguments":{"body":"hi","message_id":"m9","subject":"Paid","properties":["tenant=acme","amount:number=5"]}"#)])?
@@ -223,8 +223,8 @@ test "deleting needs its own option" {
             assert b.dlq_remaining() == 2
 
             let list = served_with_deletes([list_request()])?
-            assert list.split("\"inputSchema\"").len() == 14
-            assert list.split("\"readOnlyHint\":true").len() == 9 && list.split("\"destructiveHint\":true").len() == 6
+            assert list.split("\"inputSchema\"").len() == 15
+            assert list.split("\"readOnlyHint\":true").len() == 10 && list.split("\"destructiveHint\":true").len() == 6
             assert list.contains("\"delete_messages\"") && list.contains("\"cancel_scheduled_messages\"")
             assert !list.contains("purge") && !list.contains("delete_entity") && !list.contains("filter_")
             assert !list.contains("not from here")
@@ -392,5 +392,30 @@ test "the read tools answer as the command line does" {
         let words = line.split(" ")
         let printed = provide { sb_core.MemRead(demo_store()) } { run_command(parse_args(words)?, true)?.text }
         assert text_of(call(tool, "{\"entity\":\"${words[1]}\"}", demo_store(), "")?)? == printed
+    }
+}
+
+test "an assistant can check the namespace, and gives nothing to look at" {
+    let store = demo_store()
+    store.update_entity("orders", [sb_core.EntitySetting { name: "Status", value: "Disabled" }])?
+    let answer = call("check_namespace", "{}", store, "")?
+    assert answer.contains("Paused") && answer.contains("orders") && !answer.contains("\"isError\":true")
+    assert call("check_namespace", "{\"entity\":\"orders\"}", demo_store(), "")?.contains("\"isError\":true")
+}
+
+/// Refuses to list the namespace.
+layer NoList(store: sb_core.MemStore): sb_core.ServiceBusRead {
+    fn list_entities() -> Vec<sb_core.EntityInfo> fails { sb_core.SbError } { store.list_entities() }
+    fn entity_counts(path: str) -> sb_core.EntityCounts fails { sb_core.SbError } { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
+    fn describe(topic: str) -> Vec<sb_core.EntityDescription> fails { sb_core.SbError } { fail sb_core.SbError.EntityNotFound { path: "namespace" } }
+    fn rules(path: str) -> Vec<sb_core.SubscriptionRule> fails { sb_core.SbError } { store.rules(path)? }
+    fn entity_settings(path: str) -> Vec<sb_core.EntitySetting> fails { sb_core.SbError } { store.entity_settings(path)? }
+    fn peek(entity_path: str, sub_queue: sb_core.SubQueue, from_seq: u64, max_count: u32) -> Vec<sb_core.ServiceBusMessage> fails { sb_core.SbError } { store.peek(entity_path, sub_queue, from_seq, max_count)? }
+}
+
+test "a namespace that cannot be listed is an error for an assistant" {
+    provide { NoList(demo_store()) } {
+        let out = run_command(Invocation { command: .Check, json: true }, true)?
+        assert out.failed && out.text.starts_with("Could not read the namespace: ") && !out.text.contains("busmender") && out.note.is_empty()
     }
 }

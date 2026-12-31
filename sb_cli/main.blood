@@ -19,8 +19,12 @@ const HELP: str = """
       purge [entity]       Permanently delete all dead letters, or with --active the active messages
       move [entity]        Move all messages to another queue or topic
       copy [entity]        Copy chosen messages to another namespace; the originals stay
+      check                What does not work or may surprise, such as a forward to a missing queue.
+                           Ends with 0, 1 for problems, or 2 when it could not read everything
       overview             A report about the whole namespace: every queue, topic and subscription,
                            with settings and filters. --html is a web page, --json for scripts
+      export-emulator      Config.json for Microsoft's local emulator, with the same queues, topics,
+                           subscriptions and filters. Tells apart from it what differs there
       compare              What differs from another namespace: queues, topics, subscriptions,
                            their settings and filters. Only reads
       send [entity]        Send a message, now or later
@@ -90,6 +94,9 @@ const HELP: str = """
       --html               The report as a web page, such as 'busmender compare … --html > report.html'
       It ends with 0 when nothing differs, 1 when something does, and 2 when not everything
       could be compared. SQL filters are compared as text
+
+    export-emulator prints the file, such as 'busmender export-emulator > Config.json':
+      --filter <text>      Only queues and topics with this in their name. The emulator takes 50
 
     import also only tells what it would send, until you add --yes:
       --file <path>        The JSON file; --file - reads it from standard input
@@ -163,7 +170,7 @@ pub fn main() -> u8 {
         let trouble: u8 = 1u8
         try {
             let call = parse_args(std.os.args())?
-            if call.command is .Compare { .. } { trouble = INCOMPLETE }
+            if call.command is .Compare { .. } || call.command == .Check { trouble = INCOMPLETE }
             let out = match call.command {
                 .Help => Output { text: HELP }
                 .Templates => templates_output(sb_core.load_templates(sb_core.templates_path(our_folder()))?, call.json)
@@ -219,6 +226,10 @@ pub fn main() -> u8 {
                                 .Err(e) => fail failed(e)
                             }
                         }
+                    } else if call.command == .Check {
+                        run_check(call, cfg, if call.source is .Saved { name: saved } { saved.clone() } else { cfg.display_target() })
+                    } else if call.command is .ExportEmulator { filter } {
+                        run_export_emulator(cfg, if call.source is .Saved { name: saved } { saved.clone() } else { cfg.display_target() }, filter)
                     } else if call.command == .Overview {
                         run_overview(call, cfg, if call.source is .Saved { name: saved } { saved.clone() } else { cfg.display_target() })
                     } else if call.command is .Compare { to, .. } {

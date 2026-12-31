@@ -1,0 +1,51 @@
+namespace sb_core
+
+fn map_of(space: FakeSpace) -> str { overview_of(space).routing_map() }
+
+fn times(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+test "queues that pass nothing on need no map" {
+    assert map_of(FakeSpace { entities: [plain_queue("a"), plain_queue("b")] }).is_empty()
+    assert map_of(FakeSpace { entities: [described(.Topic, "news", [])], subscriptions: [("news", [])] }).is_empty()
+}
+
+test "a topic, its subscription and the targets are drawn from left to right" {
+    let s = topic_space([("ForwardTo", "archive"), ("ForwardDeadLetteredMessagesTo", "failed")], [sql_rule("eu", "a < 5")])
+    for q in ["archive", "failed", "alone"] { s.entities.push(plain_queue(q)) }
+    let map = map_of(s)
+    assert map.starts_with("<h2>How messages flow</h2>") && times(map, "<svg ") == 1 && times(map, "</svg>") == 1
+    assert times(map, "class=\"node ") == 4 && !map.contains(">alone<")
+    for name in ["orders", "billing", "archive", "failed"] { assert map.contains(">$name</text>") }
+    assert times(map, "class=\"line\"") == 2 && times(map, "class=\"line dead\"") == 1
+    assert map.contains(">Subscription, 1 filter<") && map.contains("eu: a &lt; 5") && !map.contains("a < 5")
+    let o = overview_of(topic_space([], [sql_rule("$$Default", "1=1")]))
+    assert o.routing_map().contains(">billing<") && !o.routing_map().contains("filter<")
+    assert overview_of(topic_space([], [])).routing_map().contains(">Subscription, no filter<")
+    assert o.to_html(ReportEnd { name: "dev", address: "" }, "").contains("<h2>How messages flow</h2>")
+}
+
+test "circles are drawn once and end" {
+    let map = queues([("a", [("ForwardTo", "b")]), ("b", [("ForwardTo", "A"), ("ForwardDeadLetteredMessagesTo", "a")]), ("self", [("ForwardTo", "self")])]).routing_map()
+    assert times(map, "<svg ") == 2 && times(map, "class=\"node ") == 3 && times(map, "class=\"line") == 4
+}
+
+test "a missing target, another namespace and a paused queue stand out, in words too" {
+    let map = queues([("a", [("ForwardTo", "gone"), ("ForwardDeadLetteredMessagesTo", "sb://other.servicebus.windows.net/x")]), ("b", [("ForwardTo", "GONE"), ("Status", "Disabled")])]).routing_map()
+    assert times(map, "class=\"node missing\"") == 1 && map.contains(">Does not exist<")
+    assert times(map, "class=\"node outside\"") == 1 && map.contains(">Other namespace<")
+    assert times(map, "class=\"node paused\"") == 1 && map.contains(">Queue, paused<")
+}
+
+test "names cannot add anything to the page, and long ones are shortened" {
+    let map = queues([("a", [("ForwardTo", "<script>x</script>&\"")]), ("b", [("ForwardTo", "a-very-long-name-of-a-queue-that-does-not-fit-é")])]).routing_map()
+    assert !map.contains("<script>") && map.contains("&lt;script&gt;")
+    assert map.contains("…") && map.contains("a-very-long-name-of-a-queue-that-does-not-fit-é</title>")
+}
+
+test "separate groups are separate drawings, and a very large one is only told" {
+    let list: Vec<(str, Vec<(str, str)>)> = [("x", [("ForwardTo", "y")]), ("y", [])]
+    for i in 0..90 { list.push(("q$i", [("ForwardTo", "sink")])) }
+    list.push(("sink", []))
+    let map = queues(list).routing_map()
+    assert times(map, "<svg ") == 1 && map.contains("91 queues, topics and subscriptions are too many")
+}

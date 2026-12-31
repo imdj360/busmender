@@ -56,6 +56,10 @@ pub fn parse_match(text: str) -> Vec<MessageProp> fails { SbError } {
     out
 }
 
+/// Whether it lets every message through. Azure refuses a match filter without conditions and a mere
+/// `TRUE`, so this is the only way to write it.
+fn RuleFilter.matches_all(f: RuleFilter) -> bool { f is .Sql { expression } && expression.replace(" ", "") == "1=1" }
+
 /// Reads one condition, whose value may contain commas.
 pub fn parse_condition(text: str) -> MessageProp fails { SbError } {
     let at = text.find("=") catch { NotFound => fail SbError.InvalidRule { reason: "a condition looks like key=value" } }
@@ -103,7 +107,7 @@ pub fn rules_note(rules: Vec<SubscriptionRule>) -> str {
     if rules.is_empty() { return "Without a filter, this subscription receives no messages." }
     if rules.len() == 1 { return "" }
     for r in rules {
-        if r.filter is .Sql { expression } && expression.replace(" ", "") == "1=1" {
+        if r.filter.matches_all() {
             return "'${r.name}' matches every message, so the other filters do not narrow anything. Delete it if they should."
         }
     }

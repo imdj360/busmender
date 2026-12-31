@@ -1,6 +1,13 @@
 namespace sb_app
 
-/// Reads a whole namespace in the background, for a report about it.
+/// What a namespace is read for.
+@derive(Copy, Eq)
+pub enum OverviewUse {
+    Page
+    Emulator
+}
+
+/// Reads a whole namespace in the background, for a page about it or for the settings of the emulator.
 @derive(std.Default)
 pub struct OverviewTask {
     /// Tells its answers from those of a comparison and of an earlier overview.
@@ -8,6 +15,9 @@ pub struct OverviewTask {
     config: sb_core.ConnectionConfig = sb_core.ConnectionConfig {}
     name: str = ""
     running: bool = false
+    /// What to save when it is read.
+    page: bool = false
+    emulator: bool = false
     run: sb_core.OverviewRun = sb_core.OverviewRun {}
 }
 
@@ -15,13 +25,23 @@ pub struct OverviewTask {
 pub struct OverviewReport {
     overview: sb_core.NamespaceOverview
     end: sb_core.ReportEnd
+    page: bool = true
+    emulator: bool = false
 }
 
-fn AppState.start_overview(mut s: AppState) {
-    if s.overview.running { return }
+fn AppState.start_overview(mut s: AppState, wanted: OverviewUse) {
+    let page = wanted == .Page
+    if s.overview.running {
+        // Reading it once is enough for both.
+        if s.overview.config == s.config {
+            s.overview.page = s.overview.page || page
+            s.overview.emulator = s.overview.emulator || !page
+        }
+        return
+    }
     s.last_compare_id += 1
-    s.overview = OverviewTask { id: s.last_compare_id, config: s.config.clone(), name: namespace_name(s.namespace_label, s.config), running: true, run: sb_core.OverviewRun.start() }
-    s.status_text = "Reading ${s.overview.name} for its overview…"
+    s.overview = OverviewTask { id: s.last_compare_id, config: s.config.clone(), name: namespace_name(s.namespace_label, s.config), running: true, page, emulator: !page, run: sb_core.OverviewRun.start() }
+    s.status_text = "Reading ${s.overview.name} for its ${if page { "overview" } else { "emulator settings" }}…"
     s.status_is_error = false
     if s.config.mode != .Demo { return }
     provide { sb_core.MemRead(s.mem_store.clone()) } {
@@ -47,28 +67,46 @@ priv fn AppState.finish_overview(mut s: AppState) {
     s.overview.running = false
     let failure = s.overview.run.failure()
     if !failure.is_empty() {
-        s.status_text = "Could not read ${s.overview.name} for its overview: $failure"
+        s.status_text = "Could not read ${s.overview.name} for its ${if s.overview.page { "overview" } else { "emulator settings" }}: $failure"
         s.status_is_error = true
         return
     }
-    s.pending_overview = .Some(OverviewReport { overview: s.overview.run.result(), end: sb_core.ReportEnd { name: s.overview.name.clone(), address: s.overview.config.display_target() } })
+    s.pending_overview = .Some(OverviewReport { overview: s.overview.run.result(), end: sb_core.ReportEnd { name: s.overview.name.clone(), address: s.overview.config.display_target() }, page: s.overview.page, emulator: s.overview.emulator })
 }
 
-/// Saves the overview that was read in `dir`. Returns whether there was one.
+/// Saves in `dir` what was asked about the namespace that was read. Returns whether there was
+/// something.
 pub fn AppState.save_overview(mut s: AppState, dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let .Some(r) = std.mem.take(mut s.pending_overview) else { return false }
-    let page = r.overview.to_html(r.end, sb_core.utc_text((std.time.wall_ns() / 1_000_000).to_u64()))
+    let said: Vec<str> = []
     try {
-        let path = unused_path("$dir/${sb_core.report_name("overview", [r.end.name.clone()], utc_stamp())}", "html")?
-        std.sys.Fs.write_atomic(path, std.bytes.of_str(page).view_of())?
-        let gaps = if r.overview.unread.is_empty() { "" } else { ". Not everything could be read; the page says what" }
-        s.status_text = "Saved the overview of ${r.end.name} as $path$gaps"
+        if r.page { said.push(save_overview_page(r, dir)?) }
+        if r.emulator { said.push(save_emulator_config(r, dir)?) }
+        s.status_text = std.text.join(said, ". ")
         s.status_is_error = false
     } catch {
         std.sys.IoError { kind, .. } => {
-            s.status_text = "Could not save the overview in $dir: $kind"
+            s.status_text = "Could not save ${if r.page && said.is_empty() { "the overview" } else { "the emulator settings" }} in $dir: $kind"
             s.status_is_error = true
         }
     }
     true
+}
+
+priv fn save_overview_page(r: OverviewReport, dir: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let page = r.overview.to_html(r.end, sb_core.utc_text((std.time.wall_ns() / 1_000_000).to_u64()))
+    let path = unused_path("$dir/${sb_core.report_name("overview", [r.end.name.clone()], utc_stamp())}", "html")?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(page).view_of())?
+    "Saved the overview of ${r.end.name} as $path${if r.overview.unread.is_empty() { "" } else { ". Not everything could be read; the page says what" }}"
+}
+
+/// What differs in the emulator goes into a text file, as JSON has no place for it.
+priv fn save_emulator_config(r: OverviewReport, dir: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let made = r.overview.to_emulator_config("")
+    let path = unused_path("$dir/${sb_core.report_name("emulator", [r.end.name.clone()], utc_stamp())}", "json")?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("${made.json}\n").view_of())?
+    if made.notes.is_empty() { return "Saved the emulator settings of ${r.end.name} as $path" }
+    let notes = unused_path("${path[0..path.len() - 5]}-notes", "txt")?
+    std.sys.Fs.write_atomic(notes, std.bytes.of_str("${std.text.join(made.notes, "\n")}\n").view_of())?
+    "Saved the emulator settings of ${r.end.name} as $path. ${if made.starts { "What differs from Azure is in $notes" } else { "The emulator will not start with it; $notes says why" }}"
 }

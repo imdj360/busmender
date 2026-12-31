@@ -1,0 +1,294 @@
+namespace sb_core
+
+@derive(Copy, Eq, Hash)
+pub enum HealthSeverity {
+    /// Something does not work, or messages get lost.
+    Problem
+    /// It may be on purpose.
+    Notice
+}
+
+/// Something in a namespace that deserves a look.
+@derive(Eq)
+pub struct Finding {
+    severity: HealthSeverity
+    kind: EntityKind
+    path: str
+    /// A few words that are the same for every finding of this sort.
+    summary: str
+    detail: str
+    /// About the messages that are there now, which may be gone in a minute.
+    passing: bool = false
+}
+
+/// How often Azure passes a message on before it gives up.
+const MAX_FORWARDS: u64 = 4
+
+/// An entity and where its messages go from there, by position in the overview.
+struct ForwardNode {
+    /// The queue or topic that it forwards to.
+    forward: Option<u64> = .None
+    /// The one that its failed messages go to.
+    failed: Option<u64> = .None
+    /// The subscriptions of a topic.
+    fans_out: Vec<u64> = []
+    /// Whether another entity forwards to it.
+    is_target: bool = false
+}
+
+/// What stands out in a namespace, problems first. What was not read is not judged.
+pub fn check_health(o: NamespaceOverview) -> Vec<Finding> {
+    let places: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..o.entities.len() { let _ = places.insert(std.text.ascii_lower_str(o.entities[i].path), i) }
+    let found: Vec<Finding> = []
+    for i in 0..o.entities.len() {
+        let e = o.entities[i]
+        for (name, what) in [("ForwardTo", "Messages"), ("ForwardDeadLetteredMessagesTo", "Failed messages")] {
+            let target = setting_in(e.settings, name)
+            // Another namespace has a whole address, and cannot be seen from here.
+            if target.is_empty() || target.contains("://") { continue }
+            if send_target(target) != target {
+                found.push(about(e, .Problem, "Forwards to a subscription", "$what are forwarded to $target. Only queues and topics can take them."))
+                continue
+            }
+            let at: Option<u64> = try places.get(std.text.ascii_lower_str(target))
+            let .Some(t) = at else {
+                found.push(about(e, .Problem, "Forward target is missing", "$what are forwarded to $target, which does not exist."))
+                continue
+            }
+            let why = match setting_in(o.entities[t].settings, "Status") {
+                "Disabled" => "it is paused"
+                "SendDisabled" => "sending is switched off"
+                _ => ""
+            }
+            if !why.is_empty() { found.push(about(e, .Problem, "Forward target takes nothing", "$what are forwarded to $target, which takes no messages: $why.")) }
+        }
+        o.check_receivers(e, mut found)
+        check_settings_of(e, mut found)
+        check_waiting(e, mut found)
+    }
+    let nodes = o.forward_nodes(places)
+    o.find_circles(nodes, mut found)
+    o.find_long_chains(nodes, mut found)
+    let out: Vec<Finding> = []
+    for level in [HealthSeverity.Problem, HealthSeverity.Notice] { for f in found { if f.severity == level { out.push(f.clone()) } } }
+    out
+}
+
+priv fn about(e: EntityDescription, severity: HealthSeverity, summary: str, detail: str) -> Finding { Finding { severity, kind: e.kind, path: e.path.clone(), summary: summary.clone(), detail: detail.clone() } }
+
+priv fn now_about(e: EntityDescription, summary: str, detail: str) -> Finding { Finding { severity: .Notice, kind: e.kind, path: e.path.clone(), summary: summary.clone(), detail: detail.clone(), passing: true } }
+
+/// Whether the messages of a topic, or of a subscription, reach anyone.
+priv fn NamespaceOverview.check_receivers(o: NamespaceOverview, e: EntityDescription, mut found: Vec<Finding>) {
+    if e.kind == .Topic {
+        let start = "${std.text.ascii_lower_str(e.path)}/subscriptions/"
+        let read = !o.unread.any({ u => u.what == "the subscriptions of ${e.path}" })
+        if read && !o.entities.any({ x => x.kind == .Subscription && std.text.ascii_lower_str(x.path).starts_with(start) }) {
+            found.push(about(e, .Notice, "No subscriptions", "It has no subscriptions, so messages sent to it are lost."))
+        }
+        return
+    }
+    if e.kind != .Subscription { return }
+    for f in o.filters {
+        if f.path != e.path { continue }
+        if f.rules.is_empty() { found.push(about(e, .Problem, "No filter", "It has no filter, so it receives nothing.")) }
+        for r in f.rules {
+            if !lets_all_through(r) || f.rules.len() < 2 { continue }
+            found.push(about(e, .Problem, "Filters without effect", "Its filter ${r.name} lets every message through, so its other filters have no effect."))
+            break
+        }
+    }
+}
+
+/// Whether the rule only lets messages through, all of them.
+priv fn lets_all_through(r: SubscriptionRule) -> bool { r.action.trim().is_empty() && r.filter.matches_all() }
+
+priv fn check_settings_of(e: EntityDescription, mut found: Vec<Finding>) {
+    let state = match setting_in(e.settings, "Status") {
+        "Disabled" => ("Paused", "It is paused: nobody can send or receive.")
+        "SendDisabled" => ("Partly paused", "Sending is switched off.")
+        "ReceiveDisabled" => ("Partly paused", "Receiving is switched off.")
+        _ => ("", "")
+    }
+    let (word, sentence) = state
+    if !word.is_empty() { found.push(about(e, .Notice, word, sentence)) }
+    if setting_in(e.settings, "MaxDeliveryCount") == "1" { found.push(about(e, .Notice, "No second try", "A message moves to Failed after its first failed try.")) }
+    let life = duration_text(setting_in(e.settings, "AutoDeleteOnIdle"))
+    if !life.is_empty() && life != "never" { found.push(about(e, .Notice, "Deleted when unused", "Azure deletes it when nobody uses it for $life.")) }
+}
+
+priv fn check_waiting(e: EntityDescription, mut found: Vec<Finding>) {
+    let status = setting_in(e.settings, "Status")
+    let n = e.counts.active
+    if n > 0 && (status == "Disabled" || status == "ReceiveDisabled") {
+        found.push(now_about(e, "Messages wait", "${if n == 1 { "1 message waits" } else { "$n messages wait" }}, and nobody can receive ${if n == 1 { "it" } else { "them" }}."))
+    }
+    let dead = e.counts.dead_letter
+    if dead > 0 { found.push(now_about(e, "Failed messages", "It has ${if dead == 1 { "1 failed message" } else { "$dead failed messages" }}.")) }
+}
+
+priv fn NamespaceOverview.forward_nodes(o: NamespaceOverview, places: Map<str, u64>) -> Vec<ForwardNode> {
+    let nodes: Vec<ForwardNode> = []
+    for _ in o.entities { nodes.push(ForwardNode {}) }
+    for i in 0..o.entities.len() {
+        let e = o.entities[i]
+        let target: Option<u64> = try places.get(std.text.ascii_lower_str(setting_in(e.settings, "ForwardTo")))
+        if target is .Some(t) {
+            nodes[i].forward = .Some(t)
+            nodes[t].is_target = true
+        }
+        nodes[i].failed = try places.get(std.text.ascii_lower_str(setting_in(e.settings, "ForwardDeadLetteredMessagesTo")))
+        if e.kind != .Subscription { continue }
+        let topic: Option<u64> = try places.get(std.text.ascii_lower_str(send_target(e.path)))
+        if topic is .Some(t) { nodes[t].fans_out.push(i) }
+    }
+    nodes
+}
+
+fn ForwardNode.next(n: ForwardNode) -> Vec<u64> {
+    let out = n.fans_out.clone()
+    if n.forward is .Some(t) { out.push(t) }
+    out
+}
+
+priv fn NamespaceOverview.chain_text(o: NamespaceOverview, chain: Vec<u64>) -> str {
+    std.text.join(chain.map({ i => o.entities[i].path.clone() }), " → ")
+}
+
+/// Follows every way once, also that of failed messages, and tells each circle where it was found
+/// first.
+priv fn NamespaceOverview.find_circles(o: NamespaceOverview, nodes: Vec<ForwardNode>, mut found: Vec<Finding>) {
+    // 0 is new, 1 is on the way that is followed, and 2 is done.
+    let state: Vec<u8> = Vec.filled(nodes.len(), 0u8)
+    for first in 0..nodes.len() {
+        if state[first] != 0 { continue }
+        let way: Vec<u64> = [first]
+        let tried: Vec<u64> = [0u64]
+        state[first] = 1u8
+        while !way.is_empty() {
+            let at = way[way.len() - 1]
+            let choices = nodes[at].next()
+            if nodes[at].failed is .Some(f) && !choices.contains(f) { choices.push(f) }
+            let k = tried[tried.len() - 1]
+            if k == choices.len() {
+                state[at] = 2u8
+                way = way.slice(0, way.len() - 1)
+                tried = tried.slice(0, tried.len() - 1)
+                continue
+            }
+            tried[tried.len() - 1] = k + 1
+            let to = choices[k]
+            if state[to] == 0 {
+                state[to] = 1u8
+                way.push(to)
+                tried.push(0)
+            } else if state[to] == 1 {
+                let circle: Vec<u64> = []
+                for x in way { if x == to || !circle.is_empty() { circle.push(x) } }
+                circle.push(to)
+                found.push(about(o.entities[to], .Problem, "Forwards in a circle", "Messages are forwarded in a circle: ${o.chain_text(circle)}."))
+            }
+        }
+    }
+}
+
+/// Tells each chain that is too long where it starts.
+priv fn NamespaceOverview.find_long_chains(o: NamespaceOverview, nodes: Vec<ForwardNode>, mut found: Vec<Finding>) {
+    for first in 0..nodes.len() {
+        if nodes[first].is_target || nodes[first].forward is .None { continue }
+        // The most hops with which each entity was reached, so that no way is followed twice.
+        let reached: Map<u64, u64> = Map.new<u64, u64>()
+        let ways: Vec<(Vec<u64>, u64)> = [([first], 0u64)]
+        while !ways.is_empty() {
+            let (way, hops) = ways[ways.len() - 1].clone()
+            ways = ways.slice(0, ways.len() - 1)
+            if hops > MAX_FORWARDS {
+                found.push(about(o.entities[first], .Problem, "Too many forwards", "Messages are forwarded more than $MAX_FORWARDS times in a row, and Azure stops after $MAX_FORWARDS: ${o.chain_text(way)}."))
+                break
+            }
+            let at = way[way.len() - 1]
+            let before: Option<u64> = try reached.get(at)
+            if before is .Some(b) && b >= hops { continue }
+            let _ = reached.insert(at, hops)
+            for to in nodes[at].next() {
+                // Circles are told on their own.
+                if way.contains(to) { continue }
+                let longer = way.clone()
+                longer.push(to)
+                let is_hop = nodes[at].forward is .Some(t) && t == to
+                ways.push((longer, if is_hop { hops + 1 } else { hops }))
+            }
+        }
+    }
+}
+
+pub struct HealthReport {
+    findings: Vec<Finding> = []
+    unread: Vec<UnreadPart> = []
+}
+
+pub fn HealthReport.of(o: NamespaceOverview) -> HealthReport { HealthReport { findings: check_health(o), unread: o.unread.clone() } }
+
+pub fn HealthReport.count(r: HealthReport, level: HealthSeverity) -> u64 { r.findings.filter({ f => f.severity == level }).len() }
+
+pub fn HealthReport.summary(r: HealthReport) -> str {
+    let problems = r.count(.Problem)
+    let notices = r.count(.Notice)
+    if problems + notices == 0 { return if r.unread.is_empty() { "Nothing stands out." } else { "Nothing stands out in what could be read." } }
+    let parts: Vec<str> = []
+    if problems > 0 { parts.push(counted(problems, "problem", "problems")) }
+    if notices > 0 { parts.push(counted(notices, "notice", "notices")) }
+    "${std.text.join(parts, " and ")}."
+}
+
+/// The report as plain text, one finding on each line.
+pub fn HealthReport.text(r: HealthReport) -> str {
+    let out = r.summary()
+    for (level, title) in [(HealthSeverity.Problem, "Problems"), (HealthSeverity.Notice, "Notices")] {
+        if r.count(level) == 0 { continue }
+        out.push("\n\n$title:")
+        for f in r.findings { if f.severity == level { out.push("\n  ${f.kind.word()} ${f.path}: ${f.detail}") } }
+    }
+    if !r.unread.is_empty() { out.push("\n\nCould not read:") }
+    for u in r.unread { out.push("\n  ${one_line(u.text("", ""))}") }
+    out
+}
+
+pub fn HealthReport.to_json(r: HealthReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("problems", r.count(.Problem))
+    w.field_u64("notices", r.count(.Notice))
+    w.key("findings")
+    write_findings(mut w, r.findings)
+    w.key("notRead")
+    write_unread(mut w, r.unread)
+    w.end_object()
+    let compact = w.finish()
+    std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+}
+
+fn write_findings(mut w: std.json.Writer, findings: Vec<Finding>) {
+    w.begin_array()
+    for f in findings {
+        w.begin_object()
+        w.field_str("severity", if f.severity == .Problem { "problem" } else { "notice" })
+        w.field_str("kind", f.kind.word())
+        w.field_str("entity", f.path)
+        w.field_str("summary", f.summary)
+        w.field_str("detail", f.detail)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// What stands out about the setup, without the messages that are there now.
+fn NamespaceOverview.lasting_findings(o: NamespaceOverview) -> Vec<Finding> { check_health(o).filter { f => !f.passing } }
+
+/// The part of the overview page about what stands out, or nothing.
+fn NamespaceOverview.things_to_check(o: NamespaceOverview) -> str {
+    let rows = ""
+    for f in o.lasting_findings() { rows.push(cells([(if f.severity == .Problem { "Problem" } else { "Notice" }, f.severity != .Problem), ("${f.kind.word()} ${f.path}", false), (f.detail.clone(), false)])) }
+    if rows.is_empty() { "" } else { "<h2>Things to check</h2>\n<table class=\"look\">\n<tr><th>Severity</th><th>Where</th><th>What</th></tr>\n$rows</table>\n" }
+}

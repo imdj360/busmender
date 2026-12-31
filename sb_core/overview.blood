@@ -7,7 +7,7 @@ pub struct SubscriptionFilters {
     rules: Vec<SubscriptionRule>
 }
 
-/// Everything that is set up in a namespace. Holds no messages, counts or keys.
+/// Everything that is set up in a namespace. Holds no messages or keys, and its reports leave out the counts.
 pub struct NamespaceOverview {
     /// Queues, then topics that are each followed by their subscriptions.
     entities: Vec<EntityDescription> = []
@@ -111,7 +111,18 @@ pub fn NamespaceOverview.summary(o: NamespaceOverview) -> str {
     out
 }
 
-priv fn NamespaceOverview.filters_of(o: NamespaceOverview, path: str) -> Vec<SubscriptionRule> {
+fn write_unread(mut w: std.json.Writer, unread: Vec<UnreadPart>) {
+    w.begin_array()
+    for u in unread {
+        w.begin_object()
+        w.field_str("what", u.what)
+        w.field_str("error", u.error)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+fn NamespaceOverview.filters_of(o: NamespaceOverview, path: str) -> Vec<SubscriptionRule> {
     for f in o.filters { if f.path == path { return f.rules.clone() } }
     []
 }
@@ -126,6 +137,7 @@ pub fn NamespaceOverview.to_html(o: NamespaceOverview, end: ReportEnd, when: str
         for u in o.unread { out.push("<li>${escaped(u.text("", ""))}</li>\n") }
         out.push("</ul>\n")
     }
+    out.push(o.things_to_check())
     for (kind, heading, names) in [
         (EntityKind.Queue, "Queues", vec_of(["Status", "LockDuration", "DefaultMessageTimeToLive", "MaxDeliveryCount", "RequiresSession"])),
         (EntityKind.Topic, "Topics", vec_of(["Status", "DefaultMessageTimeToLive", "RequiresDuplicateDetection"])),
@@ -133,6 +145,7 @@ pub fn NamespaceOverview.to_html(o: NamespaceOverview, end: ReportEnd, when: str
     ] {
         out.push(o.glance(kind, heading, names))
     }
+    out.push(o.routing_map())
     out.push(o.forwarding())
     if !o.entities.is_empty() { out.push("<h2>All settings</h2>\n") }
     for i in 0..o.entities.len() {
@@ -220,15 +233,10 @@ pub fn NamespaceOverview.to_json(o: NamespaceOverview) -> str {
         w.end_object()
     }
     w.end_array()
+    w.key("findings")
+    write_findings(mut w, o.lasting_findings())
     w.key("notRead")
-    w.begin_array()
-    for u in o.unread {
-        w.begin_object()
-        w.field_str("what", u.what)
-        w.field_str("error", u.error)
-        w.end_object()
-    }
-    w.end_array()
+    write_unread(mut w, o.unread)
     w.end_object()
     let compact = w.finish()
     std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }

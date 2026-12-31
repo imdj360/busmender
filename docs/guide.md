@@ -304,9 +304,26 @@ The command line can do this too, for example before a release: `busmender compa
 
 Click **···** at the top right, then **Save Overview**. BusMender reads the whole namespace and saves a web page about it in your Downloads folder: every queue, topic and subscription with all settings, the filters, and what forwards to where. Use it as documentation, for a handover, or to keep how things were before a big change. You can go on working meanwhile; the bottom of the window says when it is ready.
 
+The page starts with **Things to check**, if there are any: a forward to a queue that is missing or paused, forwarding in a circle, filters that have no effect, a topic without subscriptions, and settings that may surprise you.
+
+**How messages flow** draws the topics with their subscriptions, and what forwards to where. Click a box to go to its settings.
+
 It holds no messages, no message counts and no keys. It does hold the names of your queues, your filters and your user metadata, so share it with care.
 
-On the command line, `busmender overview --html > overview.html` does the same, and `--json` is for scripts.
+On the command line, `busmender overview --html > overview.html` does the same, and `--json` is for scripts. `busmender check` only tells what to check, together with failed messages and messages that nobody can receive. It ends with 0 when there is no problem, 1 when there is one, and 2 when it could not read everything.
+
+## Use the same queues in Microsoft's local emulator
+
+Microsoft's [Service Bus emulator](https://learn.microsoft.com/azure/service-bus-messaging/overview-emulator) runs on your own computer. It reads its queues from a file, `Config.json`, which is a lot of work to write by hand. Click **···** at the top right, then **Save for Emulator**. BusMender writes that file for the namespace that is open: queues, topics, subscriptions, filters and forwards, without messages or keys. Give it the name `Config.json` where your emulator looks for it.
+
+The emulator can do less than Azure, and does not start when a value is too high. BusMender lowers those values, and saves a second file that says what differs:
+
+- Messages are kept for at most 1 hour, duplicates are found for at most 5 minutes, and a message is tried at most 10 times.
+- Nothing is paused, partitioned or deleted when unused. Size limits and user metadata are left out.
+- Forwards to another namespace, or to a queue that does not exist, are left out.
+- It takes at most 50 queues and topics, and for each topic 50 subscriptions and 70 SQL filters. For a larger namespace, choose a part on the command line.
+
+On the command line, `busmender export-emulator > Config.json` writes the file and prints what differs. `--filter orders` takes only the queues and topics with `orders` in their name.
 
 ## Create and change queues, topics and subscriptions
 
@@ -412,9 +429,9 @@ It never writes down message bodies, the values of properties, or keys. The file
 
 ## From an AI assistant
 
-`busmender mcp` lets an assistant look at one namespace, with eight tools that cannot change anything:
+`busmender mcp` lets an assistant look at one namespace, with nine tools that cannot change anything:
 
 - **Messages:** list the queues, topics and subscriptions, look at messages, count failures by reason, and follow one ID through all queues.
-- **Why a message did not arrive:** read the settings of an entity and the filters of a subscription, try a filter without saving it, and list the sessions that have messages.
+- **Why a message did not arrive:** check the whole namespace for mistakes, read the settings of an entity and the filters of a subscription, try a filter without saving it, and list the sessions that have messages.
 
 It cannot see keys or the state of a session. The assistant, and the company that runs it, see what it reads. [The README](../README.md#from-an-ai-assistant) shows how to add it, and how to allow more.

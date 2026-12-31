@@ -372,7 +372,7 @@ pub fn MemStore.describe(s: MemStore, topic: str) -> Vec<EntityDescription> fail
     let out: Vec<EntityDescription> = []
     for b in s.buckets {
         if b.entity.parent_topic != topic { continue }
-        out.push(EntityDescription { kind: b.entity.kind, path: b.entity.path.clone(), settings: s.entity_settings(b.entity.path)? })
+        out.push(EntityDescription { kind: b.entity.kind, path: b.entity.path.clone(), settings: s.entity_settings(b.entity.path)?, counts: EntityCounts { active: b.active.len(), dead_letter: b.dlq.len() } })
     }
     out
 }

@@ -57,6 +57,11 @@ pub enum Command {
     Compare { filter: str, to: Destination }
     /// A report about every queue, topic and subscription, with their settings and filters.
     Overview
+    /// `Config.json` for Microsoft's local emulator, with the queues and topics that have `filter` in
+    /// their name.
+    ExportEmulator { filter: str }
+    /// What does not work or may surprise in the namespace, such as a forward to a missing queue.
+    Check
     /// A `body` of `-` stands for standard input.
     /// `at` is when to deliver it, as the user wrote it.
     Send { entity: str, draft: sb_core.MessageDraft, at: Option<str> }
@@ -377,6 +382,11 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             if to.is_empty() { fail UsageError { detail: "--to is missing; it takes the queue or topic to copy the messages to" } }
             if destinations.len() != 1 { fail UsageError { detail: "say which namespace to copy to with one of --to-saved or --to-namespace" } }
             Command.CopyAcross { entity, sub_queue, seqs, target: to, to: destinations[0].clone(), confirmed }
+        }
+        "check" => Command.Check
+        "export-emulator" => {
+            options.push("--filter")
+            Command.ExportEmulator { filter }
         }
         "overview" => {
             options.push("--html")

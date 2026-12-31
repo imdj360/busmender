@@ -1,0 +1,225 @@
+namespace sb_core
+
+/// A box in the map: a queue, topic or subscription, or a target that is not in the namespace.
+struct RouteNode {
+    label: str
+    /// What it is, below its name.
+    word: str
+    style: str = "queue"
+    /// The whole name and the filters, shown when pointing at it.
+    title: str
+    /// Where the page describes it; empty for a target that is not in the namespace.
+    link: str = ""
+    column: u64 = 0
+    y: u64 = 0
+}
+
+/// A way that messages take.
+@derive(Copy)
+struct RouteLine {
+    from: u64
+    to: u64
+    /// Only for failed messages.
+    dead: bool = false
+    /// Closes a circle, so it does not count for the order from left to right.
+    back: bool = false
+}
+
+@derive(std.Default)
+struct RouteMap {
+    nodes: Vec<RouteNode> = []
+    lines: Vec<RouteLine> = []
+    /// For each node, the lines that leave it.
+    leaving: Vec<Vec<u64>> = []
+    /// 0 is new, 1 is on the way that is followed, and 2 is done.
+    state: Vec<u8> = []
+    next_y: u64 = 0
+}
+
+// All in pixels.
+const NODE_WIDTH: u64 = 190
+const NODE_HEIGHT: u64 = 44
+const COLUMN_WIDTH: u64 = 280
+const ROW_HEIGHT: u64 = 60
+const MAP_EDGE: u64 = 12
+
+/// Larger groups cannot be read any more.
+const MAX_DRAWN: u64 = 80
+
+/// The part of the overview page that draws where messages go, one drawing for each group that is
+/// connected. Empty when nothing passes messages on.
+fn NamespaceOverview.routing_map(o: NamespaceOverview) -> str {
+    let m = o.route_map()
+    if m.lines.is_empty() { return "" }
+    let out = "<h2>How messages flow</h2>\n<p class=\"muted\">Solid lines are for all messages, dashed lines only for those that failed.</p>\n"
+    for group in m.groups() {
+        if group.len() > MAX_DRAWN {
+            out.push("<p>${group.len()} queues, topics and subscriptions are too many to draw together. The tables below have them all. One of them is ${escaped(m.nodes[group[0]].label)}.</p>\n")
+            continue
+        }
+        m.arrange(group)
+        out.push(m.drawing(group))
+    }
+    out
+}
+
+/// The nodes start with the entities of the overview, in the same order.
+priv fn NamespaceOverview.route_map(o: NamespaceOverview) -> RouteMap {
+    let m = RouteMap {}
+    let places: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..o.entities.len() {
+        let e = o.entities[i]
+        let _ = places.insert(std.text.ascii_lower_str(e.path), i)
+        let status = setting_in(e.settings, "Status")
+        let state = if status == "Disabled" { ", paused" } else if status.ends_with("Disabled") { ", partly paused" } else { "" }
+        let kind = match e.kind {
+            .Queue => "queue"
+            .Topic => "topic"
+            .Subscription => "subscription"
+        }
+        let name = if e.kind == .Subscription { e.path[send_target(e.path).len() + "/Subscriptions/".len()..].clone() } else { e.path.clone() }
+        m.nodes.push(RouteNode { label: name, word: "${e.kind.word()}$state", style: if state.is_empty() { kind } else { "paused" }, title: e.path.clone(), link: "#e$i" })
+    }
+    for i in 0..o.entities.len() {
+        let e = o.entities[i]
+        if e.kind == .Subscription {
+            let topic: Option<u64> = try places.get(std.text.ascii_lower_str(send_target(e.path)))
+            if topic is .Some(t) {
+                let rules = o.filters_of(e.path)
+                let read = o.filters.any({ f => f.path == e.path })
+                if read && !(rules.len() == 1 && lets_all_through(rules[0])) {
+                    m.nodes[i].word.push(if rules.is_empty() { ", no filter" } else { ", ${counted(rules.len(), "filter", "filters")}" })
+                    for r in rules { m.nodes[i].title.push("\n${r.name}: ${r.filter.text()}") }
+                }
+                m.lines.push(RouteLine { from: t, to: i })
+            }
+        }
+        for (setting, dead) in [("ForwardTo", false), ("ForwardDeadLetteredMessagesTo", true)] {
+            let target = setting_in(e.settings, setting)
+            if target.is_empty() { continue }
+            let key = std.text.ascii_lower_str(target)
+            let known: Option<u64> = try places.get(key)
+            let to = if known is .Some(t) { t } else {
+                let away = target.contains("://")
+                let _ = places.insert(key, m.nodes.len())
+                m.nodes.push(RouteNode { label: target.clone(), word: if away { "Other namespace" } else { "Does not exist" }, style: if away { "outside" } else { "missing" }, title: target.clone() })
+                m.nodes.len() - 1
+            }
+            m.lines.push(RouteLine { from: i, to, dead })
+        }
+    }
+    for _ in m.nodes {
+        m.leaving.push([])
+        m.state.push(0u8)
+    }
+    for i in 0..m.lines.len() { m.leaving[m.lines[i].from].push(i) }
+    m
+}
+
+/// The nodes that are connected in any direction, without those that stand alone.
+priv fn RouteMap.groups(m: RouteMap) -> Vec<Vec<u64>> {
+    let beside: Vec<Vec<u64>> = []
+    for _ in m.nodes { beside.push([]) }
+    for l in m.lines {
+        beside[l.from].push(l.to)
+        beside[l.to].push(l.from)
+    }
+    let taken: Vec<bool> = Vec.filled(m.nodes.len(), false)
+    let out: Vec<Vec<u64>> = []
+    for first in 0..m.nodes.len() {
+        if taken[first] || beside[first].is_empty() { continue }
+        taken[first] = true
+        let group: Vec<u64> = [first]
+        let at: u64 = 0
+        while at < group.len() {
+            for to in beside[group[at]] {
+                if taken[to] { continue }
+                taken[to] = true
+                group.push(to)
+            }
+            at += 1
+        }
+        group.sort()
+        out.push(group)
+    }
+    out
+}
+
+/// Gives each node of the group a column and a height.
+priv fn RouteMap.arrange(mut m: RouteMap, group: Vec<u64>) {
+    m.next_y = MAP_EDGE
+    let is_target: Vec<bool> = Vec.filled(m.nodes.len(), false)
+    for l in m.lines { is_target[l.to] = true }
+    for i in group { if !is_target[i] { m.follow(i) } }
+    // Only circles are left.
+    for i in group { if m.state[i] == 0 { m.follow(i) } }
+    let moved = true
+    while moved {
+        moved = false
+        for i in group {
+            for n in m.leaving[i].clone() {
+                let l = m.lines[n]
+                if l.back || m.nodes[l.to].column > m.nodes[i].column { continue }
+                m.nodes[l.to].column = m.nodes[i].column + 1
+                moved = true
+            }
+        }
+    }
+}
+
+/// Puts what comes after a node below each other, and the node itself in the middle beside it.
+priv fn RouteMap.follow(mut m: RouteMap, i: u64) {
+    m.state[i] = 1u8
+    let after: Vec<u64> = []
+    for n in m.leaving[i].clone() {
+        let to = m.lines[n].to
+        if m.state[to] == 1 { m.lines[n].back = true }
+        if m.state[to] != 0 { continue }
+        m.follow(to)
+        after.push(to)
+    }
+    m.state[i] = 2u8
+    if after.is_empty() {
+        m.nodes[i].y = m.next_y
+        m.next_y += ROW_HEIGHT
+    } else {
+        m.nodes[i].y = (m.nodes[after[0]].y + m.nodes[after[after.len() - 1]].y) / 2
+    }
+}
+
+/// The first and the last letters of a name that is too long for its box.
+priv fn fitting(name: str) -> str {
+    if name.len() <= 25 { return name.clone() }
+    let tail = name.floor_char_boundary(name.len() - 11)
+    "${name[0..name.floor_char_boundary(13)]}…${name[tail..]}"
+}
+
+priv fn RouteMap.drawing(m: RouteMap, group: Vec<u64>) -> str {
+    let columns: u64 = 0
+    for i in group { columns = std.num.max(columns, m.nodes[i].column + 1) }
+    let width = (columns - 1) * COLUMN_WIDTH + NODE_WIDTH + 4 * MAP_EDGE
+    let height = m.next_y + MAP_EDGE
+    let out = "<div class=\"diagram\"><svg width=\"$width\" height=\"$height\" viewBox=\"0 0 $width $height\">\n"
+    for i in group { for n in m.leaving[i] { out.push(m.line_drawing(m.lines[n])) } }
+    for i in group {
+        let n = m.nodes[i]
+        let (x, y) = (2 * MAP_EDGE + n.column * COLUMN_WIDTH, n.y)
+        let shape = "<g class=\"node ${n.style}\"><title>${escaped(n.title)}</title><rect x=\"$x\" y=\"$y\" width=\"$NODE_WIDTH\" height=\"$NODE_HEIGHT\" rx=\"${if n.style == "topic" { "22" } else { "4" }}\"/><text x=\"${x + 14}\" y=\"${y + 19}\">${escaped(fitting(n.label))}</text><text class=\"word\" x=\"${x + 14}\" y=\"${y + 35}\">${n.word}</text></g>"
+        out.push(if n.link.is_empty() { "$shape\n" } else { "<a href=\"${n.link}\">$shape</a>\n" })
+    }
+    "$out</svg></div>\n"
+}
+
+priv fn RouteMap.line_drawing(m: RouteMap, l: RouteLine) -> str {
+    let a = m.nodes[l.from]
+    let b = m.nodes[l.to]
+    // Both lines between the same boxes stay visible.
+    let middle = NODE_HEIGHT / 2 + if l.dead { 8 } else { 0 }
+    let (x1, y1) = (2 * MAP_EDGE + a.column * COLUMN_WIDTH + NODE_WIDTH, a.y + middle)
+    let (x2, y2) = (2 * MAP_EDGE + b.column * COLUMN_WIDTH, b.y + middle)
+    let path = if l.back {
+        let low = std.num.max(a.y, b.y) + NODE_HEIGHT + 8
+        "M$x1 $y1 C${x1 + 24} $y1 ${x1 + 24} $low $x1 $low L$x2 $low C${x2 - 24} $low ${x2 - 24} $y2 $x2 $y2"
+    } else { "M$x1 $y1 C${x1 + 45} $y1 ${x2 - 45} $y2 $x2 $y2" }
+    "<g class=\"line${if l.dead { " dead" } else { "" }}\"><path d=\"$path\"/><path class=\"tip\" d=\"M${x2 - 8} ${y2 - 4} L$x2 $y2 L${x2 - 8} ${y2 + 4} Z\"/></g>\n"
+}

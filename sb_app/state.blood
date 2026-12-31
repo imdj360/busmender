@@ -192,6 +192,7 @@ pub enum Msg {
     CompareSpaces { act: CompareSpacesAct }
     /// Saves a report about everything in the namespace in use.
     SaveOverview
+    SaveForEmulator
     Policy { act: PolicyAct }
     TryFilter { act: TryFilterAct }
     Compare { act: CompareAct }
@@ -1159,7 +1160,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Template { act } => { s.on_template(move act) }
         .Log { act } => { s.on_log(move act) }
         .CompareSpaces { act } => { s.on_compare_spaces(move act) }
-        .SaveOverview => { s.start_overview() }
+        .SaveOverview => { s.start_overview(.Page) }
+        .SaveForEmulator => { s.start_overview(.Emulator) }
         .Policy { act } => { s.on_policy(move act) }
         .TryFilter { act } => { s.on_try_filter(move act) }
         .Compare { act } => { s.on_compare(move act) }
