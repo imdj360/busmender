@@ -39,7 +39,9 @@ To install BusMender, see [Download](../README.md#download) and [Build it](../RE
 
 ![BusMender with a failed order, the reason, and its body](screenshot.png)
 
-To give a column more room, drag the line next to it. Click ◐ at the top right for light colours. BusMender does not remember either when you close it.
+To give a column more room, drag the line next to it. Click ◐ at the top right for light colours. BusMender remembers both.
+
+The small ⧉ buttons on the right copy the message ID, the error, the body or a property.
 
 ## Connect to Azure
 
@@ -68,7 +70,9 @@ Click **Connect** again to open another namespace. It appears in the list on the
 
 A replay or delete that is running goes on in its own namespace when you open another.
 
-The sample data goes away when you connect to a real namespace. The next time you start BusMender, open your namespaces again.
+The sample data goes away when you connect to a real namespace.
+
+**The next time you start BusMender,** it opens the same namespaces again, read-only. It remembers the names of saved connections and the addresses you typed, but never a key. A connection string that you did not save has to be pasted again. macOS may ask whether BusMender may read a saved connection. To start with the sample data instead, click **Connect**, then **Demo Mode**, and close your namespaces with ✕ before you quit.
 
 ## Find out why messages failed
 

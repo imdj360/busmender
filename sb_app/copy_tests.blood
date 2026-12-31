@@ -1,0 +1,32 @@
+namespace sb_app
+
+fn AppState.copied(mut s: AppState, id: ui.Id) -> str {
+    s.clip = .None
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, id)
+    if s.clip is .Copy { text } { text.clone() } else { "" }
+}
+
+test "the parts of a failed message can be copied" {
+    let s = demo_window()
+    let m = s.selected_message() ?? sb_core.ServiceBusMessage { sequence_number: 0 }
+    assert s.copied(inspector_id().child("insp_hdr").child("insp_name").child("copy_id")) == m.message_id
+    assert s.status_text == "Copied the message ID" && !s.status_is_error
+    let scroll = inspector_id().child("insp_scroll")
+    assert s.copied(scroll.child("failure").child("fail_top").child("copy_error")) == "${m.dead_letter_reason}\n${m.dead_letter_error_description}"
+    let shown = s.copied(scroll.child("body").child("body_box").child("copy_body"))
+    assert shown == sb_core.pretty_json_or_raw(m.body) && shown.contains("\n")
+    send_msg(mut s, .TogglePrettyJson)
+    assert s.copied(scroll.child("body").child("body_box").child("copy_body")) == m.body
+}
+
+test "every property that has a value can be copied" {
+    let s = demo_window()
+    send_msg(mut s, .SetInspectorTab { tab: .Properties })
+    let m = s.selected_message() ?? sb_core.ServiceBusMessage { sequence_number: 0 }
+    let scroll = inspector_id().child("insp_scroll")
+    assert s.copied(scroll.index(2).child("pair").child("copy")) == m.correlation_id
+    assert s.status_text == "Copied CorrelationId" && s.modal == .None
+    assert m.session_id.is_empty()
+    assert demo_scene(s).rect_of(scroll.index(3).child("pair").child("copy")) is .None
+}

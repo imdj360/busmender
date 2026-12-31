@@ -1,0 +1,19 @@
+namespace sb_app
+
+/// Leaves `text` for the window to put on the clipboard. `what` names it in the status bar.
+fn AppState.copy_text(mut s: AppState, text: str, what: str) {
+    s.clip = .Copy { text: text.clone() }
+    s.status_text = "Copied $what"
+    s.status_is_error = false
+}
+
+const COPY_W: f32 = 24.0
+
+fn draw_copy(mut v: ui.View<Msg>, key: str, text: str, what: str) needs { Look } {
+    let st = v.style(ui.Style { bg: .Some(col_clear()), hover_bg: .Some(col_card_hover()), radius: 5.0 })
+    v.row(key, ui.Box { w: ui.Sizing.fixed(COPY_W), h: ui.Sizing.fixed(COPY_W), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(.Copy { text: text.clone(), what: what.clone() })
+        v.describe_label("Copy $what")
+        v.system_symbol("icon", "doc.on.doc", 16.0, 11.5, ui.FACE_MEDIUM, ui.IconTint.Color { color: col_text_secondary() })
+    }
+}

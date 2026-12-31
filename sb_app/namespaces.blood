@@ -23,6 +23,8 @@ pub enum NamespaceAct {
     ToggleTopic { name: str }
     Fold
     Close
+    /// Puts it in use, with the entity that was open in it.
+    Show
 }
 
 const AZURE_DOMAIN: str = ".servicebus.windows.net"
@@ -186,6 +188,7 @@ fn AppState.act_in(mut s: AppState, id: u64, move act: NamespaceAct) {
             s.folded = kept
         }
         .Close => { s.close_namespace(id) }
+        .Show => { if id != s.namespace_id { s.switch_to(id) } }
     }
 }
 
@@ -197,10 +200,11 @@ fn toggled(names: Vec<str>, name: str) -> Vec<str> {
     kept
 }
 
-/// Stops a group replay, move or purge that runs in the namespace of `cfg`.
+/// Stops a group replay, move or deletion that runs in the namespace of `cfg`.
 fn AppState.stop_changes_in(mut s: AppState, cfg: sb_core.ConnectionConfig) {
     if s.group.running && s.group.config == cfg { s.stop_group() }
     if s.purge.running && s.purge.config == cfg { s.stop_purge() }
+    if s.chosen.running && s.chosen.config == cfg { s.stop_chosen() }
     if s.moving.running && s.moving.config == cfg { s.stop_move() }
 }
 

@@ -61,6 +61,7 @@ pub enum Msg {
     MoveSelection { down: bool }
     FocusSearch
     CopyCommand { text: str }
+    Copy { text: str, what: str }
     TickMessage { seq: u64 }
     TickReason { reason: str }
     TickShown
@@ -290,6 +291,17 @@ pub struct AppState {
     last_namespace_id: u64 = 0
     /// The name of the saved connection that `config` came from, if any.
     namespace_label: str = ""
+    /// Namespaces of last time that have yet to be opened.
+    restoring: Vec<Place> = []
+    /// The saved connection that the Keychain was asked for to open it again.
+    restoring_saved: str = ""
+    restore_in_use: Place = Place {}
+    /// Namespaces to remember in place of the open ones.
+    other_places: Option<Settings> = .None
+    /// The settings as they were saved, and as they were when they last changed.
+    settings: Settings = Settings {}
+    unsaved_settings: Settings = Settings {}
+    settings_changed_ns: i64 = 0
     /// Why the entities of the namespace in use could not be listed.
     listing_error: str = ""
     /// The other open namespaces, in the order they were opened.
@@ -797,6 +809,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .SetConnName { text } => { s.conn_name = text }
         .CopyCommand { text } => { s.copy_command(text) }
+        .Copy { text, what } => { s.copy_text(text, what) }
         .TickMessage { seq } => { s.tick_one(seq) }
         .TickReason { reason } => { s.tick_reason(reason) }
         .TickShown => { s.tick(sb_core.filter_messages(s.messages, s.message_filter)) }

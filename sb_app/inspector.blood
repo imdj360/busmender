@@ -19,7 +19,8 @@ fn draw_inspector(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
         v.col("insp_hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
             let delete_st = v.style(ui.Style { bg: .Some(col_clear()), hover_bg: .Some(col_red_soft()), radius: 6.0, pad: ui.Insets.xy(8.0, 4.0), color: .Some(if s.can_write() { col_red() } else { col_text_muted() }), font: font_medium(12.0) })
             v.row("insp_name", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.text("insp_id", fit_text(mut v, if m.message_id.is_empty() { "(no message id)" } else { m.message_id }, title_font, inner - 76.0), text_style(mut v, col_text(), title_font))
+                v.text("insp_id", fit_text(mut v, if m.message_id.is_empty() { "(no message id)" } else { m.message_id }, title_font, inner - 76.0 - COPY_W - 8.0), text_style(mut v, col_text(), title_font))
+                if !m.message_id.is_empty() { draw_copy(mut v, "copy_id", m.message_id, "the message ID") }
                 v.spacer("in_sp", .Fill, .Hug)
                 if can_tick(m) { v.button_styled("btn_delete", "Delete…", delete_st, .AskDeleteSelected) }
             }
@@ -90,7 +91,11 @@ fn tries_label(count: u32) -> str {
 
 priv fn draw_failure(m: sb_core.ServiceBusMessage, mut v: ui.View<Msg>) needs { Look } {
     v.col("failure", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>
-        v.text("fail_reason", if m.dead_letter_reason.is_empty() { "No reason was given" } else { m.dead_letter_reason }, text_style(mut v, col_alert(), font_semibold(13.0)))
+        let error = "${m.dead_letter_reason}\n${m.dead_letter_error_description}".trim()
+        v.row("fail_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }) { mut v =>
+            v.text_box("fail_reason", if m.dead_letter_reason.is_empty() { "No reason was given" } else { m.dead_letter_reason }, .Fill, .Hug, text_style(mut v, col_alert(), font_semibold(13.0)))
+            if !error.is_empty() { draw_copy(mut v, "copy_error", error, "the error") }
+        }
         v.text("fail_text", if m.dead_letter_error_description.is_empty() { "There is no description either." } else { m.dead_letter_error_description }, text_style(mut v, col_text(), font_regular(12.5)))
     }
 }
@@ -101,8 +106,9 @@ priv fn draw_message_body(s: AppState, m: sb_core.ServiceBusMessage, mut v: ui.V
     let shown = if s.pretty_json && m.body_format == .Text { sb_core.pretty_json_or_raw(m.body) } else { m.body.clone() }
     v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
         if !note.is_empty() { v.text("body_note", note, text_style(mut v, col_text_muted(), font_regular(12.0))) }
-        v.col("body_box", ui.Box { w: .Fill, h: .Hug, style: code_st }) { mut v =>
-            v.text("body_txt", shown, text_style(mut v, col_text(), font_mono(12.0)))
+        v.row("body_box", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start, style: code_st }) { mut v =>
+            v.text_box("body_txt", shown, .Fill, .Hug, text_style(mut v, col_text(), font_mono(12.0)))
+            if !shown.is_empty() { draw_copy(mut v, "copy_body", shown, "the body") }
         }
     }
 }
@@ -122,16 +128,17 @@ priv fn draw_properties(m: sb_core.ServiceBusMessage, mut v: ui.View<Msg>) needs
 
 priv fn draw_prop_row(mut v: ui.View<Msg>, ix: u64, key: str, value: str) needs { Look } {
     v.col_ix(ix, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-        v.row("pair", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(2.0, 7.0) }) { mut v =>
+        v.row("pair", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(2.0, 3.0) }) { mut v =>
             v.text_box("pk", key, ui.Sizing.fixed(126.0), .Hug, text_style(mut v, col_text_muted(), font_regular(12.0)))
             if key == "CorrelationId" && !value.is_empty() {
                 v.row("trace", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                     v.on_click(.AskTrace { id: value.clone() })
                     v.text("trace_id", value, text_style(mut v, col_accent(), font_mono(11.5)))
                 }
-                return
+            } else {
+                v.text_box("pv", if value.is_empty() { "—" } else { value }, .Fill, .Hug, text_style(mut v, col_text(), font_mono(11.5)))
             }
-            v.text_box("pv", if value.is_empty() { "—" } else { value }, .Fill, .Hug, text_style(mut v, col_text(), font_mono(11.5)))
+            if value.is_empty() { v.spacer("no_copy", ui.Sizing.fixed(COPY_W), ui.Sizing.fixed(COPY_W)) } else { draw_copy(mut v, "copy", value, key) }
         }
         draw_divider_h(mut v, "line")
     }

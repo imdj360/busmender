@@ -1,0 +1,170 @@
+namespace sb_app
+
+/// How long a change has to last before it is saved, as dragging a column makes many.
+const SETTLE_NS: i64 = 1_000_000_000
+
+/// Where an open namespace can be found again. Never holds a key.
+@derive(Eq, std.Json, std.Default)
+pub struct Place {
+    /// The name of a connection in the Keychain, or else `address` is set.
+    saved: str = ""
+    address: str = ""
+}
+
+/// What the app remembers between two starts.
+@derive(Eq, std.Json, std.Default)
+pub struct Settings {
+    light: bool = false
+    /// Widths in points; 0 for the usual one.
+    sidebar: u64 = 0
+    list: u64 = 0
+    open: Vec<Place> = []
+    /// Which of `open` was in use.
+    in_use: u64 = 0
+}
+
+/// The settings in the file at `path`, or the usual ones when it cannot be read.
+pub fn load_settings(path: str) -> Settings needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let bytes = std.bytes.of_str(text ?? "")
+    let read: Option<Settings> = try std.json.Cursor.new(bytes.view_of()).decode<Settings>()
+    read ?? Settings {}
+}
+
+/// Uses `t`, and opens its namespaces again. They start read-only.
+pub fn AppState.restore(mut s: AppState, t: Settings) {
+    s.use_look(t)
+    s.restoring = t.open.clone()
+    if t.in_use < t.open.len() { s.restore_in_use = t.open[t.in_use].clone() }
+    s.restore_next()
+    s.settings = s.current_settings()
+}
+
+/// Uses `t` without its namespaces, because the user started the app with another one. They stay
+/// remembered for the next time.
+pub fn AppState.restore_look(mut s: AppState, t: Settings) {
+    s.use_look(t)
+    s.other_places = .Some(t.clone())
+    s.settings = s.current_settings()
+}
+
+priv fn AppState.use_look(mut s: AppState, t: Settings) {
+    s.light = t.light
+    if t.sidebar > 0 { s.side_w = std.num.min(t.sidebar, MAX_WIDTH).to_f32() }
+    if t.list > 0 { s.list_w = std.num.min(t.list, MAX_WIDTH).to_f32() }
+}
+
+const MAX_WIDTH: u64 = 10_000
+
+/// 0 for a column that is being dragged past the edge.
+priv fn whole_points(w: f32) -> u64 { std.num.max(w, 0.0).to_i64().to_u64() }
+
+pub fn AppState.is_restoring(s: AppState) -> bool { !s.restoring_saved.is_empty() || !s.restoring.is_empty() }
+
+/// Opens the namespaces that are left to open, up to the first that has to come from the Keychain.
+/// macOS may ask the user about each of those, so they go one after another.
+priv fn AppState.restore_next(mut s: AppState) {
+    while !s.restoring.is_empty() {
+        let next = s.restoring[0].clone()
+        s.restoring = s.restoring.slice(1, s.restoring.len())
+        if !next.saved.is_empty() {
+            s.restoring_saved = next.saved.clone()
+            s.vault_queue.push(.Load { name: next.saved })
+            return
+        }
+        // The file could have been edited, and only an address is safe to keep in it.
+        if (try sb_core.parse_connection_string(next.address)) is .Ok(cfg) && cfg.uses_entra { s.reopen(cfg, "") }
+    }
+    for n in s.parked {
+        if place_of_namespace(n.label, n.config) is .Some(p) && p == s.restore_in_use {
+            s.act_in(n.id, .Show)
+            return
+        }
+    }
+}
+
+priv fn AppState.reopen(mut s: AppState, cfg: sb_core.ConnectionConfig, name: str) {
+    s.open_namespace(cfg, name, true)
+    s.pending_read = .Refresh
+    s.status_text = "Connecting to ${s.config.display_target()}..."
+    s.status_is_error = false
+}
+
+/// Goes on once the Keychain has answered about `name`.
+fn AppState.finish_restore(mut s: AppState, name: str, secret: str, error: str) {
+    s.restoring_saved = ""
+    if !error.is_empty() {
+        s.status_text = "Could not open $name: $error"
+        s.status_is_error = true
+    } else if (try sb_core.parse_connection_string(secret)) is .Ok(cfg) {
+        s.reopen(cfg, name)
+    }
+    s.restore_next()
+}
+
+/// `.None` for sample data, the emulator, and a connection string that was not saved.
+priv fn place_of_namespace(label: str, cfg: sb_core.ConnectionConfig) -> Option<Place> {
+    if cfg.mode != .AzureCloud { return .None }
+    if !label.is_empty() { return .Some(Place { saved: label.clone() }) }
+    if !cfg.uses_entra { return .None }
+    .Some(Place { address: if cfg.entity_path.is_empty() { cfg.endpoint_host.clone() } else { "${cfg.endpoint_host}/${cfg.entity_path}" } })
+}
+
+priv fn AppState.current_settings(s: AppState) -> Settings {
+    let t = Settings { light: s.light, sidebar: whole_points(s.side_w), list: whole_points(s.list_w) }
+    if s.other_places is .Some(kept) {
+        t.open = kept.open.clone()
+        t.in_use = kept.in_use
+        return t
+    }
+    let here = place_of_namespace(s.namespace_label, s.config)
+    let placed = false
+    for n in s.parked {
+        if !placed && s.namespace_id < n.id {
+            if here is .Some(p) {
+                t.in_use = t.open.len()
+                t.open.push(p.clone())
+            }
+            placed = true
+        }
+        if place_of_namespace(n.label, n.config) is .Some(p) { t.open.push(p.clone()) }
+    }
+    if !placed && here is .Some(p) {
+        t.in_use = t.open.len()
+        t.open.push(p.clone())
+    }
+    t
+}
+
+/// Saves what changed, once it has settled.
+pub fn AppState.pump_settings(mut s: AppState, path: str, now_ns: i64) needs { std.sys.Fs } {
+    if s.is_restoring() { return }
+    let now = s.current_settings()
+    if now == s.settings { return }
+    if now != s.unsaved_settings {
+        s.unsaved_settings = now
+        s.settings_changed_ns = now_ns
+    } else if now_ns - s.settings_changed_ns >= SETTLE_NS {
+        s.save_settings(path)
+    }
+}
+
+pub fn AppState.has_unsaved_settings(s: AppState) -> bool { !s.is_restoring() && s.current_settings() != s.settings }
+
+/// Saves what changed right away. Before all namespaces are open again, that would forget the rest.
+pub fn AppState.save_settings(mut s: AppState, path: str) needs { std.sys.Fs } {
+    if s.is_restoring() { return }
+    let now = s.current_settings()
+    if now == s.settings { return }
+    s.settings = now.clone()
+    try {
+        let folder = path[0..path.rfind("/") ?? 0].clone()
+        if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir(folder)? }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode_pretty(now)).view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            s.status_text = "Could not remember how the window looks: $kind"
+            s.status_is_error = true
+        }
+    }
+}

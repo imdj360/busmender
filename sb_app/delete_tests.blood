@@ -168,3 +168,18 @@ test "the button next to the name of a message fits in the smallest window" {
     let .Some(button) = scene.rect_of(inspector_id().child("insp_hdr").child("insp_name").child("btn_delete")) else { assert false; return }
     assert button.right() <= pane.right() && button.x > pane.x
 }
+
+test "closing the namespace stops the deletion in it" {
+    let s = two_namespaces()
+    s.sub_queue = .DeadLetter
+    s.messages = []
+    s.read_only = false
+    for i in 1..250u64 { s.messages.push(sb_core.ServiceBusMessage { sequence_number: i }) }
+    send_msg(mut s, .TickShown)
+    send_msg(mut s, .AskDeleteTicked)
+    send_msg(mut s, .ConfirmDeleteMessages)
+    let first = s.take_delete()
+    send_msg(mut s, .InNamespace { id: s.namespace_id, act: .Close })
+    s.answer_delete(first, .{ deleted: first.seqs.clone() })
+    assert !s.write_is_busy() && s.pending_delete is .None
+}

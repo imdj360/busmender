@@ -19,7 +19,9 @@ pub fn AppState.apply_vault_result(mut s: AppState, r: sb_vault.VaultResult) {
             if r.error.is_empty() { s.set_saved_names(r.names) } else { s.conn_error = "Could not list the saved connections: ${r.error}" }
         }
         .Save { name, secret } => s.finish_save(name, secret, r.error)
-        .Load { name } => s.finish_open(name, r.secret, r.error)
+        .Load { name } => {
+            if s.restoring_saved == name { s.finish_restore(name, r.secret, r.error) } else { s.finish_open(name, r.secret, r.error) }
+        }
         .Remove { name } => {
             if !r.error.is_empty() {
                 s.conn_error = "Could not delete $name: ${r.error}"

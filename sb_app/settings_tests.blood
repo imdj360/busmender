@@ -1,0 +1,150 @@
+namespace sb_app
+
+const SETTINGS: str = "/home/BusMender/settings.json"
+const WITH_KEY: str = "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=k3y"
+
+fn fresh() -> AppState { AppState.initial(sb_core.ConnectionConfig.demo(), true, "test") }
+
+fn AppState.connect_with_text(mut s: AppState, text: str) {
+    send_msg(mut s, .SetConnInput { text: text.clone() })
+    send_msg(mut s, .ConnectCloud)
+}
+
+test "the window comes back as it was" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/home")?
+        let s = fresh()
+        send_msg(mut s, .ToggleLook)
+        send_msg(mut s, .ResizeSidebar { width: 301.4 })
+        send_msg(mut s, .ResizeList { width: 480.0 })
+        s.connect_with_text("one.servicebus.windows.net")
+        s.connect_with_text("two.servicebus.windows.net/orders")
+        send_msg(mut s, .InNamespace { id: s.parked[0].id, act: .Select { path: "x" } })
+        s.save_settings(SETTINGS)
+        assert !s.status_is_error
+
+        let next = fresh()
+        next.restore(load_settings(SETTINGS))
+        assert next.light && next.side_w == 301.0 && next.list_w == 480.0
+        assert next.config.endpoint_host == "one.servicebus.windows.net" && next.read_only
+        assert next.parked.len() == 1 && next.parked[0].config.entity_path == "orders" && next.parked[0].read_only
+        assert next.pending_read == .Refresh && next.modal == .None
+    }
+}
+
+test "no key is ever written, and saved connections are remembered by name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/home")?
+        let s = dialog_state(["prod"])
+        s.connect_with_text(WITH_KEY)
+        s.save_settings(SETTINGS)
+        assert load_settings(SETTINGS).open.is_empty()
+        send_msg(mut s, .OpenConnectModal)
+        send_msg(mut s, .OpenSaved { name: "prod" })
+        let listed = s.take_vault()
+        s.apply_vault_result(.{ job: listed, names: ["prod"] })
+        let job = s.take_vault()
+        s.apply_vault_result(.{ job, secret: WITH_KEY.replace("ns.", "other.") })
+        s.save_settings(SETTINGS)
+        assert load_settings(SETTINGS).open == [Place { saved: "prod" }]
+        let text = std.sys.Fs.read_text(SETTINGS)?
+        assert !text.contains("k3y") && !text.contains("SharedAccess")
+    }
+}
+
+test "saved connections are fetched from the Keychain one after another" {
+    let s = fresh()
+    s.restore(.{ open: [.{ saved: "dev" }, .{ address: "mid.servicebus.windows.net" }, .{ saved: "prod" }], in_use: 0 })
+    assert s.is_restoring()
+    let first = s.take_vault()
+    assert first is .Load { name: "dev" }
+    s.apply_vault_result(.{ job: first, secret: WITH_KEY.replace("ns.", "dev.") })
+    let second = s.take_vault()
+    assert second is .Load { name: "prod" }
+    s.apply_vault_result(.{ job: second, secret: WITH_KEY.replace("ns.", "prod.") })
+    assert !s.is_restoring() && s.parked.len() == 2
+    assert s.namespace_label == "dev" && s.read_only
+}
+
+test "a refused Keychain request does not stop the others, or close a dialog" {
+    let s = fresh()
+    s.restore(.{ open: [.{ saved: "dev" }, .{ address: "mid.servicebus.windows.net" }] })
+    send_msg(mut s, .OpenConnectModal)
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .OpenConnectModal)
+    let job = s.take_vault()
+    s.apply_vault_result(.{ job, error: "User canceled the operation." })
+    assert s.config.endpoint_host == "mid.servicebus.windows.net" && s.modal == .Connect
+    assert !s.is_restoring()
+}
+
+test "nothing is saved while the namespaces are still being opened" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/home")?
+        let s = fresh()
+        s.restore(.{ open: [.{ saved: "dev" }] })
+        s.pump_settings(SETTINGS, 5_000_000_000)
+        s.pump_settings(SETTINGS, 9_000_000_000)
+        s.save_settings(SETTINGS)
+        assert !std.sys.Fs.exists(SETTINGS)?
+    }
+}
+
+test "a connection given at the start does not replace the remembered ones" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/home")?
+        let s = AppState.initial(sb_core.parse_connection_string("one-off.servicebus.windows.net")?, true, "test")
+        s.restore_look(.{ open: [.{ saved: "prod" }] })
+        assert s.config.endpoint_host == "one-off.servicebus.windows.net" && s.parked.is_empty()
+        send_msg(mut s, .ToggleLook)
+        s.save_settings(SETTINGS)
+        let kept = load_settings(SETTINGS)
+        assert kept.light && kept.open == [Place { saved: "prod" }]
+    }
+}
+
+test "changes are saved once they have settled for a second" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/home")?
+        let s = fresh()
+        s.restore(.{})
+        s.pump_settings(SETTINGS, 1_000_000_000)
+        assert !std.sys.Fs.exists(SETTINGS)?
+        send_msg(mut s, .ResizeSidebar { width: 300.0 })
+        s.pump_settings(SETTINGS, 2_000_000_000)
+        send_msg(mut s, .ResizeSidebar { width: 310.0 })
+        s.pump_settings(SETTINGS, 2_900_000_000)
+        s.pump_settings(SETTINGS, 3_500_000_000)
+        assert !std.sys.Fs.exists(SETTINGS)?
+        s.pump_settings(SETTINGS, 4_000_000_000)
+        assert load_settings(SETTINGS).sidebar == 310
+    }
+}
+
+test "a file that cannot be used is as good as none" {
+    provide { std.sys.MemFs } {
+        assert load_settings("/nowhere/settings.json") == Settings {}
+        for text in ["", "{", "[]", "{\"light\":5}"] {
+            std.sys.write_text("/settings.json", text)?
+            assert load_settings("/settings.json") == Settings {}
+        }
+        std.sys.write_text("/settings.json", "{\"light\":true,\"later\":[1]}")?
+        assert load_settings("/settings.json").light
+    }
+    let s = fresh()
+    s.restore(.{ sidebar: 0, list: 9_000_000, open: [.{ address: "evil.example.com" }, .{ address: WITH_KEY }, .{}], in_use: 77 })
+    assert s.config.mode == .Demo && !s.is_restoring() && s.parked.is_empty()
+    let _ = demo_scene(s)
+}
+
+test "a column that is dragged past the edge does no harm" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/home")?
+        let s = fresh()
+        send_msg(mut s, .ResizeSidebar { width: -40.0 })
+        send_msg(mut s, .ResizeList { width: -300.0 })
+        s.pump_settings(SETTINGS, 1_000_000_000)
+        s.save_settings(SETTINGS)
+        assert load_settings(SETTINGS).sidebar == 0
+    }
+}

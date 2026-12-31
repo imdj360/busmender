@@ -61,14 +61,18 @@ pub fn main() -> u8 {
 
         let proton_ver = sb_client.probe_proton()
         let state = AppState.initial(cfg, read_only, proton_ver)
-        state.light = light
         state.clock_secs = std.time.wall_ns() / 1_000_000_000
 
         if headless {
+            state.light = light
             return ui.app.run("BusMender — Azure Service Bus Explorer", 1280.0, 800.0, move state, draw_app, apply_msg)
         }
 
-        if state.config.mode == .Demo { state.modal = .Welcome }
+        let settings_path = "${std.sys.Env.var("HOME") ?? "."}/Library/Application Support/BusMender/settings.json"
+        let remembered = load_settings(settings_path)
+        if state.config.mode == .Demo { state.restore(remembered) } else { state.restore_look(remembered) }
+        if light { state.light = true }
+        if state.config.mode == .Demo && !state.is_restoring() { state.modal = .Welcome }
         let jobs = std.sync.Channel.new<sb_client.LiveJob>(0)
         let results = std.sync.Channel.new<sb_client.LiveResult>(0)
         let vault_jobs = std.sync.Channel.new<sb_vault.VaultJob>(0)
@@ -80,7 +84,8 @@ pub fn main() -> u8 {
             }
             let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for _ in 0..LIVE_WORKERS { workers.push_linear(fork { sb_client.serve_live_jobs(jobs, results) }) }
-            run_window(mut state, "${std.sys.Env.var("HOME") ?? "."}/Downloads", jobs, results, vault_jobs, vault_results)
+            run_window(mut state, "${std.sys.Env.var("HOME") ?? "."}/Downloads", settings_path, jobs, results, vault_jobs, vault_results)
+            state.save_settings(settings_path)
             // Stopping a replay between the copy and the removal would leave a duplicate.
             while state.write_running {
                 let result = results.recv() catch { std.sync.ChannelClosed => break }
@@ -110,10 +115,12 @@ pub fn main() -> u8 {
 
 /// How often the window looks for results while work is running, in milliseconds.
 const LIVE_POLL_MS: u64 = 15
+const SETTINGS_POLL_MS: u64 = 250
 
 priv fn run_window(
     mut state: AppState,
     export_dir: str,
+    settings_path: str,
     jobs: std.sync.Channel<sb_client.LiveJob>,
     results: std.sync.Channel<sb_client.LiveResult>,
     vault_jobs: std.sync.Channel<sb_vault.VaultJob>,
@@ -159,8 +166,9 @@ priv fn run_window(
         }
         if state.wants_zoom(std.time.wall_ns()) { WindowNative.title_double_click() }
         let saved = state.save_export(export_dir)
+        state.pump_settings(settings_path, std.time.wall_ns())
         let connections = state.pump_vault(vault_jobs, vault_results)
         if state.pump_live(jobs, results) || saved || connections { r.invalidate(.Main) }
-        r.set_idle_wait_ms(if state.is_working() || state.vault_running { LIVE_POLL_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+        r.set_idle_wait_ms(if state.is_working() || state.vault_running { LIVE_POLL_MS } else if state.has_unsaved_settings() { SETTINGS_POLL_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS })
     }
 }
