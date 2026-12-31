@@ -1,0 +1,227 @@
+namespace sb_app
+
+/// Messages deleted over one connection. A batch cannot be interrupted.
+const DELETE_BATCH: u64 = 100
+
+/// Deletes messages that the user chose.
+@derive(std.Default)
+pub struct ChosenMessages {
+    /// Where it runs, whatever namespace is opened meanwhile.
+    config: sb_core.ConnectionConfig = sb_core.ConnectionConfig {}
+    entity: str = ""
+    sub_queue: sb_core.SubQueue = .DeadLetter
+    seqs: Vec<u64> = []
+    /// The ID of the message when there is only one.
+    message_id: str = ""
+    /// How many of `seqs` were tried.
+    done: u64 = 0
+    deleted: u64 = 0
+    missing: Vec<u64> = []
+    /// Why the first missing message was not deleted.
+    reason: str = ""
+    running: bool = false
+    stopping: bool = false
+}
+
+priv fn ChosenMessages.count_text(d: ChosenMessages, n: u64) -> str {
+    let one = if d.sub_queue.is_dlq() { "failed message" } else { "waiting message" }
+    if n == 1 { "1 $one" } else { "$n ${one}s" }
+}
+
+fn ChosenMessages.question(d: ChosenMessages) -> str {
+    let what = if d.message_id.is_empty() { d.count_text(d.seqs.len()) } else { sb_core.message_preview(d.message_id, 40) }
+    "Permanently delete $what from ${d.entity}?"
+}
+
+fn ChosenMessages.warning(d: ChosenMessages) -> str {
+    if d.sub_queue.is_dlq() { return "It cannot be undone. Export first if you may need them." }
+    "Your apps have not processed this yet, and it cannot be undone. To reach it, BusMender locks the messages before it for a moment."
+}
+
+/// A scheduled message has not arrived yet, and is cancelled instead.
+fn can_tick(m: sb_core.ServiceBusMessage) -> bool { m.scheduled_for_utc.is_empty() }
+
+/// The messages that are ticked and match the search, so that no hidden message is deleted.
+fn AppState.ticked_messages(s: AppState) -> Vec<u64> {
+    if s.ticked.is_empty() { return [] }
+    let out: Vec<u64> = []
+    for m in sb_core.filter_messages(s.messages, s.message_filter) {
+        if can_tick(m) && s.ticked.contains(m.sequence_number) { out.push(m.sequence_number) }
+    }
+    out
+}
+
+/// Ticks all of `msgs`, or none of them when they all were.
+fn AppState.tick(mut s: AppState, msgs: Vec<sb_core.ServiceBusMessage>) {
+    let seqs: Vec<u64> = []
+    for m in msgs { if can_tick(m) { seqs.push(m.sequence_number) } }
+    let left: Vec<u64> = []
+    for q in s.ticked { if !seqs.contains(q) { left.push(q) } }
+    let all_were = left.len() + seqs.len() == s.ticked.len()
+    if !all_were { for q in seqs { left.push(q) } }
+    s.ticked = left
+}
+
+fn AppState.tick_one(mut s: AppState, seq: u64) {
+    for m in s.messages { if m.sequence_number == seq { s.tick([m.clone()]); return } }
+}
+
+fn AppState.tick_reason(mut s: AppState, reason: str) {
+    for g in sb_core.group_by_reason(sb_core.filter_messages(s.messages, s.message_filter)) {
+        if g.reason == reason { s.tick(g.messages); return }
+    }
+}
+
+/// Fixes which messages to delete and opens the dialog that asks whether to.
+fn AppState.ask_delete_messages(mut s: AppState, seqs: Vec<u64>) {
+    if s.read_only {
+        s.block_purge(READ_ONLY_NOTE)
+        return
+    }
+    if seqs.is_empty() || s.write_must_wait() { return }
+    if !s.sub_queue.is_dlq() && s.selected_entity_info() is .Some(e) && e.requires_session {
+        s.block_purge("${e.path} has sessions, and deleting its waiting messages is not possible yet")
+        return
+    }
+    let message_id = ""
+    if seqs.len() == 1 { for m in s.messages { if m.sequence_number == seqs[0] { message_id = m.message_id.clone() } } }
+    s.chosen = ChosenMessages { config: s.config.clone(), entity: s.selected_entity.clone(), sub_queue: s.sub_queue, seqs: seqs.clone(), message_id }
+    s.modal = .DeleteMessages
+}
+
+fn AppState.start_chosen(mut s: AppState) {
+    s.modal = .None
+    if s.read_only {
+        s.block_purge(READ_ONLY_NOTE)
+        return
+    }
+    if s.chosen.seqs.is_empty() || s.write_must_wait() { return }
+    s.chosen.running = true
+    if s.config.mode != .Demo {
+        s.delete_next_batch()
+        return
+    }
+    let report = s.mem_store.delete_messages(s.chosen.entity, s.chosen.sub_queue, s.chosen.seqs) catch {
+        e => sb_core.DeleteReport { stopped: sb_core.error_text(e) }
+    }
+    s.count_chosen(report)
+    s.reload_demo_entities()
+    s.reload_demo_messages()
+    s.end_chosen("", report.stopped)
+}
+
+priv fn AppState.delete_next_batch(mut s: AppState) {
+    let d = s.chosen.clone()
+    let end = std.num.min(d.done + DELETE_BATCH, d.seqs.len())
+    s.pending_delete = .Some(sb_client.DeleteBatch { config: d.config.clone(), entity: d.entity.clone(), sub_queue: d.sub_queue, seqs: d.seqs.slice(d.done, end) })
+    s.status_text = "Deleting ${d.count_text(d.seqs.len())} from ${d.entity}, ${d.deleted} so far..."
+    s.status_is_error = false
+}
+
+priv fn AppState.count_chosen(mut s: AppState, r: sb_core.DeleteReport) {
+    s.chosen.done += r.deleted.len() + r.missing.len() + if r.uncertain == 0 { 0 } else { 1 }
+    s.chosen.deleted += r.deleted.len()
+    if s.chosen.missing.is_empty() { s.chosen.reason = r.refusal.clone() }
+    for q in r.missing { s.chosen.missing.push(q) }
+}
+
+fn AppState.apply_chosen(mut s: AppState, batch: sb_client.DeleteBatch, r: sb_core.DeleteReport) {
+    s.write_running = false
+    s.count_chosen(r)
+    s.forget_deleted(batch, r.deleted)
+    if !r.stopped.is_empty() {
+        s.end_chosen(if r.uncertain == 0 { ", then stopped" } else { ", then stopped at #${r.uncertain}" }, r.stopped)
+    } else if s.chosen.done >= s.chosen.seqs.len() {
+        s.end_chosen("", "")
+    } else if s.chosen.stopping {
+        s.end_chosen(", then stopped", "")
+    } else {
+        s.delete_next_batch()
+        return
+    }
+    s.refresh_emptied(batch.config, batch.entity)
+}
+
+/// Takes deleted messages off the list without waiting for a refresh.
+priv fn AppState.forget_deleted(mut s: AppState, batch: sb_client.DeleteBatch, seqs: Vec<u64>) {
+    if batch.config != s.config || s.selected_entity != batch.entity || s.sub_queue != batch.sub_queue { return }
+    let left: Vec<sb_core.ServiceBusMessage> = []
+    for m in s.messages { if !seqs.contains(m.sequence_number) { left.push(m.clone()) } }
+    s.messages = left
+    s.ensure_selection_valid()
+}
+
+/// Starts no other batch. One that is already running is finished first.
+fn AppState.stop_chosen(mut s: AppState) {
+    if !s.chosen.running { return }
+    if s.pending_delete is .Some(b) {
+        let batch = b.clone()
+        s.pending_delete = .None
+        s.end_chosen(", then stopped", "")
+        s.refresh_emptied(batch.config, batch.entity)
+        return
+    }
+    s.chosen.stopping = true
+    s.status_text = "Stopping once the current batch is finished..."
+    s.status_is_error = false
+}
+
+/// Reports how it went. `error` is why it could not go on, if anything.
+priv fn AppState.end_chosen(mut s: AppState, stopped: str, error: str) {
+    let d = std.mem.take(mut s.chosen)
+    let text = "Deleted ${d.count_text(d.deleted)} from ${d.entity}$stopped"
+    if !d.missing.is_empty() { text = "$text, could not delete ${named(d.missing)}" }
+    let cause = if error.is_empty() { d.reason } else { error.clone() }
+    s.status_text = if cause.is_empty() { text } else { "$text: $cause" }
+    s.status_is_error = !cause.is_empty()
+    s.ticked = []
+}
+
+const TICK_W: f32 = 18.0
+
+/// A box to tick in a cell as high as its row, so that it is easy to hit.
+fn draw_tick(mut v: ui.View<Msg>, key: str, on: bool, height: f32, label: str, move msg: Msg) needs { Look } {
+    let box_st = v.style(ui.Style {
+        bg: .Some(if on { col_accent_fill() } else { col_clear() })
+        border: .Some(if on { col_accent_fill() } else { col_text_muted() })
+        border_w: 1.0
+        radius: 3.0
+    })
+    v.row(key, ui.Box { w: ui.Sizing.fixed(TICK_W), h: ui.Sizing.fixed(height), align: .Center, justify: .Start }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.row("box", ui.Box { w: ui.Sizing.fixed(14.0), h: ui.Sizing.fixed(14.0), align: .Center, justify: .Center, style: box_st }) { mut v =>
+            if on { v.text("mark", "✓", text_style(mut v, col_on_accent(), font_bold(10.0))) }
+        }
+    }
+}
+
+fn draw_delete_messages_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let d = s.chosen
+    let shown: Vec<str> = []
+    for m in s.messages {
+        if d.seqs.contains(m.sequence_number) && shown.len() < 3 { shown.push(if m.message_id.is_empty() { "#${m.sequence_number}" } else { sb_core.message_preview(m.message_id, 60) }) }
+    }
+    v.col("dm_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
+        v.col("dm_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("dm_title", d.question(), text_style(mut v, col_text(), font_bold(15.0)))
+            draw_where(s, mut v)
+            if d.seqs.len() > 1 {
+                let more = if d.seqs.len() > shown.len() { " and ${d.seqs.len() - shown.len()} more" } else { "" }
+                let list = ""
+                for i in 0..shown.len() { list = if i == 0 { shown[i].clone() } else { "$list, ${shown[i]}" } }
+                v.text("dm_which", "$list$more", text_style(mut v, col_text_secondary(), font_regular(12.0)))
+            }
+            v.col("dm_warn", ui.Box { w: .Fill, h: .Hug, style: warning_box_style(mut v) }) { mut v =>
+                v.text("dm_warn_txt", d.warning(), text_style(mut v, col_alert(), font_regular(12.0)))
+            }
+            v.row("dm_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("dm_sp", .Fill, .Hug)
+                v.button_styled("dm_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
+                v.button_styled("dm_go", if d.seqs.len() == 1 { "Delete" } else { "Delete ${d.seqs.len()}" }, btn_danger_style(mut v, s.can_write()), .ConfirmDeleteMessages)
+            }
+        }
+    }
+}

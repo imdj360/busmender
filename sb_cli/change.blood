@@ -84,6 +84,36 @@ fn preview_purge(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRe
     Output { text: "Would permanently delete $how_many from ${printable(entity)}. This cannot be undone.", note }
 }
 
+/// Looks for each message by its number, so this reads no others.
+fn preview_chosen(entity: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let found: Vec<u64> = []
+    let missing: Vec<u64> = []
+    for seq in seqs {
+        let there = false
+        for m in sb_core.ServiceBusRead.peek(entity, sub_queue, seq, 1)? { if m.sequence_number == seq && m.scheduled_for_utc.is_empty() { there = true } }
+        if there { found.push(seq) } else { missing.push(seq) }
+    }
+    let note = if found.is_empty() { "" } else { ASK_CONFIRMATION.clone() }
+    if json { return Output { text: result_json("wouldDelete", found.len(), missing, [], false, ""), note } }
+    let gone = if missing.is_empty() { "" } else { "Not there, or scheduled: ${numbers(missing)}." }
+    if found.is_empty() { return Output { text: gone } }
+    let text = "Would permanently delete ${count_of(found.len(), sub_queue)}, ${numbers(found)}, from ${printable(entity)}. This cannot be undone."
+    Output { text: if gone.is_empty() { text } else { "$text\n$gone" }, note }
+}
+
+priv fn delete_chosen(entity: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>, json: bool) -> Output needs { sb_core.ServiceBusWrite } {
+    let r = sb_core.ServiceBusWrite.delete_messages(entity, sub_queue, seqs) catch {
+        e => sb_core.DeleteReport { stopped: sb_core.error_text(e) }
+    }
+    let failed = r.deleted.len() < seqs.len()
+    let stopped = if r.uncertain == 0 { r.stopped.clone() } else { "message ${r.uncertain}: ${r.stopped}" }
+    if json { return Output { text: result_json("deleted", r.deleted.len(), r.missing, [], false, if stopped.is_empty() { r.refusal } else { stopped }), failed } }
+    let notes: Vec<str> = []
+    if !r.missing.is_empty() { notes.push("Not deleted: ${numbers(r.missing)} (${printable(r.refusal)})") }
+    if !stopped.is_empty() { notes.push("Stopped early: ${printable(stopped)}") }
+    Output { text: "Deleted ${r.deleted.len()} of ${count_of(seqs.len(), sub_queue)} from ${printable(entity)}.", note: lines(notes), failed }
+}
+
 /// How many messages a purge may delete, or a move may take.
 @derive(Copy)
 struct Limit {
@@ -222,7 +252,8 @@ pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
             Output { text: if call.json { result_json("sent", 1, [], [], false, "") } else { "Sent 1 message to ${printable(target)}." } }
         }
         .Replay { entity, pick, first, confirmed: true } => replay_all(plan_replay(entity, pick, first)?, call.json)
-        .Purge { entity, sub_queue: .DeadLetter, confirmed: true } => {
+        .Purge { entity, sub_queue, seqs, confirmed: true } if !seqs.is_empty() => delete_chosen(entity, sub_queue, seqs, call.json)
+        .Purge { entity, sub_queue: .DeadLetter, confirmed: true, .. } => {
             purge_all(entity, .DeadLetter, Limit { count: PURGE_MAX_BATCHES * PURGE_BATCH.to_u64(), more: true }, call.json)
         }
         .Purge { entity, confirmed: true, .. } => purge_all(entity, .Active, count_waiting(entity)?, call.json)

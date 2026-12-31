@@ -1,0 +1,58 @@
+namespace sb_client
+
+fn delete(b: sb_testbroker.Broker, sub_queue: sb_core.SubQueue, seqs: Vec<u64>) -> sb_core.DeleteReport needs { AmqpNative, sb_testbroker.MockBrokerNative } fails { sb_core.SbError } {
+    let report = amqp_delete_many(broker_config(b), "orders", sub_queue, seqs, "", 1_000u32)?
+    b.wait_idle()
+    report
+}
+
+test "only the chosen dead letters are deleted, and no other stays locked" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 120, active_messages: 5, slow_releases: true })
+        defer b.stop()
+        let r = delete(b, .DeadLetter, [2, 4, 115])?
+        assert r.deleted == [2, 4, 115] && r.missing.is_empty() && r.uncertain == 0 && r.stopped == ""
+        assert b.dlq_remaining() == 117 && b.dlq_locked() == 0
+        assert b.copies() == 0 && b.waiting() == 5
+    }
+}
+
+test "a waiting message can be deleted" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, active_messages: 9 })
+        defer b.stop()
+        assert delete(b, .Active, [7])?.deleted == [7]
+        assert b.waiting() == 8 && b.dlq_remaining() == 3
+        let left = amqp_peek(broker_config(b), "orders", .Active, 0, 20, "", 1_000u32)?
+        for m in left { assert m.sequence_number != 7 }
+    }
+}
+
+test "a message that is gone is reported, and the others are deleted" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+        defer b.stop()
+        let r = delete(b, .DeadLetter, [1, 99, 3])?
+        assert r.deleted == [1, 3] && r.missing == [99] && r.stopped == ""
+        assert r.refusal.contains("#99 not found among 3 available dead-letter messages")
+        assert b.dlq_remaining() == 1 && b.dlq_locked() == 0
+    }
+}
+
+test "a deletion that is not confirmed is uncertain" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, ignore_completion: true })
+        defer b.stop()
+        let r = delete(b, .DeadLetter, [2, 3])?
+        assert r.uncertain == 2 && r.deleted.is_empty()
+        assert r.stopped.contains("did not confirm the deletion")
+    }
+}
+
+test "deleting nothing does not connect" {
+    provide { AmqpNative } {
+        let cfg = sb_core.ConnectionConfig { mode: .Emulator, endpoint_host: "127.0.0.1", port: 1u16, use_tls: false }
+        assert amqp_delete_many(cfg, "orders", .DeadLetter, [], "", 300u32)?.stopped == ""
+        assert !amqp_delete_many(cfg, "orders", .DeadLetter, [1], "", 300u32)?.stopped.is_empty()
+    }
+}

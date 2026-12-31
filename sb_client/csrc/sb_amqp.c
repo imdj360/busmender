@@ -1171,7 +1171,8 @@ typedef struct {
 
 typedef struct {
     pn_link_t *rx;
-    pn_link_t *tx;
+    pn_link_t *tx;  // NULL to delete the messages without sending a copy.
+    const char *kind;  // Of the messages, for the user.
     sb_replay_item *items;
     size_t count;
     sb_replay_item **found;  // In order of arrival, which is the order they are replayed in.
@@ -1312,7 +1313,13 @@ static void sb_replay_on_event(sb_amqp_ctx *ctx, sb_replay *r, pn_event_t *ev) {
 static bool sb_replay_step(sb_amqp_ctx *ctx, sb_replay *r, int64_t quiet_ms) {
     sb_replay_item *item = sb_replay_current(r);
     if (item) {
-        if (r->copy_sent || pn_link_credit(r->tx) <= 0) return true;
+        if (r->copy_sent) return true;
+        if (!r->tx) {
+            r->copy_sent = r->copy_accepted = true;
+            pn_delivery_update(item->original, PN_ACCEPTED);
+            return true;
+        }
+        if (pn_link_credit(r->tx) <= 0) return true;
         char tag[24];
         snprintf(tag, sizeof(tag), "rpl%zu", r->current);
         if (sb_prepare_copy(item->copy, item->change, false) != 0 || sb_send_message_on_link(r->tx, item->copy, tag) != 0) {
@@ -1333,12 +1340,12 @@ static bool sb_replay_step(sb_amqp_ctx *ctx, sb_replay *r, int64_t quiet_ms) {
         unsigned long long seq = r->items[i].seq;
         char why[256];
         if (out_of_reach) {
-            snprintf(why, sizeof(why), "message #%llu is not among the first %d available dead-letter messages", seq, SB_REPLAY_MAX_SCAN);
+            snprintf(why, sizeof(why), "message #%llu is not among the first %d available %s messages", seq, SB_REPLAY_MAX_SCAN, r->kind);
             sb_replay_fail(ctx, why);
             return false;
         }
-        snprintf(why, sizeof(why), "message #%llu not found among %u available dead-letter messages; it may be locked by another receiver",
-                 seq, r->scanned);
+        snprintf(why, sizeof(why), "message #%llu not found among %u available %s messages; it may be locked by another receiver",
+                 seq, r->scanned, r->kind);
         sb_replay_refuse(r, &r->items[i], why);
     }
     return false;
@@ -2077,11 +2084,12 @@ int32_t sb_amqp_resend(
     return 0;
 }
 
-// Replays `items` over one connection and sets the result of each. Returns 0 when all of them were
-// tried. `detail` says why it stopped or else why the first refused item was refused.
+// Replays `items` over one connection and sets the result of each, or deletes them when
+// `target_path` is NULL. Returns 0 when all of them were tried. `detail` says why it stopped or else
+// why the first refused item was refused.
 static int sb_replay_run(
     const char *host, uint16_t port, int32_t use_tls, const char *sas_token,
-    const char *entity_path, const char *target_path, const char *target_sas_token,
+    const char *entity_path, bool dead_letters, const char *target_path, const char *target_sas_token,
     sb_replay_item *items, size_t count, uint32_t timeout_ms, char *detail, size_t detail_cap
 ) {
     detail[0] = '\0';
@@ -2090,7 +2098,7 @@ static int sb_replay_run(
 
     pn_session_t *ssn = pn_session(ctx.driver.connection);
     pn_session_open(ssn);
-    sb_replay r = { .items = items, .count = count, .item_ms = timeout_ms > 0 ? timeout_ms : 10000 };
+    sb_replay r = { .kind = dead_letters ? "dead-letter" : "waiting", .items = items, .count = count, .item_ms = timeout_ms > 0 ? timeout_ms : 10000 };
     r.found = (sb_replay_item **)calloc(count, sizeof(*r.found));
     if (!r.found) sb_replay_fail(&ctx, "out of memory");
     const sb_grant grants[] = { { entity_path, sas_token }, { target_path, target_sas_token } };
@@ -2101,18 +2109,20 @@ static int sb_replay_run(
         return -1;
     }
 
-    char dlq_addr[512];
-    snprintf(dlq_addr, sizeof(dlq_addr), "%s/$DeadLetterQueue", entity_path);
-    r.rx = pn_receiver(ssn, "dlq-rx");
-    pn_terminus_set_address(pn_link_source(r.rx), dlq_addr);
+    char address[512];
+    snprintf(address, sizeof(address), "%s%s", entity_path, dead_letters ? "/$DeadLetterQueue" : "");
+    r.rx = pn_receiver(ssn, "replay-rx");
+    pn_terminus_set_address(pn_link_source(r.rx), address);
     // With settle-mode "second" the broker confirms the removal of the original.
     pn_link_set_rcv_settle_mode(r.rx, PN_RCV_SECOND);
     sb_replay_grant(&r, count < SB_REPLAY_MAX_WINDOW ? (uint32_t)count : SB_REPLAY_MAX_WINDOW);
     pn_link_open(r.rx);
 
-    r.tx = pn_sender(ssn, "replay-tx");
-    pn_terminus_set_address(pn_link_target(r.tx), target_path);
-    pn_link_open(r.tx);
+    if (target_path) {
+        r.tx = pn_sender(ssn, "replay-tx");
+        pn_terminus_set_address(pn_link_target(r.tx), target_path);
+        pn_link_open(r.tx);
+    }
 
     while (!ctx.failed) {
         pn_event_t *ev;
@@ -2125,10 +2135,13 @@ static int sb_replay_run(
     bool stopped = ctx.failed;
 
     sb_release_locks(&ctx, r.rx);
-    const char *cause = ctx.err[0] ? ctx.err : "replay failed";
+    const char *cause = ctx.err[0] ? ctx.err : target_path ? "replay failed" : "deleting failed";
     sb_replay_item *item = sb_replay_current(&r);
     if (!stopped) {
         snprintf(detail, detail_cap, "%s", r.refusal);
+    } else if (item && r.copy_accepted && !target_path) {
+        item->result = SB_REPLAY_UNCERTAIN;
+        snprintf(detail, detail_cap, "the broker did not confirm the deletion (%s)", cause);
     } else if (item && r.copy_accepted) {
         item->result = SB_REPLAY_UNCERTAIN;
         snprintf(detail, detail_cap,
@@ -2176,7 +2189,7 @@ int32_t sb_amqp_replay_dlq(
     };
     sb_replay_item item = { .seq = target_seq, .change = has_override ? &change : NULL };
     char detail[900];
-    sb_replay_run(host, port, use_tls, sas_token, entity_path, target_path, target_sas_token, &item, 1, timeout_ms, detail, sizeof(detail));
+    sb_replay_run(host, port, use_tls, sas_token, entity_path, true, target_path, target_sas_token, &item, 1, timeout_ms, detail, sizeof(detail));
     if (item.result != SB_REPLAY_DONE) return write_err(err_buf, err_cap, err_len, detail);
     *err_len = 0;
     err_buf[0] = '\0';
@@ -2208,11 +2221,30 @@ int32_t sb_amqp_replay_many(
             items[i] = (sb_replay_item){ .seq = seqs[i], .change = &changes[i] };
             line = next;
         }
-        rc = sb_replay_run(host, port, use_tls, sas_token, entity_path, target_path, target_sas_token, items, count, timeout_ms, detail, sizeof(detail));
+        rc = sb_replay_run(host, port, use_tls, sas_token, entity_path, true, target_path, target_sas_token, items, count, timeout_ms, detail, sizeof(detail));
         for (size_t i = 0; i < count; i++) results[i] = items[i].result;
     }
     free(ids);
     free(changes);
+    free(items);
+    if (rc != 0) return write_err(err_buf, err_cap, err_len, detail);
+    return write_buf_len(err_buf, err_cap, err_len, detail, strlen(detail));
+}
+
+int32_t sb_amqp_delete_many(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path, int32_t dead_letters,
+    const uint64_t *seqs, size_t count, uint32_t timeout_ms, uint8_t *results, size_t results_cap,
+    uint8_t *err_buf, size_t err_cap, uint32_t *err_len
+) {
+    if (!host || !entity_path || !seqs || !results || count == 0 || results_cap < count || !err_buf || !err_len) {
+        return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_delete_many");
+    }
+    sb_replay_item *items = (sb_replay_item *)calloc(count, sizeof(*items));
+    if (!items) return write_err(err_buf, err_cap, err_len, "out of memory");
+    for (size_t i = 0; i < count; i++) items[i].seq = seqs[i];
+    char detail[900];
+    int rc = sb_replay_run(host, port, use_tls, sas_token, entity_path, dead_letters != 0, NULL, NULL, items, count, timeout_ms, detail, sizeof(detail));
+    for (size_t i = 0; i < count; i++) results[i] = items[i].result;
     free(items);
     if (rc != 0) return write_err(err_buf, err_cap, err_len, detail);
     return write_buf_len(err_buf, err_cap, err_len, detail, strlen(detail));

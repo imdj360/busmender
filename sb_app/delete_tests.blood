@@ -1,0 +1,170 @@
+namespace sb_app
+
+/// Failed messages 1 to `count` of `orders`; every third one failed for the reason `BadJson`.
+fn failed_messages(count: u64) -> AppState {
+    let s = live_state(1u16, "orders")
+    s.messages = []
+    for i in 1..count + 1 { s.messages.push(sb_core.ServiceBusMessage { sequence_number: i, message_id: "msg-$i", dead_letter_reason: if i % 3 == 0 { "BadJson" } else { "Timeout" } }) }
+    s.selected_seq = 1
+    s
+}
+
+fn AppState.take_delete(mut s: AppState) -> sb_client.DeleteBatch {
+    if s.take_live_job() is .Some(.Delete { batch }) { return batch.clone() }
+    assert false
+    sb_client.DeleteBatch { config: s.config.clone(), entity: "", sub_queue: .DeadLetter, seqs: [] }
+}
+
+fn AppState.answer_delete(mut s: AppState, batch: sb_client.DeleteBatch, move report: sb_core.DeleteReport) {
+    s.apply_live_result(.Delete { batch: batch.clone(), report })
+}
+
+fn delete_card() -> ui.Id { ui.Id.root().child("root").child("dm_backdrop").child("dm_card") }
+
+test "ticked messages are deleted after a question" {
+    let s = failed_messages(9)
+    for seq in [2u64, 7] { send_msg(mut s, .TickMessage { seq }) }
+    send_msg(mut s, .AskDeleteTicked)
+    assert s.modal == .DeleteMessages && s.chosen.question() == "Permanently delete 2 failed messages from orders?"
+    assert s.take_live_job() is .None
+    send_msg(mut s, .ConfirmDeleteMessages)
+    let batch = s.take_delete()
+    assert batch.entity == "orders" && batch.sub_queue == .DeadLetter && batch.seqs == [2, 7]
+    s.answer_delete(batch, .{ deleted: [2, 7] })
+    assert s.status_text == "Deleted 2 failed messages from orders" && !s.status_is_error
+    assert s.messages.len() == 7 && s.ticked.is_empty() && !s.write_is_busy()
+    assert s.take_read().keep_status
+}
+
+test "the selected message can be deleted by itself" {
+    let s = failed_messages(3)
+    send_msg(mut s, .TickMessage { seq: 3 })
+    send_msg(mut s, .SelectMessage { seq: 2 })
+    send_msg(mut s, .AskDeleteSelected)
+    assert s.chosen.question() == "Permanently delete msg-2 from orders?"
+    send_msg(mut s, .ConfirmDeleteMessages)
+    assert s.take_delete().seqs == [2]
+}
+
+test "a message that the search hides is not deleted" {
+    let s = failed_messages(9)
+    send_msg(mut s, .TickShown)
+    assert s.ticked_messages().len() == 9
+    send_msg(mut s, .SetMessageFilter { text: "msg-4" })
+    send_msg(mut s, .AskDeleteTicked)
+    assert s.chosen.seqs == [4]
+}
+
+test "a reason can be ticked as a whole, and again to clear it" {
+    let s = failed_messages(9)
+    send_msg(mut s, .TickMessage { seq: 3 })
+    send_msg(mut s, .TickReason { reason: "BadJson" })
+    assert s.ticked_messages() == [3, 6, 9]
+    send_msg(mut s, .TickMessage { seq: 1 })
+    send_msg(mut s, .TickReason { reason: "BadJson" })
+    assert s.ticked_messages() == [1]
+}
+
+test "ticks do not carry over to another queue or tab" {
+    let s = failed_messages(3)
+    send_msg(mut s, .TickShown)
+    send_msg(mut s, .SelectSubQueue { sq: .Active })
+    assert s.ticked.is_empty()
+}
+
+test "a scheduled message has no tick" {
+    let s = failed_messages(0)
+    s.sub_queue = .Active
+    s.messages = [.{ sequence_number: 1 }, .{ sequence_number: 2, scheduled_for_utc: "2027-01-01T00:00:00Z" }]
+    send_msg(mut s, .TickShown)
+    assert s.ticked_messages() == [1]
+    send_msg(mut s, .SelectMessage { seq: 2 })
+    send_msg(mut s, .AskDeleteSelected)
+    assert s.modal == .None
+}
+
+test "nothing is deleted while Read-Only is on" {
+    let s = failed_messages(3)
+    send_msg(mut s, .TickShown)
+    s.read_only = true
+    send_msg(mut s, .AskDeleteTicked)
+    assert s.modal == .None && s.status_text == READ_ONLY_NOTE
+    s.read_only = false
+    send_msg(mut s, .AskDeleteTicked)
+    s.read_only = true
+    send_msg(mut s, .ConfirmDeleteMessages)
+    assert s.take_live_job() is .None && s.status_text == READ_ONLY_NOTE
+}
+
+test "many messages go in batches, and can be stopped in between" {
+    let s = failed_messages(250)
+    send_msg(mut s, .TickShown)
+    send_msg(mut s, .AskDeleteTicked)
+    send_msg(mut s, .ConfirmDeleteMessages)
+    let first = s.take_delete()
+    assert first.seqs.len() == 100 && first.seqs[0] == 1
+    s.answer_delete(first, .{ deleted: first.seqs.clone() })
+    let second = s.take_delete()
+    assert second.seqs[0] == 101
+    send_msg(mut s, .StopDeletion)
+    s.answer_delete(second, .{ deleted: second.seqs.clone() })
+    assert s.status_text == "Deleted 200 failed messages from orders, then stopped"
+    assert !s.write_is_busy() && s.messages.len() == 50
+}
+
+test "messages that could not be deleted are named" {
+    let s = failed_messages(3)
+    send_msg(mut s, .TickShown)
+    send_msg(mut s, .AskDeleteTicked)
+    send_msg(mut s, .ConfirmDeleteMessages)
+    let batch = s.take_delete()
+    s.answer_delete(batch, .{ deleted: [1, 3], missing: [2], refusal: "it may be locked" })
+    assert s.status_text == "Deleted 2 failed messages from orders, could not delete #2: it may be locked" && s.status_is_error
+}
+
+test "a deletion that may have happened is told apart" {
+    let s = failed_messages(3)
+    send_msg(mut s, .TickShown)
+    send_msg(mut s, .AskDeleteTicked)
+    send_msg(mut s, .ConfirmDeleteMessages)
+    let batch = s.take_delete()
+    s.answer_delete(batch, .{ deleted: [1], uncertain: 2, stopped: "no answer" })
+    assert s.status_text == "Deleted 1 failed message from orders, then stopped at #2: no answer" && s.status_is_error
+}
+
+test "the demo deletes too" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), false, "test")
+    let seq = s.selected_seq
+    send_msg(mut s, .AskDeleteSelected)
+    send_msg(mut s, .ConfirmDeleteMessages)
+    assert s.messages.len() == 2 && !s.status_is_error
+    for m in s.messages { assert m.sequence_number != seq }
+}
+
+test "a click on the box ticks the message and does not open it, and no row moves" {
+    let s = failed_messages(5)
+    let scene = demo_scene(s)
+    let row = message_list().index(2)
+    let .Some(before) = scene.rect_of(row) else { assert false; return }
+    click_corner(mut scene, mut s, row.child("tick"))
+    assert s.ticked.len() == 1 && s.selected_seq == 1
+    let again = demo_scene(s)
+    let .Some(after) = again.rect_of(row) else { assert false; return }
+    assert after.y == before.y
+    click_corner(mut again, mut s, message_pane_id().child("msg_foot").child("tick_delete"))
+    assert s.modal == .DeleteMessages
+    let asked = demo_scene(s)
+    click_corner(mut asked, mut s, delete_card().child("dm_btns").child("dm_go"))
+    assert s.take_delete().seqs == s.ticked
+}
+
+test "the button next to the name of a message fits in the smallest window" {
+    let s = failed_messages(1)
+    s.messages[0].message_id = "a-message-id-that-is-much-longer-than-the-column-is-wide-${"x".repeat(80)}"
+    let scene = ui.Scene.open<Msg>(8192, 960.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let .Some(pane) = scene.rect_of(inspector_id()) else { assert false; return }
+    let .Some(button) = scene.rect_of(inspector_id().child("insp_hdr").child("insp_name").child("btn_delete")) else { assert false; return }
+    assert button.right() <= pane.right() && button.x > pane.x
+}

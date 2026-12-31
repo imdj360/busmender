@@ -83,10 +83,11 @@ test "changes have to be confirmed" {
     assert parsed("replay orders --all")?.command == .Replay { entity: "orders", pick: .All, first: 0, confirmed: false }
     assert !parsed("replay orders --all")?.command.changes()
     assert parsed("replay orders --all --yes")?.command.changes()
-    assert parsed("purge orders")?.command == .Purge { entity: "orders", sub_queue: .DeadLetter, confirmed: false }
+    assert parsed("purge orders")?.command == .Purge { entity: "orders", sub_queue: .DeadLetter, seqs: [], confirmed: false }
     assert !parsed("purge orders")?.command.changes()
     assert parsed("purge orders --yes")?.command.changes()
-    assert parsed("purge orders --active --yes")?.command == .Purge { entity: "orders", sub_queue: .Active, confirmed: true }
+    assert parsed("purge orders --active --yes")?.command == .Purge { entity: "orders", sub_queue: .Active, seqs: [], confirmed: true }
+    assert parsed("purge orders --seq 12,15,12 --yes")?.command == .Purge { entity: "orders", sub_queue: .DeadLetter, seqs: [12, 15], confirmed: true }
     assert usage_error("peek orders --active") == "--active does not apply to 'peek'"
     assert !parsed("peek orders")?.command.changes()
 }

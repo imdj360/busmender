@@ -88,6 +88,7 @@ It can also replay, purge, send, manage filters and delete entities. Whatever re
 ./target/busmender move orders --dlq --to parking --yes          # all dead letters; without --dlq the active messages
 ./target/busmender purge orders --yes                      # permanently deletes every dead letter
 ./target/busmender purge orders --active --yes             # permanently deletes the messages that are waiting
+./target/busmender purge orders --seq 12,15 --yes          # only these two dead letters
 echo '{"id": 1}' | ./target/busmender send orders --body -
 ./target/busmender send orders --body hi --property tenant=acme --property amount:number=500
 
@@ -135,6 +136,7 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 - **Replay a group**: all loaded dead letters with the same reason, in batches of 20. You can stop between batches. Refused messages are skipped and listed, and the replay stops if it is unclear whether a copy arrived.
 - **Move all messages** of a queue or subscription, waiting or failed, to another queue or topic of the same namespace. The order is kept, and each original is removed only after its copy has arrived.
 - **Try a replay first**: replay five messages of a group, see how many were handled and how many failed again, and only then replay the rest.
+- **Delete chosen messages**: one, the ones you tick, or all with one reason, failed or waiting. To reach a message, the ones before it are locked for a moment, and it must be among the first 500.
 - **Purge** a dead-letter queue. You type its name to confirm, and it cannot be undone. Messages are deleted in batches of 500 and counted once the broker confirms them, and you can stop between batches.
 - **Empty a live queue or subscription.** The dialog says how many messages are waiting, and no more than that are deleted, oldest first, so those that arrive later are normally kept. If another app receives at the same time, some of them can be deleted in place of the ones it took. Scheduled messages stay.
 - **Create and edit** queues, topics and subscriptions: lock duration, expiry, maximum deliveries, sessions and duplicate detection. An edit changes only what you changed and keeps every other setting.
@@ -222,6 +224,8 @@ sb_app/          The app
   schedule       Messages for later
   trial          Trying a replay on a few messages first
   move, trace    Moving messages, and following one ID through every queue
+  delete         Deleting the messages that were ticked
+  sign_in        What to do when nobody is signed in to Azure
   connections    Opening, saving and deleting connections
   namespaces     The open namespaces, and switching between them
   text_box       The editor for message bodies

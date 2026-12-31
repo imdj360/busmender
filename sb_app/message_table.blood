@@ -18,7 +18,7 @@ struct TableWidths {
 }
 
 priv fn table_widths(pane_w: f32) -> TableWidths {
-    let rest = pane_w - 2.0 * (TABLE_PAD + ROW_PAD) - TIME_W - TRIES_W - 2.0 * COLUMN_GAP
+    let rest = pane_w - 2.0 * (TABLE_PAD + ROW_PAD) - TICK_W - TIME_W - TRIES_W - 3.0 * COLUMN_GAP
     if rest < SUBJECT_FROM { return TableWidths { id: rest, subject: 0.0 } }
     let id = (rest - COLUMN_GAP) * 0.46
     TableWidths { id, subject: rest - COLUMN_GAP - id }
@@ -29,6 +29,9 @@ fn draw_message_list(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look 
     let note_st = text_style(mut v, col_text_muted(), font_regular(11.0))
     let filtered = sb_core.filter_messages(s.messages, s.message_filter)
     let cols = table_widths(width)
+    let ticked = s.ticked_messages()
+    let tickable: u64 = 0
+    for m in filtered { if can_tick(m) { tickable += 1 } }
 
     v.col("msg_pane", ui.Box { w: ui.Sizing.fixed(width), h: .Fill, gap: 8.0, style: pane_st }) { mut v =>
         v.row("msg_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -42,7 +45,8 @@ fn draw_message_list(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look 
             if !filtered.is_empty() { v.button_styled("export_shown", "Export ${filtered.len()}", quiet_button_style(mut v, true), .ExportShown) }
         }
         if !filtered.is_empty() {
-            v.row("msg_cols", ui.Box { w: .Fill, h: .Hug, gap: COLUMN_GAP, pad: ui.Insets.xy(ROW_PAD, 0.0) }) { mut v =>
+            v.row("msg_cols", ui.Box { w: .Fill, h: .Hug, gap: COLUMN_GAP, align: .Center, pad: ui.Insets.xy(ROW_PAD, 0.0) }) { mut v =>
+                draw_tick(mut v, "h_tick", tickable > 0 && ticked.len() == tickable, 18.0, "Select all messages shown", .TickShown)
                 v.text_box("h_time", "Arrived (UTC)", ui.Sizing.fixed(TIME_W), .Hug, note_st)
                 v.text_box("h_id", "Message ID", ui.Sizing.fixed(cols.id), .Hug, note_st)
                 if cols.subject > 0.0 { v.text_box("h_subject", "Subject, or start of the body", ui.Sizing.fixed(cols.subject), .Hug, note_st) }
@@ -72,8 +76,18 @@ fn draw_message_list(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look 
                 v.button_styled("load_more", if s.is_loading() { "Loading…" } else { "Load more" }, btn_secondary_style(mut v), .LoadMore)
             }
         }
+        let danger_st = v.style(ui.Style { bg: .Some(col_clear()), hover_bg: .Some(col_red_soft()), radius: 6.0, pad: ui.Insets.xy(8.0, 4.0), color: .Some(if s.can_write() { col_red() } else { col_text_muted() }), font: font_medium(12.0) })
         let scheduled = if !s.sub_queue.is_dlq() && s.selected_entity_info() is .Some(e) && e.scheduled_count > 0 { ", ${e.scheduled_count} scheduled" } else { "" }
-        v.text("msg_count", "${s.shown_label(filtered.len())}$scheduled", note_st)
+        // As high with buttons as without, so that the rows stay where they are when one is ticked.
+        v.row("msg_foot", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0), gap: 6.0, align: .Center }) { mut v =>
+            if ticked.is_empty() {
+                v.text("msg_count", "${s.shown_label(filtered.len())}$scheduled", note_st)
+            } else {
+                v.text("tick_count", "${ticked.len()} selected", text_style(mut v, col_text(), font_medium(12.0)))
+                v.button_styled("tick_delete", "Delete…", danger_st, .AskDeleteTicked)
+                v.button_styled("tick_clear", "Clear", quiet_button_style(mut v, true), .ClearTicks)
+            }
+        }
     }
 }
 
@@ -85,12 +99,16 @@ priv fn draw_reason_header(s: AppState, g: sb_core.ReasonGroup, width: f32, mut 
     let font = font_semibold(12.0)
     let label_st = text_style(mut v, col_alert(), font)
     // What the arrow, the number and the two buttons leave over.
-    let label_w = std.num.max(width - 230.0, 60.0)
+    let label_w = std.num.max(width - 260.0, 60.0)
+    let ticks = g.reason.clone()
+    let all_ticked = true
+    for m in g.messages { if !s.ticked.contains(m.sequence_number) { all_ticked = false } }
     let reason = g.reason.clone()
     let replayed = g.reason.clone()
     let exported = g.reason.clone()
     v.row_ix(ix, ui.Box { w: .Fill, h: ui.Sizing.fixed(34.0), gap: 2.0, align: .Center, pad: ui.Insets { left: ROW_PAD, right: 0.0, top: 6.0, bottom: 0.0 } }) { mut v =>
-        v.row("rh_toggle", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+        draw_tick(mut v, "rh_tick", all_ticked, 26.0, "Select all with this reason", .TickReason { reason: ticks })
+        v.row("rh_toggle", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center, pad: ui.Insets { left: 6.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
             v.on_click(.ToggleReason { reason })
             v.text("rh_arrow", if s.is_collapsed(g.reason) { "▸" } else { "▾" }, label_st)
             v.text("rh_label", fit_text(mut v, g.label(), font, label_w), label_st)
@@ -122,6 +140,11 @@ priv fn draw_message_row(s: AppState, m: sb_core.ServiceBusMessage, cols: TableW
 
     v.row_ix(ix, ui.Box { w: .Fill, h: ui.Sizing.fixed(ROW_H), gap: COLUMN_GAP, align: .Center, style: row_st }) { mut v =>
         v.on_click(.SelectMessage { seq })
+        if is_scheduled {
+            v.spacer("no_tick", ui.Sizing.fixed(TICK_W), .Hug)
+        } else {
+            draw_tick(mut v, "tick", s.ticked.contains(seq), ROW_H, "Select this message", .TickMessage { seq })
+        }
         v.text_box("mr_time", fit_text(mut v, friendly_time(m.enqueued_time_utc, s.clock_secs), time_font, TIME_W), ui.Sizing.fixed(TIME_W), .Hug, text_style(mut v, col_text_secondary(), time_font))
         v.text_box("mr_id", fit_text(mut v, if m.message_id.is_empty() { "(no message id)" } else { m.message_id }, id_font, cols.id), ui.Sizing.fixed(cols.id), .Hug, text_style(mut v, col_text(), id_font))
         if cols.subject > 0.0 {

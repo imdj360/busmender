@@ -1,6 +1,6 @@
 namespace sb_app.clicks
 
-// `run.py` creates the first ten; the window creates and deletes the others.
+// `run.py` creates the first eleven; the window creates and deletes the others.
 const READ: str = "clicks-read"
 const DEAD: str = "clicks-dead"
 const DEDUP: str = "clicks-dedup"
@@ -8,6 +8,7 @@ const SEED: str = "clicks-seed"
 const SEED_SUB: str = "clicks-seed/Subscriptions/s1"
 const TRIAL: str = "clicks-trial"
 const FROM: str = "clicks-from"
+const PICK: str = "clicks-pick"
 const TO: str = "clicks-to"
 const TODUP: str = "clicks-todup"
 const CHAIN: str = "clicks-chain"
@@ -68,6 +69,7 @@ fn click_through(mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), part
             trace(mut d, mut s, turn)
             try_first(mut d, mut s, turn)
             move_all(mut d, mut s, turn)
+            delete_chosen(mut d, mut s, turn)
         }
     }
     say("WINDOW ${d.passed} ok, ${d.failed} failed")
@@ -397,6 +399,32 @@ fn move_all(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) ->
     d.click(mut s, turn, "$QUEUE/subq_tabs/tab_dlq")
     d.move_to(mut s, turn, TO, 1)
     ask("moved-from-subscription")
+}
+
+fn delete_chosen(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
+    say("DELETE CHOSEN MESSAGES")
+    let ask_card = "dm_backdrop/dm_card"
+    d.open(mut s, turn, PICK)
+    d.click(mut s, turn, "$QUEUE/subq_tabs/tab_dlq")
+    d.check(s.messages.len() == 8, "8 failed messages", s)
+    // Of the group with 6, the first two rows; and the whole other group.
+    d.press(mut s, "$PANE/msg_scroll/#1/tick")
+    d.press(mut s, "$PANE/msg_scroll/#2/tick")
+    d.press(mut s, "$PANE/msg_scroll/#7/rh_tick")
+    d.check(s.ticked_messages().len() == 4, "four are ticked", s)
+    d.press(mut s, "$PANE/msg_foot/tick_delete")
+    d.check(s.modal == .DeleteMessages, "asks first", s)
+    d.click(mut s, turn, "$ask_card/dm_btns/dm_go")
+    d.check(s.status_text == "Deleted 4 failed messages from $PICK", s.status_text, s)
+    ask("picked-failed")
+    d.click(mut s, turn, "$QUEUE/subq_tabs/tab_active")
+    d.press(mut s, "$PANE/msg_scroll/#29")
+    d.press(mut s, "$INSPECTOR/insp_hdr/insp_name/btn_delete")
+    let start = std.time.wall_ns()
+    d.click(mut s, turn, "$ask_card/dm_btns/dm_go")
+    let ms = (std.time.wall_ns() - start) / 1_000_000
+    d.check(s.status_text == "Deleted 1 waiting message from $PICK", "${s.status_text} in $ms ms", s)
+    ask("picked-waiting")
 }
 
 /// Moves the open list to `target`, which must hold `count` messages.

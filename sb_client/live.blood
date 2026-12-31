@@ -151,6 +151,17 @@ pub fn live_replay_many(
     amqp_replay_many(cfg, entity, target, items, token_for(cfg, entity)?, target_token, 10_000u32)?
 }
 
+/// Permanently deletes the messages with these sequence numbers from `sub_queue` of `entity_path`.
+pub fn live_delete_messages(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    sub_queue: sb_core.SubQueue,
+    seqs: Vec<u64>,
+) -> sb_core.DeleteReport needs { AmqpNative, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let entity = sb_core.trim_entity_path(entity_path)
+    amqp_delete_many(cfg, entity, sub_queue, seqs, token_for(cfg, entity)?, 10_000u32)?
+}
+
 /// Permanently deletes up to `max_count` messages from `sub_queue` of `entity_path`.
 pub fn live_purge(
     cfg: sb_core.ConnectionConfig,
@@ -215,6 +226,9 @@ pub layer BrokerWrite(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusWrite ne
     }
     fn replay_many(entity_path: str, target_path: str, items: Vec<sb_core.ReplayItem>) -> sb_core.ReplayReport fails { sb_core.SbError } {
         live_replay_many(cfg, entity_path, target_path, items)?
+    }
+    fn delete_messages(entity_path: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>) -> sb_core.DeleteReport fails { sb_core.SbError } {
+        live_delete_messages(cfg, entity_path, sub_queue, seqs)?
     }
     fn purge(entity_path: str, sub_queue: sb_core.SubQueue, max_count: u32) -> sb_core.PurgeReport fails { sb_core.SbError } {
         live_purge(cfg, entity_path, sub_queue, max_count)?

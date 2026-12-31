@@ -30,6 +30,7 @@ pub enum ModalKind {
     ScheduledOnTopic
     Rules
     DeleteEntity
+    DeleteMessages
 }
 
 /// What the send dialog does when submitted.
@@ -60,6 +61,15 @@ pub enum Msg {
     MoveSelection { down: bool }
     FocusSearch
     CopyCommand { text: str }
+    TickMessage { seq: u64 }
+    TickReason { reason: str }
+    TickShown
+    ClearTicks
+    /// Asks whether to delete the messages with a tick.
+    AskDeleteTicked
+    AskDeleteSelected
+    ConfirmDeleteMessages
+    StopDeletion
     SignInAgain
     ToggleReason { reason: str }
     SetEntityFilter { text: str }
@@ -260,6 +270,11 @@ pub struct AppState {
     pending_recount: Vec<str> = []
     pending_write: Option<sb_client.LiveWrite> = .None
     pending_purge: Option<sb_client.PurgeBatch> = .None
+    /// Sequence numbers of the messages with a tick.
+    ticked: Vec<u64> = []
+    /// The messages that are being deleted.
+    chosen: ChosenMessages = ChosenMessages {}
+    pending_delete: Option<sb_client.DeleteBatch> = .None
     pending_move: Option<sb_client.MoveBatch> = .None
     pending_change: Option<sb_client.EntityChange> = .None
     pending_settings: Option<sb_client.SettingsRequest> = .None
@@ -638,7 +653,7 @@ fn AppState.send_in_demo(mut s: AppState, due_ms: u64) -> u64 fails { sb_core.Sb
 }
 
 fn AppState.write_is_busy(s: AppState) -> bool {
-    s.group.paused || s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_move is .Some(_) || s.pending_change is .Some(_)
+    s.group.paused || s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_delete is .Some(_) || s.pending_move is .Some(_) || s.pending_change is .Some(_)
 }
 
 /// Reports and returns true while an earlier change is unfinished.
@@ -782,6 +797,14 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .SetConnName { text } => { s.conn_name = text }
         .CopyCommand { text } => { s.copy_command(text) }
+        .TickMessage { seq } => { s.tick_one(seq) }
+        .TickReason { reason } => { s.tick_reason(reason) }
+        .TickShown => { s.tick(sb_core.filter_messages(s.messages, s.message_filter)) }
+        .ClearTicks => { s.ticked = [] }
+        .AskDeleteTicked => { s.ask_delete_messages(s.ticked_messages()) }
+        .AskDeleteSelected => { if s.selected_message() is .Some(m) && can_tick(m) { s.ask_delete_messages([m.sequence_number]) } }
+        .ConfirmDeleteMessages => { s.start_chosen() }
+        .StopDeletion => { s.stop_chosen() }
         .SignInAgain => { s.sign_in_again() }
         .OpenSaved { name } => { s.open_saved(name) }
         .AskForget { name } => { s.forgetting = name }

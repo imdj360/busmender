@@ -27,6 +27,9 @@ pub service ServiceBusWrite {
     fn replay_dlq(entity_path: str, target_path: str, seq: u64, change: Option<MessageDraft>) fails { SbError }
     /// Replays several dead letters in the order of the queue, each confirmed before the next.
     fn replay_many(entity_path: str, target_path: str, items: Vec<ReplayItem>) -> ReplayReport fails { SbError }
+    /// Permanently deletes the messages with these sequence numbers. To find them, the ones before
+    /// them are locked for a moment.
+    fn delete_messages(entity_path: str, sub_queue: SubQueue, seqs: Vec<u64>) -> DeleteReport fails { SbError }
     /// Permanently deletes up to `max_count` messages, oldest first, but none that is scheduled.
     /// Fewer without a reason in the report means that no more were available.
     fn purge(entity_path: str, sub_queue: SubQueue, max_count: u32) -> PurgeReport fails { SbError }
@@ -573,6 +576,28 @@ pub fn MemStore.purge(mut s: MemStore, entity_path: str, sub_queue: SubQueue, ma
             }
             return removed
         }
+    }
+    fail SbError.EntityNotFound { path: entity_path.clone() }
+}
+
+pub fn MemStore.delete_messages(mut s: MemStore, entity_path: str, sub_queue: SubQueue, seqs: Vec<u64>) -> DeleteReport fails { SbError } {
+    for b in mut s.buckets {
+        if b.entity.path != entity_path { continue }
+        let report = DeleteReport {}
+        let kept: Vec<ServiceBusMessage> = []
+        for m in if sub_queue.is_dlq() { b.dlq.clone() } else { b.active.clone() } {
+            if seqs.contains(m.sequence_number) { report.deleted.push(m.sequence_number) } else { kept.push(m.clone()) }
+        }
+        for seq in seqs { if !report.deleted.contains(seq) { report.missing.push(seq) } }
+        if !report.missing.is_empty() { report.refusal = "message #${report.missing[0]} is not there" }
+        if sub_queue.is_dlq() {
+            b.entity.dlq_count = kept.len()
+            b.dlq = kept
+        } else {
+            b.entity.active_count = kept.len()
+            b.active = kept
+        }
+        return report
     }
     fail SbError.EntityNotFound { path: entity_path.clone() }
 }

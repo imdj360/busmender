@@ -47,6 +47,7 @@ const HELP: str = """
       --all                replay: all of them, up to the first 500
       --first <number>     replay: only this many of them, to see first whether they fail again
       --active             purge: the active messages instead, but none that arrives later
+      --seq <n,n,...>      purge: only the messages with these sequence numbers
       --to <entity>        move: the queue or topic to move the messages to
       --seq <n,n,...>      cancel: the scheduled messages with these sequence numbers
       --yes                do it

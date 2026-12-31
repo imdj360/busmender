@@ -252,6 +252,21 @@ pub struct CancelReport {
     stopped: str = ""
 }
 
+/// How deleting chosen messages went.
+@derive(std.Default)
+pub struct DeleteReport {
+    /// Deletions that were confirmed.
+    deleted: Vec<u64> = []
+    /// Messages that were not there, or locked by a receiver.
+    missing: Vec<u64> = []
+    /// Why the first of them is missing.
+    refusal: str = ""
+    /// A message that may or may not be deleted; 0 when there is none.
+    uncertain: u64 = 0
+    /// Why it ended early; empty when it did not.
+    stopped: str = ""
+}
+
 /// How deleting dead letters went.
 @derive(std.Default)
 pub struct PurgeReport {

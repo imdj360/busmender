@@ -198,6 +198,14 @@ int32_t sb_amqp_replay_many(
     uint32_t *err_len
 );
 
+// Permanently deletes the messages with these sequence numbers and leaves the others. Each entry of
+// `results` tells what became of a message, as for sb_amqp_replay_many.
+int32_t sb_amqp_delete_many(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path, int32_t dead_letters,
+    const uint64_t *seqs, size_t count, uint32_t timeout_ms, uint8_t *results, size_t results_cap,
+    uint8_t *err_buf, size_t err_cap, uint32_t *err_len
+);
+
 // Permanently deletes up to `max_count` messages from `entity_path`, or from its dead-letter queue.
 // *removed counts the deletions the broker confirmed, also on failure. Fewer than `max_count` with
 // return value 0 means that nothing more was available.

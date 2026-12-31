@@ -29,6 +29,7 @@ from azure.servicebus.management import ServiceBusAdministrationClient
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 READ, DEAD, DEDUP, SEED = "clicks-read", "clicks-dead", "clicks-dedup", "clicks-seed"
+PICK = "clicks-pick"
 TRIAL, FROM, TO, TODUP, CHAIN = "clicks-trial", "clicks-from", "clicks-to", "clicks-todup", "clicks-chain"
 NEW, FULL, TOPIC, TOPIC2 = "clicks-new", "clicks-full", "clicks-topic", "clicks-topic2"
 BINARY = bytes(range(256))
@@ -78,12 +79,15 @@ class Azure:
         self.fail(self.client.get_subscription_receiver(SEED, "s1"), 2)
 
     def prepare_flows(self):
-        for name in (TRIAL, FROM, TO):
+        for name in (TRIAL, FROM, TO, PICK):
             self.admin.create_queue(name)
         self.admin.create_queue(TODUP, requires_duplicate_detection=True, duplicate_detection_history_time_window=timedelta(hours=1))
         self.admin.create_topic(CHAIN)
         for name in ("s1", "s2"):
             self.admin.create_subscription(CHAIN, name)
+        self.send(self.client.get_queue_sender(PICK), [message(f"p{n}", n) for n in range(1, 9)])
+        self.fail(self.client.get_queue_receiver(PICK), 8, lambda id: "BadJson" if id in ("p3", "p6") else "Timeout")
+        self.send(self.client.get_queue_sender(PICK), [message(f"q{n}", n) for n in range(1, 41)])
         self.send(self.client.get_queue_sender(TRIAL), [message(f"t{n}", n) for n in range(1, 13)])
         self.fail(self.client.get_queue_receiver(TRIAL), 12)
         self.send(self.client.get_queue_sender(FROM), [message(f"f{n}", n) for n in range(1, 231)])
@@ -339,6 +343,21 @@ class Checks:
     def moved_to_topic(self):
         got = [len(self.a.peek(self.a.client.get_subscription_receiver(CHAIN, n))) for n in ("s1", "s2")], len(self.a.waiting(TRIAL))
         self.a.check(got == ([10, 11], 0), "every subscription of the topic got the ten", got)
+
+    def picked_failed(self):
+        got = sorted(ids(self.a.dead(PICK))), len(self.a.waiting(PICK))
+        self.a.check(got == (["p4", "p5", "p7", "p8"], 40), "the four that were ticked are gone, and no other", got)
+
+    def picked_waiting(self):
+        left = self.a.waiting(PICK)
+        got = ids(left), sorted({m.delivery_count for m in left})
+        self.a.check(got == ([f"q{n}" for n in range(1, 41) if n != 30], [0]), "only that one is gone, and the others count no try", got)
+        with self.a.client.get_queue_receiver(PICK) as receiver:
+            m = receiver.receive_messages(1, max_wait_time=20)
+            first = [(x.message_id, x.delivery_count) for x in m]
+            for x in m:
+                receiver.abandon_message(x)
+        self.a.check(first == [("q1", 0)], "the first message can be received at once, as if for the first time", first)
 
     def moved_from_subscription(self):
         got = len(self.a.peek(self.a.client.get_subscription_receiver(CHAIN, "s1", sub_queue=FAILED))), ids(self.a.waiting(TO)).count("event")

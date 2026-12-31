@@ -347,3 +347,21 @@ test "a message for a subscription goes to its topic, now as well as later" {
         }
     }
 }
+
+test "a purge can be limited to some messages" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 9 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(9, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let plan = run_command(parse_args(["purge", "orders", "--seq", "3,5,77"])?, true)?
+            assert plan.text == "Would permanently delete 2 dead letters, #3, #5, from orders. This cannot be undone.\nNot there, or scheduled: #77."
+            assert plan.note.contains("--yes")
+            let done = change("purge orders --seq 3,5 --yes")?
+            assert done.text == "Deleted 2 of 2 dead letters from orders." && !done.failed && done.note == ""
+            let part = change("purge orders --seq 4,77 --yes")?
+            assert part.text == "Deleted 1 of 2 dead letters from orders." && part.failed && part.note.starts_with("Not deleted: #77 (")
+            b.wait_idle()
+            assert b.dlq_remaining() == 6
+        }
+    }
+}

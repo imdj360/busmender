@@ -70,6 +70,15 @@ pub struct PurgeBatch {
     max: u32
 }
 
+/// Deletes the messages with these sequence numbers.
+@derive(Eq)
+pub struct DeleteBatch {
+    config: sb_core.ConnectionConfig
+    entity: str
+    sub_queue: sb_core.SubQueue
+    seqs: Vec<u64>
+}
+
 /// Moves up to `max` messages from `sub_queue` of `entity` to `target`.
 @derive(Eq)
 pub struct MoveBatch {
@@ -124,6 +133,7 @@ pub struct EntityChange {
 }
 
 pub enum LiveJob {
+    Delete { batch: DeleteBatch }
     FollowCopies { request: CopyCheck }
     Manage { change: EntityChange }
     Move { batch: MoveBatch }
@@ -138,6 +148,7 @@ pub enum LiveJob {
 }
 
 pub enum LiveResult {
+    Delete { batch: DeleteBatch, report: sb_core.DeleteReport }
     FollowCopies { request: CopyCheck, report: sb_core.CopyReport, error: str }
     /// `error` is empty when the change succeeded.
     Manage { change: EntityChange, error: str }
@@ -214,6 +225,14 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
                     e => sb_core.MoveReport { stopped: sb_core.error_text(e) }
                 }
                 .Move { batch: batch.clone(), report }
+            }
+        }
+        .Delete { batch } => {
+            provide { BrokerWrite(batch.config.clone()) } {
+                let report = sb_core.ServiceBusWrite.delete_messages(batch.entity, batch.sub_queue, batch.seqs) catch {
+                    e => sb_core.DeleteReport { stopped: sb_core.error_text(e) }
+                }
+                .Delete { batch: batch.clone(), report }
             }
         }
         .Purge { batch } => {

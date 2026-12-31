@@ -29,6 +29,12 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         s.write_running = true
         return .Some(.Write { write })
     }
+    if s.pending_delete is .Some(d) {
+        let batch = d.clone()
+        s.pending_delete = .None
+        s.write_running = true
+        return .Some(.Delete { batch })
+    }
     if s.pending_purge is .Some(p) {
         let batch = p.clone()
         s.pending_purge = .None
@@ -109,6 +115,10 @@ pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult)
         .Read { result: read } => s.apply_read(read)
         .Move { batch, report } => {
             s.apply_move(batch, report)
+            s.name_status(batch.config)
+        }
+        .Delete { batch, report } => {
+            s.apply_chosen(batch, report)
             s.name_status(batch.config)
         }
         .Purge { batch, report } => {
@@ -252,6 +262,7 @@ pub fn AppState.request_read(mut s: AppState, read: LiveRead) {
 pub fn AppState.leave_view(mut s: AppState) {
     s.first_wanted_read = s.last_read_id + 1
     s.messages = []
+    s.ticked = []
     s.has_more = false
     s.selected_seq = 0
     s.opening_seq = 0

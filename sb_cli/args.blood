@@ -33,8 +33,9 @@ pub enum Command {
     Trace { id: str, max: u32 }
     /// Without `confirmed`, only tells what it would do. `first` limits how many; 0 is no limit.
     Replay { entity: str, pick: Pick, first: u64, confirmed: bool }
-    /// Without `confirmed`, only tells what it would do.
-    Purge { entity: str, sub_queue: sb_core.SubQueue, confirmed: bool }
+    /// Deletes only the messages in `seqs`, or all when it is empty. Without `confirmed`, only tells
+    /// what it would do.
+    Purge { entity: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>, confirmed: bool }
     /// Without `confirmed`, only tells what it would do.
     Move { entity: str, sub_queue: sb_core.SubQueue, target: str, confirmed: bool }
     /// A `body` of `-` stands for standard input.
@@ -249,8 +250,11 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
         }
         "purge" => {
             max_words = 2
-            for o in ["--active", "--yes"] { options.push(o.clone()) }
-            Command.Purge { entity, sub_queue: if purge_active { .Active } else { .DeadLetter }, confirmed }
+            for o in ["--active", "--seq", "--yes"] { options.push(o.clone()) }
+            let seqs: Vec<u64> = []
+            for p in picks { if p is .Sequences { list } { seqs = list.clone() } }
+            if picks.len() > 1 { fail UsageError { detail: "--seq can be given once; separate the numbers with commas" } }
+            Command.Purge { entity, sub_queue: if purge_active { .Active } else { .DeadLetter }, seqs, confirmed }
         }
         "move" => {
             max_words = 2
@@ -364,7 +368,7 @@ pub fn with_entity(command: Command, fallback: str) -> Command fails { UsageErro
             .Peek { entity: entity_or(entity, fallback)?, sub_queue, from_seq, max, filter: filter.clone() }
         }
         .Replay { entity, pick, first, confirmed } => .Replay { entity: entity_or(entity, fallback)?, pick: pick.clone(), first, confirmed }
-        .Purge { entity, sub_queue, confirmed } => .Purge { entity: entity_or(entity, fallback)?, sub_queue, confirmed }
+        .Purge { entity, sub_queue, seqs, confirmed } => .Purge { entity: entity_or(entity, fallback)?, sub_queue, seqs: seqs.clone(), confirmed }
         .Move { entity, sub_queue, target, confirmed } => .Move { entity: entity_or(entity, fallback)?, sub_queue, target: target.clone(), confirmed }
         .Send { entity, draft, at } => .Send { entity: entity_or(entity, fallback)?, draft: draft.clone(), at: at.clone() }
         .Cancel { entity, seqs, confirmed } => .Cancel { entity: entity_or(entity, fallback)?, seqs: seqs.clone(), confirmed }

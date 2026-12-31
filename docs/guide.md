@@ -127,11 +127,15 @@ BusMender removes a failed message only after Azure has accepted the new copy.
 
 ## Delete failed messages
 
-Open the queue and choose **Failed**. Click **···** at the top right, then **Delete All Failed…**. Type the name of the queue, and click **Delete All**. This removes *all* failed messages of that queue, also those that are not loaded or are hidden by a search. It cannot be undone, so [save them to a file](#save-messages-to-a-file) first if you may need them.
+**One message:** click it, then **Delete…** next to its name.
+
+**Several messages:** tick the boxes in front of them. The box next to a reason ticks all its messages, and the one at the top ticks everything in the list. Then click **Delete…** below the list. Messages that your search hides are never deleted, even when you ticked them before.
+
+**All of them:** open the queue and choose **Failed**. Click **···** at the top right, then **Delete All Failed…**. Type the name of the queue, and click **Delete All**. This removes *all* failed messages of that queue, also those that are not loaded or are hidden by a search. It cannot be undone, so [save them to a file](#save-messages-to-a-file) first if you may need them.
 
 ## Empty a live queue
 
-These are messages that your apps have not processed yet, so be sure that nobody needs them. This works for a subscription too.
+These are messages that your apps have not processed yet, so be sure that nobody needs them. This works for a subscription too. To delete only some of them, choose **Waiting** and tick them, as [above](#delete-failed-messages).
 
 1. Open the queue and choose **Waiting**.
 2. Click **···** at the top right, then **Delete All Waiting…**. The dialog says how many messages it will delete.
