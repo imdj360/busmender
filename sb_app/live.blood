@@ -35,6 +35,12 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         s.write_running = true
         return .Some(.Purge { batch })
     }
+    if s.pending_move is .Some(m) {
+        let batch = m.clone()
+        s.pending_move = .None
+        s.write_running = true
+        return .Some(.Move { batch })
+    }
     if s.pending_change is .Some(c) {
         let change = c.clone()
         s.pending_change = .None
@@ -97,6 +103,10 @@ pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult)
             s.apply_check(request.id, report, error)
         }
         .Read { result: read } => s.apply_read(read)
+        .Move { batch, report } => {
+            s.apply_move(batch, report)
+            s.name_status(batch.config)
+        }
         .Purge { batch, report } => {
             s.apply_purge(batch, report)
             s.name_status(batch.config)
@@ -160,11 +170,16 @@ priv fn AppState.apply_read(mut s: AppState, r: sb_client.ReadResult) {
     }
 }
 
-/// Entities whose counts `w` changed. A topic hands its messages to its subscriptions.
 priv fn AppState.touched_by(s: AppState, w: sb_client.LiveWrite) -> Vec<str> {
+    s.counted_with(if w.kind == .Replay { w.source } else { "" }, w.target)
+}
+
+/// Entities whose counts change when messages go from `source` to `target`. A topic hands its
+/// messages to its subscriptions.
+fn AppState.counted_with(s: AppState, source: str, target: str) -> Vec<str> {
     let paths: Vec<str> = []
     for e in s.entities {
-        let touched = e.path == w.target || (w.kind == .Replay && e.path == w.source) || e.parent_topic == w.target
+        let touched = e.path == target || e.path == source || e.parent_topic == target
         if touched && e.kind != .Topic && paths.len() < MAX_RECOUNTS { paths.push(e.path.clone()) }
     }
     paths

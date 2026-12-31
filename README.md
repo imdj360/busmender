@@ -84,6 +84,7 @@ It can also replay, purge, send, manage filters and delete entities. Whatever re
 ./target/busmender replay orders --reason BadJson          # says how many, and changes nothing
 ./target/busmender replay orders --reason BadJson --yes    # or --seq 12,15, or --all
 ./target/busmender replay orders --reason BadJson --first 5 --yes    # try five before the rest
+./target/busmender move orders --dlq --to parking --yes          # all dead letters; without --dlq the active messages
 ./target/busmender purge orders --yes                      # permanently deletes every dead letter
 ./target/busmender purge orders --active --yes             # permanently deletes the messages that are waiting
 echo '{"id": 1}' | ./target/busmender send orders --body -
@@ -112,7 +113,7 @@ claude mcp add busmender -- "$PWD/target/busmender" mcp --saved prod
 
 You choose the namespace when you add the server, and the assistant cannot switch to another one. It never sees the connection string. Run `./target/busmender list --saved prod` once before that and choose "Always Allow", or the server waits for your permission when the assistant starts it.
 
-Add `--allow-changes` after `mcp` to also let the assistant replay dead letters and send messages, now or later. A replay first tells what it would do, and the assistant is asked to show you that before it confirms. That is a request to the assistant, not a lock, so keep your client's own approval for these tools switched on. There is no tool to purge, to cancel scheduled messages, or to change filters or entities.
+Add `--allow-changes` after `mcp` to also let the assistant replay dead letters and send messages, now or later. A replay first tells what it would do, and the assistant is asked to show you that before it confirms. That is a request to the assistant, not a lock, so keep your client's own approval for these tools switched on. There is no tool to purge, to move messages, to cancel scheduled messages, or to change filters or entities.
 
 **The assistant, and the company that runs it, will see the messages it reads.** Leave this off for namespaces with personal or confidential data. Messages can also contain text written to mislead an assistant. The server cannot change anything unless you allow it, but other tools you gave the assistant might.
 
@@ -129,6 +130,7 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 - **Edit and resend** a copy of an active message. The original stays where it is.
 - **Replay** a dead letter, edited or unchanged. The original is removed only after the broker has accepted the copy.
 - **Replay a group**: all loaded dead letters with the same reason, in batches of 20. You can stop between batches. Refused messages are skipped and listed, and the replay stops if it is unclear whether a copy arrived.
+- **Move all messages** of a queue or subscription, waiting or failed, to another queue or topic of the same namespace. The order is kept, and each original is removed only after its copy has arrived.
 - **Try a replay first**: replay five messages of a group, see how many were handled and how many failed again, and only then replay the rest.
 - **Purge** a dead-letter queue. You type its name to confirm, and it cannot be undone. Messages are deleted in batches of 500 and counted once the broker confirms them, and you can stop between batches.
 - **Empty a live queue or subscription.** The dialog says how many messages are waiting, and no more than that are deleted, oldest first, so those that arrive later are normally kept. If another app receives at the same time, some of them can be deleted in place of the ones it took. Scheduled messages stay.

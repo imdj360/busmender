@@ -1,0 +1,24 @@
+namespace sb_core
+
+test "waiting messages cannot move to where they come straight back" {
+    assert move_problem("orders", .Active, "Orders") == "The messages are already waiting in orders."
+    assert move_problem("t/Subscriptions/s", .Active, "t") == "t/Subscriptions/s would receive them again."
+    assert move_problem("t/Subscriptions/s", .Active, "other") == ""
+    for source in ["orders", "t/Subscriptions/s"] { assert move_problem(source, .DeadLetter, send_target(source)) == "" }
+}
+
+test "only a topic can send to its subscriptions" {
+    assert move_problem("orders", .DeadLetter, "t/subscriptions/s") == "Only its topic can send to a subscription. Choose t."
+}
+
+test "the sample store moves the oldest messages and leaves scheduled ones" {
+    let store = orders_with(["a", "b", "c"], [], 10)
+    for b in mut store.buckets { if b.entity.path == "orders" { b.active[1].scheduled_for_utc = "2030-01-01T00:00:00Z" } }
+    let before = store.peek("inventory-sync", .Active, 0, 50)?.len()
+    assert store.move_messages("orders", .Active, "inventory-sync", 1)? == 1
+    let left = store.peek("orders", .Active, 0, 50)?
+    assert left.len() == 2 && left[0].message_id == "b"
+    assert store.move_messages("orders", .Active, "inventory-sync", 9)? == 1
+    let there = store.peek("inventory-sync", .Active, 0, 50)?
+    assert there.len() == before + 2 && there[there.len() - 1].message_id == "c"
+}

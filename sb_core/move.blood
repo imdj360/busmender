@@ -1,0 +1,20 @@
+namespace sb_core
+
+/// Why messages of `sub_queue` of `entity` cannot move to `target`, or nothing.
+pub fn move_problem(entity: str, sub_queue: SubQueue, target: str) -> str {
+    let topic = send_target(target)
+    if topic != target { return "Only its topic can send to a subscription. Choose $topic." }
+    if sub_queue.is_dlq() { return "" }
+    if std.text.eq_ignore_ascii_case(target, entity) { return "The messages are already waiting in $entity." }
+    if std.text.eq_ignore_ascii_case(target, send_target(entity)) { return "$entity would receive them again." }
+    ""
+}
+
+/// Start of the message IDs that moved copies of `sub_queue` of `source_path` get. The same for a
+/// second try, for the reason that `replay_message_id` gives.
+pub fn move_id_prefix(source_path: str, sub_queue: SubQueue) -> str {
+    let input = std.bytes.of_str("$source_path\n${sub_queue.label()}")
+    let key = std.bytes.of_str("move-message-id")
+    let digest = std.crypto.hmac_sha256(key.view_of(), input.view_of())
+    "move-${std.enc.hex_str(digest[0..8])}"
+}

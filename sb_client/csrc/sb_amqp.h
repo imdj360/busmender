@@ -216,6 +216,32 @@ int32_t sb_amqp_purge(
     uint32_t *err_len
 );
 
+// Moves up to `max_count` messages from `entity_path`, or from its dead-letter queue, to
+// `target_path`, oldest first and in order. Each original is removed once its copy has arrived.
+// Stops at a message that the target refuses. `id_prefix` starts the message IDs of the copies, or is
+// empty to keep the originals'. *moved counts the confirmed moves, also on failure. *uncertain counts
+// the copies that may have arrived although their originals are still there. Fewer than `max_count`
+// with return value 0 means that nothing more was available.
+int32_t sb_amqp_move(
+    const char *host,
+    uint16_t port,
+    int32_t use_tls,
+    const char *sas_token,
+    const char *entity_path,
+    int32_t dead_letters,
+    const char *target_path,
+    const char *target_sas_token,
+    uint32_t max_count,
+    const char *id_prefix,
+    int32_t keep_reason,
+    uint32_t timeout_ms,
+    uint32_t *moved,
+    uint32_t *uncertain,
+    uint8_t *err_buf,
+    size_t err_cap,
+    uint32_t *err_len
+);
+
 #ifdef __cplusplus
 }
 #endif

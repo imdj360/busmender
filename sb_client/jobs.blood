@@ -68,6 +68,18 @@ pub struct PurgeBatch {
     max: u32
 }
 
+/// Moves up to `max` messages from `sub_queue` of `entity` to `target`.
+@derive(Eq)
+pub struct MoveBatch {
+    config: sb_core.ConnectionConfig
+    entity: str
+    sub_queue: sb_core.SubQueue
+    target: str
+    max: u32
+    /// The copies get new message IDs.
+    new_ids: bool
+}
+
 /// Which entity to read the settings or filters of. `id` tells the answers apart.
 pub struct SettingsRequest {
     id: u64
@@ -105,6 +117,7 @@ pub struct EntityChange {
 pub enum LiveJob {
     FollowCopies { request: CopyCheck }
     Manage { change: EntityChange }
+    Move { batch: MoveBatch }
     Purge { batch: PurgeBatch }
     Read { request: ReadRequest }
     ReadRules { request: SettingsRequest }
@@ -116,6 +129,7 @@ pub enum LiveResult {
     FollowCopies { request: CopyCheck, report: sb_core.CopyReport, error: str }
     /// `error` is empty when the change succeeded.
     Manage { change: EntityChange, error: str }
+    Move { batch: MoveBatch, report: sb_core.MoveReport }
     Purge { batch: PurgeBatch, report: sb_core.PurgeReport }
     Read { result: ReadResult }
     ReadRules { request: SettingsRequest, rules: Vec<sb_core.SubscriptionRule>, error: str }
@@ -162,6 +176,14 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
                     run_change(change)?
                     .Manage { change: change.clone(), error: "" }
                 } catch { e => .Manage { change: change.clone(), error: sb_core.error_text(e) } }
+            }
+        }
+        .Move { batch } => {
+            provide { BrokerWrite(batch.config.clone()) } {
+                let report = sb_core.ServiceBusWrite.move_messages(batch.entity, batch.sub_queue, batch.target, batch.max, batch.new_ids) catch {
+                    e => sb_core.MoveReport { stopped: sb_core.error_text(e) }
+                }
+                .Move { batch: batch.clone(), report }
             }
         }
         .Purge { batch } => {

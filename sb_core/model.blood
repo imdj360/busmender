@@ -257,6 +257,17 @@ pub struct PurgeReport {
     stopped: str = ""
 }
 
+/// How moving messages went.
+@derive(std.Default)
+pub struct MoveReport {
+    /// Copies that arrived and whose originals are gone.
+    moved: u32 = 0
+    /// Copies that may have arrived although their originals are still there.
+    uncertain: u32 = 0
+    /// Why it ended early; empty when it did not.
+    stopped: str = ""
+}
+
 /// Structured errors returned by Service Bus operations and parsers.
 @derive(Eq, Show)
 pub enum SbError {

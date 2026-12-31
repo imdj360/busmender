@@ -33,6 +33,8 @@ pub enum Command {
     Replay { entity: str, pick: Pick, first: u64, confirmed: bool }
     /// Without `confirmed`, only tells what it would do.
     Purge { entity: str, sub_queue: sb_core.SubQueue, confirmed: bool }
+    /// Without `confirmed`, only tells what it would do.
+    Move { entity: str, sub_queue: sb_core.SubQueue, target: str, confirmed: bool }
     /// A `body` of `-` stands for standard input.
     /// `at` is when to deliver it, as the user wrote it.
     Send { entity: str, draft: sb_core.MessageDraft, at: Option<str> }
@@ -80,7 +82,7 @@ pub fn Command.manages(c: Command) -> bool {
 /// Whether running `c` sends or removes messages.
 pub fn Command.changes(c: Command) -> bool {
     match c {
-        .Send { .. } | .Replay { confirmed: true, .. } | .Purge { confirmed: true, .. } | .Cancel { confirmed: true, .. } => true
+        .Send { .. } | .Replay { confirmed: true, .. } | .Purge { confirmed: true, .. } | .Move { confirmed: true, .. } | .Cancel { confirmed: true, .. } => true
         _ => false
     }
 }
@@ -99,6 +101,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let picks: Vec<Pick> = []
     let first: u64 = 0
     let purge_active = false
+    let to = ""
     let confirmed = false
     let allow_changes = false
     let draft = sb_core.MessageDraft {}
@@ -143,6 +146,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             }
             "--dlq" => { sub_queue = .DeadLetter }
             "--active" => { purge_active = true }
+            "--to" => { to = sb_core.trim_entity_path(value_of(args, a, inline, mut i)?) }
             "--from" => {
                 let value = value_of(args, a, inline, mut i)?
                 from_seq = std.num.parse_u64(value) catch {
@@ -230,6 +234,12 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             max_words = 2
             for o in ["--active", "--yes"] { options.push(o.clone()) }
             Command.Purge { entity, sub_queue: if purge_active { .Active } else { .DeadLetter }, confirmed }
+        }
+        "move" => {
+            max_words = 2
+            for o in ["--dlq", "--to", "--yes"] { options.push(o.clone()) }
+            if to.is_empty() { fail UsageError { detail: "--to is missing; it takes the queue or topic to move the messages to" } }
+            Command.Move { entity, sub_queue, target: to, confirmed }
         }
         "send" => {
             max_words = 2
@@ -338,6 +348,7 @@ pub fn with_entity(command: Command, fallback: str) -> Command fails { UsageErro
         }
         .Replay { entity, pick, first, confirmed } => .Replay { entity: entity_or(entity, fallback)?, pick: pick.clone(), first, confirmed }
         .Purge { entity, sub_queue, confirmed } => .Purge { entity: entity_or(entity, fallback)?, sub_queue, confirmed }
+        .Move { entity, sub_queue, target, confirmed } => .Move { entity: entity_or(entity, fallback)?, sub_queue, target: target.clone(), confirmed }
         .Send { entity, draft, at } => .Send { entity: entity_or(entity, fallback)?, draft: draft.clone(), at: at.clone() }
         .Cancel { entity, seqs, confirmed } => .Cancel { entity: entity_or(entity, fallback)?, seqs: seqs.clone(), confirmed }
         .Filters { entity } => .Filters { entity: entity_or(entity, fallback)? }

@@ -61,7 +61,7 @@ fn AppState.ask_purge(mut s: AppState) {
             s.block_purge("${e.path} has sessions, and emptying those is not possible yet")
             return
         }
-        let count = s.waiting_count()
+        let count = s.message_count()
         if count == 0 {
             s.status_text = "${s.selected_entity} has no waiting messages to delete"
             s.status_is_error = false
@@ -73,11 +73,13 @@ fn AppState.ask_purge(mut s: AppState) {
     s.modal = .Purge
 }
 
-/// The messages waiting in the selected entity. The count from Service Bus can be older than the list.
-priv fn AppState.waiting_count(s: AppState) -> u64 {
+/// The messages in the open tab of the selected entity, without scheduled ones. The count from
+/// Service Bus can be older than the list.
+fn AppState.message_count(s: AppState) -> u64 {
     let shown: u64 = 0
     for m in s.messages { if m.scheduled_for_utc.is_empty() { shown += 1 } }
-    if s.selected_entity_info() is .Some(e) && e.active_count > shown { e.active_count } else { shown }
+    let .Some(e) = s.selected_entity_info() else { return shown }
+    std.num.max(if s.sub_queue.is_dlq() { e.dlq_count } else { e.active_count }, shown)
 }
 
 fn AppState.start_purge(mut s: AppState) {

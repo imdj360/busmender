@@ -114,6 +114,8 @@ fn draw_menu(s: AppState, mut v: ui.View<Msg>) needs { Look } {
                 draw_menu_item(mut v, "ent_settings", "Settings…", col_text(), .EditEntity { path: e.path.clone() })
                 draw_divider_h(mut v, "menu_div")
             }
+            let all = if s.sub_queue.is_dlq() { "Move All Failed…" } else { "Move All Waiting…" }
+            draw_menu_item(mut v, "btn_move", all, if s.can_write() { col_text() } else { col_text_muted() }, .AskMove)
             let what = if s.sub_queue.is_dlq() { "Delete All Failed…" } else { "Delete All Waiting…" }
             draw_menu_item(mut v, "btn_purge", what, if s.can_write() { col_red() } else { col_text_muted() }, .AskPurge)
         }

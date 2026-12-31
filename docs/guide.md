@@ -96,6 +96,8 @@ First make sure that the cause is fixed. Otherwise the messages will fail again.
 
 BusMender removes a failed message only after Azure has accepted the new copy.
 
+**Moving everything somewhere else:** open the queue, choose **Waiting** or **Failed**, click **···** and then **Move All…**. Choose the queue or topic to move the messages to. BusMender says how many it will move, and messages that arrive later stay where they are. The oldest go first, scheduled messages stay, and you can click **Stop** at the bottom. If the target refuses a message, for example because it is full, the move stops there and the rest stays. Waiting messages of a queue with sessions cannot be moved yet.
+
 **Replaying from a subscription** sends the message to the topic, so *every* subscription of that topic receives it. The button says so.
 
 **When BusMender asks for a new message ID:** some queues drop a message when they have already seen its ID. A replayed message would then disappear. Choose **Replay with New ID**.

@@ -1,8 +1,8 @@
 namespace sb_cli
 
 const HELP: str = """
-    busmender reads Azure Service Bus from the command line, replays dead letters, sends messages and
-    manages filters.
+    busmender reads Azure Service Bus from the command line, replays dead letters, moves and sends
+    messages, and manages filters.
 
     Usage: busmender <command> [options]
 
@@ -12,6 +12,7 @@ const HELP: str = """
       reasons [entity]     Dead letters, counted by reason
       replay [entity]      Put dead letters back on their queue or topic
       purge [entity]       Permanently delete all dead letters, or with --active the active messages
+      move [entity]        Move all messages to another queue or topic
       send [entity]        Send a message, now or later
       cancel [entity]      Cancel scheduled messages
       filters [entity]     Filters of a subscription, which choose the messages it receives
@@ -33,16 +34,17 @@ const HELP: str = """
     Options:
       --json               Print JSON, with whole messages
       --filter <text>      list, peek: only what contains the text
-      --dlq                peek: dead letters instead of active messages
+      --dlq                peek, move: dead letters instead of active messages
       --from <sequence>    peek: start at this sequence number
       --max <number>       peek, reasons: messages to read (default 50 and 500, at most 5000)
 
-    replay, purge, cancel, delete and delete-filter only tell what they would do, until you add --yes:
+    replay, purge, move, cancel, delete and delete-filter only tell what they would do, until you add --yes:
       --seq <n,n,...>      replay: the dead letters with these sequence numbers
       --reason <text>      replay: those that failed for this reason, as 'reasons' prints it
       --all                replay: all of them, up to the first 500
       --first <number>     replay: only this many of them, to see first whether they fail again
       --active             purge: the active messages instead, but none that arrives later
+      --to <entity>        move: the queue or topic to move the messages to
       --seq <n,n,...>      cancel: the scheduled messages with these sequence numbers
       --yes                do it
 

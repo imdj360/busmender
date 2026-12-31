@@ -943,20 +943,24 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
 
 // ── Dead-letter replay ────────────────────────────────────────────────────────
 
-static uint64_t sb_message_sequence(pn_message_t *msg) {
-    uint64_t seq = 0;
+// The number or time that Service Bus noted on a message under `name`, or 0.
+static int64_t sb_annotation(pn_message_t *msg, const char *name) {
+    int64_t value = 0;
     pn_data_t *ann = pn_message_annotations(msg);
     pn_data_rewind(ann);
     if (pn_data_next(ann) && pn_data_type(ann) == PN_MAP) {
         pn_bytes_t key;
         pn_data_enter(ann);
         while (sb_next_map_entry(ann, &key)) {
-            if (sb_bytes_eq(key, "x-opt-sequence-number")) seq = (uint64_t)pn_data_get_long(ann);
+            if (!sb_bytes_eq(key, name)) continue;
+            value = pn_data_type(ann) == PN_TIMESTAMP ? pn_data_get_timestamp(ann) : pn_data_get_long(ann);
         }
         pn_data_exit(ann);
     }
-    return seq;
+    return value;
 }
+
+static uint64_t sb_message_sequence(pn_message_t *msg) { return (uint64_t)sb_annotation(msg, "x-opt-sequence-number"); }
 
 static bool sb_keep_annotation(pn_bytes_t key) {
     return sb_bytes_eq(key, "x-opt-partition-key");
@@ -1075,14 +1079,14 @@ typedef struct {
 // Turns a received or peeked message into one that can be sent again. Everything the
 // original sender set is kept; broker-assigned fields are cleared. The absolute expiry is one
 // of those: carried over, it could expire the copy on arrival.
-static int sb_prepare_replay(pn_message_t *msg, const sb_override *ovr) {
+static int sb_prepare_copy(pn_message_t *msg, const sb_override *ovr, bool keep_reason) {
     pn_data_clear(pn_message_instructions(msg));
     pn_message_set_delivery_count(msg, 0);
     pn_message_set_first_acquirer(msg, false);
     pn_message_set_creation_time(msg, 0);
     pn_message_set_expiry_time(msg, 0);
     if (sb_map_retain(pn_message_annotations(msg), sb_keep_annotation) != 0) return -1;
-    if (sb_map_retain(pn_message_properties(msg), sb_keep_property) != 0) return -1;
+    if (!keep_reason && sb_map_retain(pn_message_properties(msg), sb_keep_property) != 0) return -1;
     if (!ovr) return 0;
     if (sb_put_props(msg, ovr->props, ovr->props_len) != 0) return -1;
 
@@ -1200,15 +1204,19 @@ static void sb_replay_scan(sb_replay *r, pn_delivery_t *dlv) {
     }
 }
 
+static void sb_rejection(pn_delivery_t *dlv, char *why, size_t cap) {
+    snprintf(why, cap, "the broker rejected the copy");
+    pn_condition_t *cond = pn_disposition_condition(pn_delivery_remote(dlv));
+    if (pn_delivery_remote_state(dlv) != PN_REJECTED || !pn_condition_is_set(cond)) return;
+    const char *name = pn_condition_get_name(cond);
+    const char *desc = pn_condition_get_description(cond);
+    snprintf(why, cap, "the broker rejected the copy: %s: %s", name ? name : "amqp-error", desc ? desc : "no description");
+}
+
 static void sb_replay_on_outcome(sb_amqp_ctx *ctx, sb_replay *r, sb_replay_item *item, pn_delivery_t *dlv) {
     uint64_t state = pn_delivery_remote_state(dlv);
-    char why[400] = "the broker rejected the copy";
-    pn_condition_t *cond = pn_disposition_condition(pn_delivery_remote(dlv));
-    if (state == PN_REJECTED && pn_condition_is_set(cond)) {
-        const char *name = pn_condition_get_name(cond);
-        const char *desc = pn_condition_get_description(cond);
-        snprintf(why, sizeof(why), "the broker rejected the copy: %s: %s", name ? name : "amqp-error", desc ? desc : "no description");
-    }
+    char why[400];
+    sb_rejection(dlv, why, sizeof(why));
     pn_delivery_settle(dlv);
     if (state == PN_ACCEPTED) {
         r->copy_accepted = true;
@@ -1257,7 +1265,7 @@ static bool sb_replay_step(sb_amqp_ctx *ctx, sb_replay *r, int64_t quiet_ms) {
         if (r->copy_sent || pn_link_credit(r->tx) <= 0) return true;
         char tag[24];
         snprintf(tag, sizeof(tag), "rpl%zu", r->current);
-        if (sb_prepare_replay(item->copy, item->change) != 0 || sb_send_message_on_link(r->tx, item->copy, tag) != 0) {
+        if (sb_prepare_copy(item->copy, item->change, false) != 0 || sb_send_message_on_link(r->tx, item->copy, tag) != 0) {
             sb_replay_refuse(r, item, "failed to prepare the copy");
             sb_replay_next(ctx, r);
         } else {
@@ -1287,18 +1295,18 @@ static bool sb_replay_step(sb_amqp_ctx *ctx, sb_replay *r, int64_t quiet_ms) {
 
 enum { SB_DRAIN_WAIT_MS = 2000, SB_RELEASE_WAIT_MS = 5000 };
 
-static bool sb_replay_must_release(const sb_replay *r, pn_delivery_t *d) {
-    const sb_replay_item *item = sb_replay_current(r);
-    return !pn_delivery_partial(d) && !(item && d == item->original && r->copy_accepted);
+// An accepted original has a copy, so it must not become available again.
+static bool sb_must_release(pn_delivery_t *d) {
+    return !pn_delivery_partial(d) && pn_delivery_local_state(d) != PN_ACCEPTED;
 }
 
 // Settles the releases that the broker has confirmed and returns how many it has not.
-static uint32_t sb_replay_settle_released(sb_replay *r) {
+static uint32_t sb_settle_released(pn_link_t *rx) {
     uint32_t waiting = 0;
     pn_delivery_t *next = NULL;
-    for (pn_delivery_t *d = pn_unsettled_head(r->rx); d != NULL; d = next) {
+    for (pn_delivery_t *d = pn_unsettled_head(rx); d != NULL; d = next) {
         next = pn_unsettled_next(d);
-        if (!sb_replay_must_release(r, d)) continue;
+        if (!sb_must_release(d)) continue;
         if (pn_delivery_settled(d) || pn_delivery_remote_state(d) != 0) pn_delivery_settle(d);
         else waiting++;
     }
@@ -1306,7 +1314,7 @@ static uint32_t sb_replay_settle_released(sb_replay *r) {
 }
 
 // Handles one round of input. Returns false once the connection or the time limit is gone.
-static bool sb_replay_wind_down(sb_amqp_ctx *ctx) {
+static bool sb_wind_down(sb_amqp_ctx *ctx) {
     if (sb_ctx_pump(ctx) != 0) return false;
     pn_event_t *ev;
     while ((ev = pn_connection_driver_next_event(&ctx->driver)) != NULL) {
@@ -1317,30 +1325,30 @@ static bool sb_replay_wind_down(sb_amqp_ctx *ctx) {
 
 // Whether the broker may still send. A message counts as credit until the link has moved past it,
 // including those that came in while the copy was being sent.
-static bool sb_replay_may_receive(sb_replay *r) {
+static bool sb_may_receive(pn_link_t *rx) {
     pn_delivery_t *d;
-    while ((d = pn_link_current(r->rx)) != NULL && !pn_delivery_partial(d)) pn_link_advance(r->rx);
-    return pn_link_credit(r->rx) > 0;
+    while ((d = pn_link_current(rx)) != NULL && !pn_delivery_partial(d)) pn_link_advance(rx);
+    return pn_link_credit(rx) > 0;
 }
 
-// Unlocks every scanned message. The order matters: while the broker may still send, it hands
-// released messages straight back, and it drops releases it has not handled when the connection
-// ends. Either would leave messages locked until their locks expire.
-static void sb_replay_release_locks(sb_amqp_ctx *ctx, sb_replay *r) {
+// Unlocks every message that was received and not accepted. The order matters: while the broker may
+// still send, it hands released messages straight back, and it drops releases it has not handled
+// when the connection ends. Either would leave messages locked until their locks expire.
+static void sb_release_locks(sb_amqp_ctx *ctx, pn_link_t *rx) {
     char cause[sizeof(ctx->err)];
     memcpy(cause, ctx->err, sizeof(cause));
     ctx->failed = false;
 
-    pn_link_drain(r->rx, 0);
+    pn_link_drain(rx, 0);
     ctx->deadline_ms = now_ms() + SB_DRAIN_WAIT_MS;
-    while (sb_replay_may_receive(r) && sb_replay_wind_down(ctx)) {}
+    while (sb_may_receive(rx) && sb_wind_down(ctx)) {}
 
-    for (pn_delivery_t *d = pn_unsettled_head(r->rx); d != NULL; d = pn_unsettled_next(d)) {
-        if (sb_replay_must_release(r, d)) pn_delivery_update(d, PN_RELEASED);
+    for (pn_delivery_t *d = pn_unsettled_head(rx); d != NULL; d = pn_unsettled_next(d)) {
+        if (sb_must_release(d)) pn_delivery_update(d, PN_RELEASED);
     }
     ctx->failed = false;
     ctx->deadline_ms = now_ms() + SB_RELEASE_WAIT_MS;
-    while (sb_replay_settle_released(r) > 0 && sb_replay_wind_down(ctx)) {}
+    while (sb_settle_released(rx) > 0 && sb_wind_down(ctx)) {}
     memcpy(ctx->err, cause, sizeof(cause));
 }
 
@@ -2008,7 +2016,7 @@ int32_t sb_amqp_resend(
         sb_peek_messages(&ctx, ssn, entity_path, false, seq, 1, SB_BUSY_RETRIES, sb_keep_exact, &one) == 0) {
         if (!one.found) {
             snprintf(ctx.err, sizeof(ctx.err), "message #%llu is no longer in the queue; nothing was sent", (unsigned long long)seq);
-        } else if (sb_prepare_replay(one.found, &change) != 0) {
+        } else if (sb_prepare_copy(one.found, &change, false) != 0) {
             snprintf(ctx.err, sizeof(ctx.err), "failed to prepare the copy");
         } else {
             done = sb_send_and_confirm(&ctx, ssn, target_path, one.found) == 0;
@@ -2069,7 +2077,7 @@ static int sb_replay_run(
     }
     bool stopped = ctx.failed;
 
-    sb_replay_release_locks(&ctx, &r);
+    sb_release_locks(&ctx, r.rx);
     const char *cause = ctx.err[0] ? ctx.err : "replay failed";
     sb_replay_item *item = sb_replay_current(&r);
     if (!stopped) {
@@ -2225,19 +2233,24 @@ static bool sb_count_message(void *user, pn_message_t *msg) {
 }
 
 // Whether a peek shows that nothing is left. When it cannot tell, the answer is no.
-static bool sb_purge_is_empty(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_purge *p) {
+static bool sb_looks_empty(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, bool dead_letters, int64_t item_ms) {
     uint32_t left = 0;
-    p->checked = true;
-    ctx->deadline_ms = now_ms() + p->item_ms / 4;
-    bool answered = sb_peek_messages(ctx, ssn, entity_path, p->dead_letters, 1, 1, 0, sb_count_message, &left) == 0;
+    ctx->deadline_ms = now_ms() + item_ms / 4;
+    bool answered = sb_peek_messages(ctx, ssn, entity_path, dead_letters, 1, 1, 0, sb_count_message, &left) == 0;
     if (!answered && (!ctx->failed || now_ms() >= ctx->deadline_ms)) {
         ctx->failed = false;
         ctx->err[0] = '\0';
     }
-    ctx->deadline_ms = now_ms() + p->item_ms;
+    ctx->deadline_ms = now_ms() + item_ms;
+    return answered && left == 0;
+}
+
+static bool sb_purge_is_empty(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_purge *p) {
+    p->checked = true;
+    bool empty = sb_looks_empty(ctx, ssn, entity_path, p->dead_letters, p->item_ms);
     // The peek has consumed the events of messages that came in meanwhile.
     if (!ctx->failed) sb_purge_accept(ctx, p);
-    return answered && left == 0 && p->accepted == p->removed;
+    return empty && p->accepted == p->removed;
 }
 
 // Returns false once every message is deleted, or none has arrived for a while and the broker has
@@ -2308,6 +2321,275 @@ int32_t sb_amqp_purge(
         snprintf(err, sizeof(err), "%s", ctx.err);
     }
     *removed = p.removed;
+    sb_ctx_close(&ctx);
+    if (failed) return write_err(err_buf, err_cap, err_len, err);
+    *err_len = 0;
+    err_buf[0] = '\0';
+    return 0;
+}
+
+// ── Moving ────────────────────────────────────────────────────────────────────
+
+// Copies on their way at once. After a lost connection it is unclear for up to this many whether
+// they arrived.
+enum { SB_MOVE_WINDOW = 10 };
+
+typedef enum {
+    SB_MOVE_FREE = 0,
+    SB_MOVE_READY,   // received, and not copied yet
+    SB_MOVE_SENT,    // the broker has not answered the copy yet
+    SB_MOVE_COPIED,  // the copy arrived, and the removal of the original is not confirmed yet
+    SB_MOVE_HELD,    // refused, or not tried because of a refusal
+} sb_move_state;
+
+typedef struct {
+    sb_move_state state;
+    uint64_t order;  // Of arrival. Copies are sent in this order.
+    pn_delivery_t *original;
+    pn_delivery_t *sent;
+    pn_message_t *copy;
+    uint64_t seq;
+} sb_move_slot;
+
+typedef struct {
+    pn_link_t *rx;
+    pn_link_t *tx;
+    bool dead_letters;
+    bool keep_reason;
+    const char *id_prefix;  // Copies get IDs that start with this; empty to keep the original's.
+    uint32_t max;
+    uint32_t granted;  // Messages the broker may send in all. Never above `max`, so none is locked in vain.
+    uint32_t moved;
+    uint64_t arrivals;
+    sb_move_slot slots[SB_MOVE_WINDOW];
+    int64_t item_ms;
+    int64_t last_progress_ms;
+    bool checked;  // Whether the queue was looked at since the last progress.
+    bool draining;
+    char refusal[512];
+} sb_move;
+
+static uint32_t sb_move_count(const sb_move *m, sb_move_state state) {
+    uint32_t n = 0;
+    for (size_t i = 0; i < SB_MOVE_WINDOW; i++) n += m->slots[i].state == state;
+    return n;
+}
+
+static void sb_move_progress(sb_amqp_ctx *ctx, sb_move *m) {
+    m->last_progress_ms = now_ms();
+    m->checked = false;
+    if (!m->draining) ctx->deadline_ms = m->last_progress_ms + m->item_ms;
+}
+
+static void sb_move_refuse(sb_move *m, sb_move_slot *slot, const char *why) {
+    slot->state = SB_MOVE_HELD;
+    if (!m->refusal[0]) snprintf(m->refusal, sizeof(m->refusal), "message #%llu: %s", (unsigned long long)slot->seq, why);
+}
+
+static void sb_move_receive(sb_amqp_ctx *ctx, sb_move *m) {
+    pn_delivery_t *d;
+    while ((d = pn_link_current(m->rx)) != NULL && !pn_delivery_partial(d) && pn_delivery_readable(d)) {
+        sb_move_slot *slot = NULL;
+        for (size_t i = 0; i < SB_MOVE_WINDOW && !slot; i++) if (m->slots[i].state == SB_MOVE_FREE) slot = &m->slots[i];
+        // Credit is only given for free slots, so a broker that sends more is at fault.
+        if (!slot) {
+            sb_replay_fail(ctx, "the broker sent more messages than it was asked for");
+            return;
+        }
+        size_t len = 0;
+        pn_bytes_t raw = sb_recv_delivery_bytes(d, &len);
+        pn_link_advance(m->rx);
+        *slot = (sb_move_slot){ .state = SB_MOVE_READY, .order = m->arrivals++, .original = d, .copy = pn_message() };
+        bool readable = raw.start && pn_message_decode(slot->copy, raw.start, len) == 0;
+        free((void *)raw.start);
+        if (readable) slot->seq = sb_message_sequence(slot->copy);
+        else sb_move_refuse(m, slot, "it could not be read");
+        sb_move_progress(ctx, m);
+    }
+}
+
+static int sb_move_prepare(const sb_move *m, sb_move_slot *slot) {
+    char id[128];
+    // The time tells messages apart that got the same number after the queue was created anew. A
+    // second try gives the same ID, so that a queue that discards duplicates keeps one copy.
+    snprintf(id, sizeof(id), "%s-%llu-%lld", m->id_prefix, (unsigned long long)slot->seq,
+             (long long)sb_annotation(slot->copy, "x-opt-enqueued-time"));
+    sb_override change = { .message_id = m->id_prefix[0] ? id : "", .keep_body = true };
+    return sb_prepare_copy(slot->copy, &change, m->keep_reason);
+}
+
+static void sb_move_send(sb_move *m) {
+    while (!m->refusal[0] && pn_link_credit(m->tx) > 0) {
+        sb_move_slot *slot = NULL;
+        for (size_t i = 0; i < SB_MOVE_WINDOW; i++) {
+            sb_move_slot *s = &m->slots[i];
+            if (s->state == SB_MOVE_READY && (!slot || s->order < slot->order)) slot = s;
+        }
+        if (!slot) return;
+        char tag[24];
+        snprintf(tag, sizeof(tag), "mv%llu", (unsigned long long)slot->order);
+        if (sb_move_prepare(m, slot) != 0 || sb_send_message_on_link(m->tx, slot->copy, tag) != 0) {
+            sb_move_refuse(m, slot, "failed to prepare the copy");
+            return;
+        }
+        slot->sent = pn_unsettled_head(m->tx);
+        while (slot->sent && pn_unsettled_next(slot->sent)) slot->sent = pn_unsettled_next(slot->sent);
+        slot->state = SB_MOVE_SENT;
+        pn_message_free(slot->copy);
+        slot->copy = NULL;
+    }
+}
+
+static void sb_move_on_copy(sb_amqp_ctx *ctx, sb_move *m, sb_move_slot *slot, pn_delivery_t *dlv) {
+    uint64_t state = pn_delivery_remote_state(dlv);
+    if (state == 0 && !pn_delivery_settled(dlv)) return;
+    char why[400];
+    sb_rejection(dlv, why, sizeof(why));
+    if (state == 0) {
+        sb_replay_fail(ctx, "no outcome was given");
+        return;
+    }
+    pn_delivery_settle(dlv);
+    slot->sent = NULL;
+    if (state == PN_ACCEPTED) {
+        slot->state = SB_MOVE_COPIED;
+        pn_delivery_update(slot->original, PN_ACCEPTED);
+    } else {
+        sb_move_refuse(m, slot, why);
+    }
+    sb_move_progress(ctx, m);
+}
+
+static void sb_move_on_removal(sb_amqp_ctx *ctx, sb_move *m, sb_move_slot *slot, pn_delivery_t *dlv) {
+    uint64_t state = pn_delivery_remote_state(dlv);
+    if (state == PN_ACCEPTED || (state == 0 && pn_delivery_settled(dlv))) {
+        pn_delivery_settle(dlv);
+        *slot = (sb_move_slot){ .state = SB_MOVE_FREE };
+        m->moved++;
+        if (!m->draining && !m->refusal[0] && m->granted < m->max) {
+            pn_link_flow(m->rx, 1);
+            m->granted++;
+        }
+        sb_move_progress(ctx, m);
+    } else if (state != 0) {
+        sb_replay_fail(ctx, "the broker refused to remove an original");
+    }
+}
+
+static void sb_move_on_event(sb_amqp_ctx *ctx, sb_move *m, pn_event_t *ev) {
+    pn_event_type_t et = pn_event_type(ev);
+    if (et == PN_LINK_REMOTE_OPEN && pn_event_link(ev) == m->rx) sb_move_progress(ctx, m);
+    if (et != PN_DELIVERY) return;
+    pn_delivery_t *dlv = pn_event_delivery(ev);
+    if (pn_delivery_updated(dlv)) {
+        for (size_t i = 0; i < SB_MOVE_WINDOW; i++) {
+            sb_move_slot *slot = &m->slots[i];
+            if (slot->state == SB_MOVE_SENT && slot->sent == dlv) {
+                sb_move_on_copy(ctx, m, slot, dlv);
+                return;
+            }
+            if (slot->state == SB_MOVE_COPIED && slot->original == dlv) {
+                sb_move_on_removal(ctx, m, slot, dlv);
+                return;
+            }
+        }
+    }
+    if (pn_event_link(ev) == m->rx) sb_move_receive(ctx, m);
+}
+
+// Whether a peek shows that nothing is left. When it cannot tell, the answer is no.
+static bool sb_move_is_empty(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_move *m) {
+    m->checked = true;
+    bool empty = sb_looks_empty(ctx, ssn, entity_path, m->dead_letters, m->item_ms);
+    // The peek has consumed the events of messages that came in meanwhile.
+    if (!ctx->failed) sb_move_receive(ctx, m);
+    return empty && sb_move_count(m, SB_MOVE_FREE) == SB_MOVE_WINDOW;
+}
+
+// Returns false once every message is moved, one was refused, or none has arrived for a while and
+// the broker has stopped sending.
+static bool sb_move_step(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_move *m) {
+    sb_move_send(m);
+    if (sb_move_count(m, SB_MOVE_SENT) + sb_move_count(m, SB_MOVE_COPIED) > 0) return true;
+    if (m->refusal[0] || m->moved == m->max) return false;
+    if (sb_move_count(m, SB_MOVE_READY) > 0 || m->last_progress_ms == 0) return true;
+    if (m->draining) return pn_link_credit(m->rx) > 0;
+    int64_t quiet_ms = now_ms() - m->last_progress_ms;
+    bool empty = quiet_ms > SB_PURGE_CHECK_MS && !m->checked && sb_move_is_empty(ctx, ssn, entity_path, m);
+    if (ctx->failed) return false;
+    if (empty || (quiet_ms > m->item_ms / 4 && sb_move_count(m, SB_MOVE_FREE) == SB_MOVE_WINDOW)) {
+        pn_link_drain(m->rx, 0);
+        m->draining = true;
+        ctx->deadline_ms = now_ms() + SB_DRAIN_WAIT_MS;
+    }
+    return true;
+}
+
+int32_t sb_amqp_move(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token,
+    const char *entity_path, int32_t dead_letters, const char *target_path, const char *target_sas_token,
+    uint32_t max_count, const char *id_prefix, int32_t keep_reason, uint32_t timeout_ms,
+    uint32_t *moved, uint32_t *uncertain,
+    uint8_t *err_buf, size_t err_cap, uint32_t *err_len
+) {
+    if (!host || !entity_path || !target_path || !id_prefix || max_count == 0 || !moved || !uncertain || !err_buf || !err_len) {
+        return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_move");
+    }
+    *moved = 0;
+    *uncertain = 0;
+    sb_amqp_ctx ctx;
+    char err[900] = "";
+    if (sb_ctx_open(&ctx, host, port, use_tls, timeout_ms, err, sizeof(err)) != 0) {
+        return write_err(err_buf, err_cap, err_len, err);
+    }
+    pn_session_t *ssn = pn_session(ctx.driver.connection);
+    pn_session_open(ssn);
+    const sb_grant grants[] = { { entity_path, sas_token }, { target_path, target_sas_token } };
+    if (sb_cbs_auth(&ctx, ssn, host, grants, 2) != 0) {
+        int32_t rc = write_err(err_buf, err_cap, err_len, ctx.err);
+        sb_ctx_close(&ctx);
+        return rc;
+    }
+
+    sb_move m = {
+        .dead_letters = dead_letters != 0,
+        .keep_reason = keep_reason != 0,
+        .id_prefix = id_prefix,
+        .max = max_count,
+        .granted = max_count < SB_MOVE_WINDOW ? max_count : SB_MOVE_WINDOW,
+        .item_ms = timeout_ms > 0 ? timeout_ms : 10000,
+    };
+    char address[512];
+    snprintf(address, sizeof(address), "%s%s", entity_path, dead_letters ? "/$DeadLetterQueue" : "");
+    m.rx = pn_receiver(ssn, "move-rx");
+    pn_terminus_set_address(pn_link_source(m.rx), address);
+    // With settle-mode "second" the broker confirms the removal of each original.
+    pn_link_set_rcv_settle_mode(m.rx, PN_RCV_SECOND);
+    pn_link_flow(m.rx, (int)m.granted);
+    pn_link_open(m.rx);
+    m.tx = pn_sender(ssn, "move-tx");
+    pn_terminus_set_address(pn_link_target(m.tx), target_path);
+    pn_link_open(m.tx);
+
+    while (!ctx.failed) {
+        pn_event_t *ev;
+        while (!ctx.failed && (ev = pn_connection_driver_next_event(&ctx.driver)) != NULL) {
+            if (!sb_check_remote_error(&ctx, ev)) sb_move_on_event(&ctx, &m, ev);
+        }
+        if (ctx.failed || !sb_move_step(&ctx, ssn, entity_path, &m)) break;
+        sb_ctx_pump(&ctx);
+    }
+
+    bool idle = sb_move_count(&m, SB_MOVE_FREE) == SB_MOVE_WINDOW;
+    // A broker that ignores the request to stop sending has nothing left to send either.
+    bool drained_late = m.draining && idle && now_ms() >= ctx.deadline_ms;
+    bool failed = (ctx.failed && !drained_late) || m.refusal[0];
+    *moved = m.moved;
+    *uncertain = sb_move_count(&m, SB_MOVE_SENT) + sb_move_count(&m, SB_MOVE_COPIED);
+    if (failed) sb_release_locks(&ctx, m.rx);
+    if (m.refusal[0]) snprintf(err, sizeof(err), "%s", m.refusal);
+    else if (failed) snprintf(err, sizeof(err), "%s", ctx.err[0] ? ctx.err : "the move failed");
+    for (size_t i = 0; i < SB_MOVE_WINDOW; i++) pn_message_free(m.slots[i].copy);
     sb_ctx_close(&ctx);
     if (failed) return write_err(err_buf, err_cap, err_len, err);
     *err_len = 0;

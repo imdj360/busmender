@@ -198,3 +198,22 @@ test "a trial replays five, looks for the copies, and then replays the rest" {
         assert b.copies() == 30 && b.dlq_remaining() == 0
     }
 }
+
+test "all failed messages move to another queue" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 230, active_messages: 2 })
+        defer b.stop()
+        let s = live_state(b.port, "orders")
+        for e in mut s.entities { if e.path == "orders" { e.dlq_count = 230 } }
+        send_msg(mut s, .AskMove)
+        send_msg(mut s, .SetMoveTarget { text: "orders-retry" })
+        send_msg(mut s, .ConfirmMove)
+        for _ in 0..2 { run_pending(mut s) }
+        assert s.status_text == "Moved 230 failed messages from orders to orders-retry" && !s.status_is_error
+        b.wait_idle()
+        assert b.copies() == 230 && b.out_of_order() == 0 && b.dlq_remaining() == 0 && b.waiting() == 2
+        assert b.copied_message().contains("target=orders-retry\n")
+        run_pending(mut s)
+        assert s.messages.is_empty()
+    }
+}

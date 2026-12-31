@@ -200,7 +200,7 @@ test "a purge ends even when dead letters keep coming" {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 620 })
         defer b.stop()
         provide { std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
-            let out = purge_all("orders", .DeadLetter, PurgeLimit { count: 500, more: true }, false)
+            let out = purge_all("orders", .DeadLetter, Limit { count: 500, more: true }, false)
             assert out.failed && out.text == "Deleted 500 dead letters from orders."
             assert out.note.contains("Run it again")
             assert b.dlq_remaining() == 120
@@ -287,6 +287,51 @@ test "a replay can try the first few and leave the rest" {
             assert b.copies() == 4 && b.copied_message().contains("id=msg-12\n")
             assert change("replay orders --reason BadJson --first 4 --yes --json")?.text.contains("\"more\": true")
             assert change("replay orders --reason BadJson --first 50 --yes --json")?.text.contains("\"more\": false")
+        }
+    }
+}
+
+test "a move first says what it would do" {
+    provide { sb_core.MemRead(store_waiting(7)) } {
+        let out = run_command(parse_args("move orders --to order-events".split(" "))?, true)?
+        assert out.text.starts_with("Would move 7 active messages from orders to order-events, oldest first. Scheduled messages stay.")
+        assert out.text.contains("Every subscription of order-events would receive them.") && out.note.contains("Nothing was changed")
+        let json = run_command(parse_args("move orders --dlq --to payments --json".split(" "))?, true)?
+        assert json.text.contains("\"wouldMove\": 4")
+        assert (try run_command(parse_args("move orders --to orders".split(" "))?, true)) is .Err(_)
+    }
+    provide { sb_core.MemRead(store_waiting(0)) } {
+        let out = run_command(parse_args("move orders --to payments".split(" "))?, true)?
+        assert out.text == "orders has no active messages to move." && out.note == ""
+    }
+}
+
+test "a move takes at most the messages that were there" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 4, active_messages: 300 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_waiting(250)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let out = change("move orders --to payments --yes")?
+            assert out.text == "Moved 250 active messages from orders to payments." && !out.failed && out.note == ""
+            assert b.waiting() == 50 && b.dlq_remaining() == 4 && b.copies() == 250
+        }
+    }
+}
+
+test "a move that is refused says so and fails" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 4, reject_sends: true })
+        defer b.stop()
+        provide { sb_core.MemRead(store_waiting(1)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let out = change("move orders --dlq --to payments --yes")?
+            assert out.text == "Moved 0 dead letters from orders to payments." && out.failed
+            assert out.note.starts_with("Stopped early: message #1: ") && out.note.contains("The queue is full.")
+            assert change("move orders --dlq --to payments --yes --json")?.text.contains("\"moved\": 0")
+        }
+        let lost = sb_testbroker.Broker.start(.{ dlq_messages: 2, ignore_completion: true })
+        defer lost.stop()
+        provide { sb_core.MemRead(store_waiting(1)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(lost)) } {
+            assert uncertain_text(sb_client.amqp_move(config_of(lost), "orders", .DeadLetter, "payments", 10, false, "", "", 1_000u32)?, "orders").contains("2 more may have arrived")
         }
     }
 }

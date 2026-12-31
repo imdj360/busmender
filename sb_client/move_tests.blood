@@ -1,0 +1,118 @@
+namespace sb_client
+
+priv fn move_all(b: sb_testbroker.Broker, sub_queue: sb_core.SubQueue, target: str, max: u32) -> sb_core.MoveReport needs { AmqpNative, sb_testbroker.MockBrokerNative } fails { sb_core.SbError } {
+    let report = amqp_move(broker_config(b), "orders", sub_queue, target, max, false, "", "", 1_000u32)?
+    b.wait_idle()
+    report
+}
+
+test "a move takes the waiting messages to the target in order" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 130, dlq_messages: 4 })
+        defer b.stop()
+        let r = move_all(b, .Active, "parking", 1000)?
+        assert r.moved == 130 && r.uncertain == 0 && r.stopped == ""
+        assert b.waiting() == 0 && b.dlq_remaining() == 4
+        assert b.copies() == 130 && b.out_of_order() == 0
+        let copy = b.copied_message()
+        assert copy.contains("target=parking\n") && copy.contains("id=msg-130\n") && copy.contains("body={\"n\":130}\n")
+        assert copy.contains("session=session-7\n") && copy.contains("property:retries=uint:7\n")
+        assert !copy.contains("x-opt-sequence-number")
+    }
+}
+
+test "a move stops at its limit and locks nothing else" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 60, slow_releases: true })
+        defer b.stop()
+        let r = move_all(b, .DeadLetter, "parking", 25)?
+        assert r.moved == 25 && r.stopped == ""
+        assert b.copies() == 25 && b.dlq_remaining() == 35 && b.dlq_locked() == 0
+    }
+}
+
+test "a dead letter keeps its reason, unless it goes back to its own queue" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        for target in ["parking", "orders"] {
+            let b = sb_testbroker.Broker.start(.{ dlq_messages: 1 })
+            defer b.stop()
+            assert move_all(b, .DeadLetter, target, 10)?.moved == 1
+            assert b.copied_message().contains("property:DeadLetterReason=string:Boom\n") == (target == "parking")
+        }
+    }
+}
+
+test "a move leaves a scheduled message" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 5, second_scheduled: true })
+        defer b.stop()
+        assert move_all(b, .Active, "parking", 100)?.moved == 4
+        assert b.waiting() == 1
+    }
+}
+
+test "a move stops at a message that the target refuses, and removes no other" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 60, reject_third: true, slow_releases: true })
+        defer b.stop()
+        let r = move_all(b, .DeadLetter, "parking", 100)?
+        assert r.stopped.contains("#3") && r.stopped.contains("The queue is full.") && r.uncertain == 0
+        assert r.moved >= 2 && r.moved < 12
+        assert b.copies() == r.moved && b.dlq_remaining() == 60 - r.moved && b.dlq_locked() == 0
+    }
+}
+
+test "a move says how many copies are uncertain" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let lost = sb_testbroker.Broker.start(.{ dlq_messages: 4, ignore_sends: true })
+        defer lost.stop()
+        let r = move_all(lost, .DeadLetter, "parking", 100)?
+        assert r.moved == 0 && r.uncertain == 4 && r.stopped != ""
+        assert lost.dlq_remaining() == 4 && lost.dlq_locked() == 0
+
+        let kept = sb_testbroker.Broker.start(.{ dlq_messages: 4, ignore_completion: true })
+        defer kept.stop()
+        let k = move_all(kept, .DeadLetter, "parking", 100)?
+        assert k.moved == 0 && k.uncertain == 4 && kept.copies() == 4
+    }
+}
+
+test "copies get new IDs that are the same on a second try" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let ids: Vec<str> = []
+        for _ in 0..2 {
+            let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, detect_duplicates: true })
+            defer b.stop()
+            let r = amqp_move(broker_config(b), "orders", .DeadLetter, "dedup", 10, true, "", "", 1_000u32)?
+            b.wait_idle()
+            assert r.moved == 3 && b.discarded() == 0 && b.copies() == 3
+            ids.push(b.copied_message().lines()[1].clone())
+        }
+        assert ids[0].starts_with("id=move-") && ids[0] == ids[1]
+    }
+}
+
+test "a move authorises both ends" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative, std.sys.Clock.Fixed, FixedToken("unused") } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 2, require_tokens: true })
+        defer b.stop()
+        let cfg = broker_config(b)
+        cfg.shared_access_key_name = "Root"
+        cfg.shared_access_key = "secret"
+        let r = live_move(cfg, "/orders/", .DeadLetter, "parking", 100, false)?
+        assert r.moved == 2 && r.stopped == ""
+    }
+}
+
+test "a move from an empty queue ends soon, and one that cannot connect says why" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer b.stop()
+        let started = std.perf.now_ns()
+        let r = amqp_move(broker_config(b), "orders", .DeadLetter, "parking", 100, false, "", "", 10_000u32)?
+        assert std.perf.now_ns() - started < 1_000_000_000
+        assert r.moved == 0 && r.stopped == ""
+        let cfg = sb_core.ConnectionConfig { mode: .Emulator, endpoint_host: "127.0.0.1", port: 1u16, use_tls: false }
+        assert amqp_move(cfg, "orders", .Active, "parking", 100, false, "", "", 1_000u32)?.stopped != ""
+    }
+}

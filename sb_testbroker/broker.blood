@@ -45,6 +45,8 @@ pub struct BrokerOptions {
     pausing: bool = false
     /// Active message 2 is scheduled, and the others were once.
     second_scheduled: bool = false
+    /// Answer a copy of message 3 with a `rejected` outcome, and accept the others.
+    reject_third: bool = false
     /// Refuse every peek this many times as too busy before answering it.
     busy_peeks: u16 = 0
 }
@@ -69,6 +71,7 @@ pub fn Broker.start(o: BrokerOptions) -> Broker needs { MockBrokerNative } {
     if o.short_peeks { flags += 1024 }
     if o.pausing { flags += 2048 }
     if o.second_scheduled { flags += 4096 }
+    if o.reject_third { flags += 8192 }
     flags += o.busy_peeks.to_u32() * 65536
     let port: u16 = 0
     let handle = MockBrokerNative.start(o.dlq_messages, o.active_messages, o.body_size, o.sender_credit_delay_ms, flags, mut port)
@@ -120,6 +123,11 @@ pub fn Broker.scheduled(b: Broker) -> u32 needs { MockBrokerNative } {
 /// Active messages still stored, scheduled ones included.
 pub fn Broker.waiting(b: Broker) -> u32 needs { MockBrokerNative } {
     MockBrokerNative.stat(b.handle, 7)
+}
+
+/// Copies that arrived after one of a later message.
+pub fn Broker.out_of_order(b: Broker) -> u32 needs { MockBrokerNative } {
+    MockBrokerNative.stat(b.handle, 8)
 }
 
 /// `key=value` lines describing the last message the client sent.

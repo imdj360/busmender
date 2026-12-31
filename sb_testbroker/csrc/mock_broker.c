@@ -39,12 +39,13 @@ enum { RELEASES_PER_TURN = 20, DRAIN_TURNS = 10 };
 enum { MAX_DLQ = 1000, MAX_AUDIENCES = 8, MAX_SENDERS = 8 };
 enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 4, FLAG_IGNORE_SENDS = 8, FLAG_DETECT_DUPLICATES = 16,
        FLAG_BINARY_BODY = 32, FLAG_LIST_BODY = 64, FLAG_LONG_DESCRIPTION = 128, FLAG_ALTERNATE_STATUS = 256,
-       FLAG_SLOW_RELEASES = 512, FLAG_SHORT_PEEKS = 1024, FLAG_PAUSING = 2048, FLAG_SECOND_SCHEDULED = 4096 };
+       FLAG_SLOW_RELEASES = 512, FLAG_SHORT_PEEKS = 1024, FLAG_PAUSING = 2048, FLAG_SECOND_SCHEDULED = 4096,
+       FLAG_REJECT_THIRD = 8192 };
 enum { MAX_SCHEDULED = 64, FIRST_SCHEDULED_SEQ = 1001 };
 enum { PAUSE_AFTER = 100, PAUSE_MS = 400 };
 enum { BUSY_PEEKS_SHIFT = 16 };  // the upper half of the flags is a count
 enum { SHORT_PEEK = 10 };
-enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3, STAT_DLQ_SENT = 4, STAT_PEEKS = 5, STAT_SCHEDULED = 6, STAT_WAITING = 7 };
+enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3, STAT_DLQ_SENT = 4, STAT_PEEKS = 5, STAT_SCHEDULED = 6, STAT_WAITING = 7, STAT_OUT_OF_ORDER = 8 };
 
 typedef enum { MSG_AVAILABLE, MSG_LOCKED, MSG_REMOVED } msg_state;
 
@@ -63,6 +64,8 @@ typedef struct {
     msg_state active[MAX_DLQ + 1];
     uint32_t copies;
     uint32_t discarded;
+    unsigned last_copy_seq;
+    uint32_t out_of_order;
     char last_copy_id[256];
     char copied[8192];
     uint32_t busy_answers;
@@ -327,14 +330,39 @@ static void record_copy(broker *b, const char *target, pn_message_t *m) {
     b->copies++;
 }
 
-static bool is_duplicate(broker *b, pn_message_t *m) {
-    pn_atom_t id = pn_message_get_id(m);
-    if (id.type != PN_STRING) return false;
-    char text[256];
-    snprintf(text, sizeof text, "%.*s", (int)id.u.as_bytes.size, id.u.as_bytes.start);
-    unsigned seq;
+// The number in an ID that this broker gave, or 0.
+static unsigned original_seq(const char *id) {
+    unsigned seq = 0;
     int end = 0;
-    if (sscanf(text, "msg-%u%n", &seq, &end) == 1 && text[end] == '\0' && seq >= 1 && seq <= b->dlq_count) return true;
+    return sscanf(id, "msg-%u%n", &seq, &end) == 1 && id[end] == '\0' ? seq : 0;
+}
+
+static void copy_id(pn_message_t *m, char *out, size_t cap) {
+    pn_atom_t id = pn_message_get_id(m);
+    out[0] = '\0';
+    if (id.type == PN_STRING) snprintf(out, cap, "%.*s", (int)id.u.as_bytes.size, id.u.as_bytes.start);
+}
+
+static bool is_third(pn_message_t *m) {
+    char id[256];
+    copy_id(m, id, sizeof id);
+    return original_seq(id) == 3;
+}
+
+static void note_order(broker *b, pn_message_t *m) {
+    char id[256];
+    copy_id(m, id, sizeof id);
+    unsigned seq = original_seq(id);
+    if (seq < b->last_copy_seq) b->out_of_order++;
+    b->last_copy_seq = seq;
+}
+
+static bool is_duplicate(broker *b, pn_message_t *m) {
+    if (pn_message_get_id(m).type != PN_STRING) return false;
+    char text[256];
+    copy_id(m, text, sizeof text);
+    unsigned seq = original_seq(text);
+    if (seq >= 1 && seq <= b->dlq_count) return true;
     if (strcmp(text, b->last_copy_id) == 0) return true;
     snprintf(b->last_copy_id, sizeof b->last_copy_id, "%s", text);
     return false;
@@ -664,11 +692,12 @@ static void on_client_message(conn_state *c, pn_delivery_t *d, pn_link_t *l) {
         pn_message_free(m);
         pn_link_advance(l);
         return;
-    } else if (c->b->flags & FLAG_REJECT_SENDS) {
+    } else if ((c->b->flags & FLAG_REJECT_SENDS) || ((c->b->flags & FLAG_REJECT_THIRD) && is_third(m))) {
         outcome = PN_REJECTED;
     } else if ((c->b->flags & FLAG_DETECT_DUPLICATES) && is_duplicate(c->b, m)) {
         c->b->discarded++;
     } else {
+        note_order(c->b, m);
         record_copy(c->b, target, m);
     }
     pn_message_free(m);
@@ -886,11 +915,13 @@ uint32_t sb_mock_stat(uint64_t handle, int32_t which) {
     uint32_t discarded = b->discarded;
     uint32_t dlq_sent = b->dlq_sent;
     uint32_t peeks = b->peeks;
+    uint32_t out_of_order = b->out_of_order;
     uint32_t scheduled = 0;
     for (uint32_t i = 0; i < b->scheduled_count; i++) scheduled += !b->cancelled[i];
     pthread_mutex_unlock(&b->mu);
     if (which == STAT_SCHEDULED) return scheduled;
     if (which == STAT_WAITING) return waiting;
+    if (which == STAT_OUT_OF_ORDER) return out_of_order;
     return which == STAT_REMAINING ? remaining : which == STAT_LOCKED ? locked : which == STAT_DISCARDED ? discarded : which == STAT_DLQ_SENT ? dlq_sent : which == STAT_PEEKS ? peeks : copies;
 }
 

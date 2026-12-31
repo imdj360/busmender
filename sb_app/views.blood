@@ -48,6 +48,7 @@ priv fn draw_window(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             .ReplayNewId => draw_replay_id_modal(s, mut v)
             .ReplayGroup => draw_replay_group_modal(s, mut v)
             .Purge => draw_purge_modal(s, mut v)
+            .Move => draw_move_modal(s, mut v)
             .Entity => draw_entity_modal(s, mut v)
             .CancelScheduled => draw_cancel_scheduled_modal(s, mut v)
             .ScheduledOnTopic => draw_scheduled_on_topic_modal(s, mut v)
@@ -95,6 +96,9 @@ priv fn draw_status_bar(s: AppState, mut v: ui.View<Msg>) needs { Look } {
         v.text("st_msg", s.status_text, status_st)
         if s.group.running && !s.group.paused {
             v.button_styled("st_stop", if s.group.stopping { "Stopping…" } else { "Stop" }, small_button_style(mut v, !s.group.stopping), .StopGroupReplay)
+        }
+        if s.moving.running {
+            v.button_styled("st_stop_move", if s.moving.stopping { "Stopping…" } else { "Stop" }, small_button_style(mut v, !s.moving.stopping), .StopMove)
         }
         if s.purge.running {
             v.button_styled("st_stop_purge", if s.purge.stopping { "Stopping…" } else { "Stop" }, small_button_style(mut v, !s.purge.stopping), .StopPurge)

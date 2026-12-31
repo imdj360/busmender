@@ -140,3 +140,11 @@ test "a value that looks like an option is written after an equals sign" {
     assert usage_error("send orders --body --id m1") == "--body needs a value; write --body=--id if you mean that text"
     assert usage_error("purge orders --yes=no") == "--yes takes no value"
 }
+
+test "a move needs a target and says what it takes" {
+    assert parsed("move orders --to parking")?.command == .Move { entity: "orders", sub_queue: .Active, target: "parking", confirmed: false }
+    assert parsed("move orders --dlq --to /parking/ --yes")?.command == .Move { entity: "orders", sub_queue: .DeadLetter, target: "parking", confirmed: true }
+    assert parsed("move orders --to parking --yes")?.command.changes() && !parsed("move orders --to parking")?.command.changes()
+    assert usage_error("move orders") == "--to is missing; it takes the queue or topic to move the messages to"
+    assert usage_error("purge orders --to parking") == "--to does not apply to 'purge'"
+}

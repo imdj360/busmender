@@ -1,0 +1,261 @@
+namespace sb_app
+
+/// Messages moved over one connection. A batch cannot be interrupted.
+const MOVE_BATCH: u32 = 200
+
+/// Moves the waiting or the failed messages of one entity to another queue or topic.
+@derive(std.Default)
+pub struct Move {
+    /// Where it runs, whatever namespace is opened meanwhile.
+    config: sb_core.ConnectionConfig = sb_core.ConnectionConfig {}
+    entity: str = ""
+    sub_queue: sb_core.SubQueue = .DeadLetter
+    /// What the user typed or chose, and once it runs, the path of the target.
+    target: str = ""
+    new_ids: bool = false
+    /// The number of messages that the user agreed to. Without it, failed messages that go back to
+    /// their own queue and fail again would be moved for ever.
+    limit: u64 = 0
+    /// `limit` is only how many are loaded, as the namespace does not say how many there are.
+    guessed: bool = false
+    moved: u64 = 0
+    running: bool = false
+    stopping: bool = false
+}
+
+/// `n` messages of the kind that `m` moves.
+priv fn Move.count_text(m: Move, n: u64) -> str {
+    let one = if m.sub_queue.is_dlq() { "failed message" } else { "waiting message" }
+    if n == 1 { "1 $one" } else { "$n ${one}s" }
+}
+
+fn Move.question(m: Move) -> str { "Move the ${m.count_text(m.limit)} of ${m.entity}" }
+
+fn AppState.ask_move(mut s: AppState) {
+    if s.read_only {
+        s.block_move(READ_ONLY_NOTE)
+        return
+    }
+    if s.selected_entity.is_empty() || s.write_must_wait() { return }
+    let info = s.selected_entity_info()
+    if info is .Some(e) && e.kind == .Topic {
+        s.block_move("A topic holds no messages; move those of its subscriptions instead")
+        return
+    }
+    if info is .Some(e) && e.requires_session && !s.sub_queue.is_dlq() {
+        s.block_move("${e.path} has sessions, and moving its waiting messages is not possible yet")
+        return
+    }
+    let limit = s.message_count()
+    if limit == 0 {
+        s.status_text = "${s.selected_entity} has no ${if s.sub_queue.is_dlq() { "failed" } else { "waiting" }} messages to move"
+        s.status_is_error = false
+        return
+    }
+    let guessed = s.has_more && limit <= s.messages.len()
+    s.moving = Move { config: s.config.clone(), entity: s.selected_entity.clone(), sub_queue: s.sub_queue, limit, guessed }
+    s.modal = .Move
+}
+
+priv fn AppState.block_move(mut s: AppState, why: str) {
+    s.status_text = why.clone()
+    s.status_is_error = true
+}
+
+/// The queues and topics to choose from: those that match what is typed, or all of them once one is
+/// chosen.
+fn AppState.move_targets(s: AppState) -> Vec<sb_core.EntityInfo> {
+    let typed = s.moving.target.trim()
+    let search = if s.known_target(typed) is .Some(_) { "" } else { typed }
+    let out: Vec<sb_core.EntityInfo> = []
+    for e in s.entities {
+        if e.kind != .Subscription && sb_core.move_problem(s.moving.entity, s.moving.sub_queue, e.path).is_empty() && sb_core.entity_matches(e, search) { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn AppState.known_target(s: AppState, path: str) -> Option<sb_core.EntityInfo> {
+    for e in s.entities { if std.text.eq_ignore_ascii_case(e.path, path) { return .Some(e.clone()) } }
+    .None
+}
+
+/// Why the messages cannot move to what is typed, or nothing.
+fn AppState.move_problem(s: AppState) -> str {
+    let typed = sb_core.trim_entity_path(s.moving.target)
+    if typed.is_empty() { return "" }
+    let problem = sb_core.move_problem(s.moving.entity, s.moving.sub_queue, typed)
+    if !problem.is_empty() { return problem }
+    // A key for one entity does not show the others.
+    if s.known_target(typed) is .None && s.moving.config.entity_path.is_empty() { return "There is no queue or topic called $typed." }
+    ""
+}
+
+/// `move_problem` once it is no longer just an unfinished name.
+fn AppState.shown_move_problem(s: AppState) -> str {
+    let unfinished = s.known_target(sb_core.trim_entity_path(s.moving.target)) is .None && !s.move_targets().is_empty()
+    if unfinished { "" } else { s.move_problem() }
+}
+
+fn AppState.can_move(s: AppState) -> bool {
+    s.can_write() && !s.moving.target.trim().is_empty() && s.move_problem().is_empty()
+}
+
+/// What the user should know before the messages in the dialog are moved.
+fn AppState.move_notes(s: AppState) -> Vec<str> {
+    let m = s.moving
+    let kept = if m.sub_queue.is_dlq() { "" } else { " Scheduled messages stay." }
+    let notes: Vec<str> = ["The oldest go first. Messages that are not loaded or are hidden by the filter move as well.$kept"]
+    if m.guessed { notes.push("BusMender cannot see how many messages there are, so it moves as many as are loaded.") }
+    let target = sb_core.trim_entity_path(m.target)
+    if target.is_empty() || !s.move_problem().is_empty() { return notes }
+    if s.known_target(target) is .Some(e) && e.kind == .Topic { notes.push("Every subscription of ${e.path} receives the messages.") }
+    match s.duplicate_detection(target) {
+        .Off => ()
+        .On => notes.push("$target discards messages whose ID it has already seen, so every copy gets a new message ID.")
+        .Unknown => notes.push("Could not check whether $target discards repeated message IDs, so every copy gets a new message ID.")
+    }
+    notes
+}
+
+fn AppState.start_move(mut s: AppState) {
+    if s.read_only {
+        s.modal = .None
+        s.block_move(READ_ONLY_NOTE)
+        return
+    }
+    if !s.can_move() { return }
+    let target = sb_core.trim_entity_path(s.moving.target)
+    if s.known_target(target) is .Some(e) { target = e.path.clone() }
+    s.modal = .None
+    s.moving.target = target.clone()
+    s.moving.new_ids = s.duplicate_detection(target) != .Off
+    s.moving.running = true
+    if s.config.mode != .Demo {
+        s.move_next_batch()
+        return
+    }
+    let error = try {
+        s.moving.moved = s.mem_store.move_messages(s.moving.entity, s.moving.sub_queue, target, s.moving.limit.to_u32())?.to_u64()
+        ""
+    } catch { e => "$e" }
+    s.reload_demo_entities()
+    s.reload_demo_messages()
+    s.end_move(!error.is_empty(), 0, error)
+}
+
+priv fn AppState.move_next_batch(mut s: AppState) {
+    let m = s.moving
+    let left = m.limit - m.moved
+    let max = if left < MOVE_BATCH.to_u64() { left.to_u32() } else { MOVE_BATCH }
+    let text = "Moving ${m.count_text(m.limit)} from ${m.entity} to ${m.target}, ${m.moved} so far..."
+    let batch = sb_client.MoveBatch { config: m.config.clone(), entity: m.entity.clone(), sub_queue: m.sub_queue, target: m.target.clone(), max, new_ids: m.new_ids }
+    s.pending_move = .Some(batch)
+    s.status_text = text
+    s.status_is_error = false
+}
+
+/// Starts no other batch. One that is already running is finished first.
+fn AppState.stop_move(mut s: AppState) {
+    if !s.moving.running { return }
+    if s.pending_move is .Some(p) {
+        let batch = p.clone()
+        s.pending_move = .None
+        s.end_move(true, 0, "")
+        s.refresh_moved(batch)
+        return
+    }
+    s.moving.stopping = true
+    s.status_text = "Stopping once the current batch is finished..."
+    s.status_is_error = false
+}
+
+fn AppState.apply_move(mut s: AppState, batch: sb_client.MoveBatch, report: sb_core.MoveReport) {
+    s.write_running = false
+    s.moving.moved += report.moved.to_u64()
+    if !report.stopped.is_empty() {
+        s.end_move(true, report.uncertain, report.stopped)
+    } else if report.moved < batch.max || s.moving.moved >= s.moving.limit {
+        s.end_move(false, 0, "")
+    } else if s.moving.stopping {
+        s.end_move(true, 0, "")
+    } else {
+        s.move_next_batch()
+        return
+    }
+    s.refresh_moved(batch)
+}
+
+/// Reports how the move went. `error` is why it could not go on, if anything.
+priv fn AppState.end_move(mut s: AppState, stopped: bool, uncertain: u32, error: str) {
+    let m = std.mem.take(mut s.moving)
+    let text = "Moved ${m.count_text(m.moved)} from ${m.entity} to ${m.target}"
+    if stopped { text = "$text, then stopped" }
+    if uncertain > 0 { text = "$text. $uncertain more may have arrived although they are still in ${m.entity}" }
+    s.status_text = if error.is_empty() { text } else { "$text: $error" }
+    s.status_is_error = !error.is_empty()
+}
+
+priv fn AppState.refresh_moved(mut s: AppState, batch: sb_client.MoveBatch) {
+    if batch.config != s.config {
+        s.list_parked(batch.config)
+        return
+    }
+    if s.config.mode == .AzureCloud { s.pending_recount = s.counted_with(batch.entity, batch.target) }
+    s.request_read(.Peek)
+    s.read_keeps_status = true
+}
+
+const TARGET_ROW_H: f32 = 32.0
+/// Rows of the list of targets that are visible at once.
+const TARGET_ROWS: u64 = 6
+
+fn draw_move_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
+    let warn_st = text_style(mut v, col_alert(), font_regular(12.0))
+    let targets = s.move_targets()
+    let problem = s.shown_move_problem()
+    let notes = s.move_notes()
+    let rows = std.num.max(std.num.min(targets.len(), TARGET_ROWS), 1)
+
+    v.col("mv_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
+        v.col("mv_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("mv_title", s.moving.question(), text_style(mut v, col_text(), font_bold(15.0)))
+            draw_where(s, mut v)
+            v.text("mv_to", "To which queue or topic?", sub_st)
+            v.field("mv_name", "Search, or type its name", s.moving.target, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.moving.target) }, { move text => Msg.SetMoveTarget { text } })
+            v.scroll("mv_list", ui.Box { w: .Fill, h: ui.Sizing.fixed(rows.to_f32() * TARGET_ROW_H) }) { mut v =>
+                for e in targets { draw_move_target(e, std.text.eq_ignore_ascii_case(e.path, s.moving.target.trim()), mut v) }
+                if targets.is_empty() { v.text("mv_none", "Nothing matches.", sub_st) }
+            }
+            if !problem.is_empty() { v.text("mv_problem", problem, text_style(mut v, col_red(), font_regular(12.0))) }
+            v.col("mv_warn", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>
+                for i in 0..notes.len() {
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("mv_warn_txt", notes[i], warn_st) }
+                }
+            }
+            v.text("mv_note", "Each message is removed only after its copy has arrived. If the target refuses one, the move stops there and the rest stays.", sub_st)
+            v.row("mv_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("mv_sp", .Fill, .Hug)
+                v.button_styled("mv_cancel", "Cancel", btn_secondary_style(mut v), .CloseModal)
+                v.button_styled("mv_go", "Move ${s.moving.limit}", btn_primary_style(mut v, s.can_move()), .ConfirmMove)
+            }
+        }
+    }
+}
+
+priv fn draw_move_target(e: sb_core.EntityInfo, chosen: bool, mut v: ui.View<Msg>) needs { Look } {
+    let st = v.style(ui.Style {
+        bg: .Some(if chosen { col_card_selected() } else { col_clear() })
+        hover_bg: .Some(if chosen { col_card_selected() } else { col_card_hover() })
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    v.row(e.path, ui.Box { w: .Fill, h: ui.Sizing.fixed(TARGET_ROW_H), gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.SetMoveTarget { text: e.path.clone() })
+        v.text("name", fit_text(mut v, e.path, font_medium(12.5), 420.0), text_style(mut v, col_text(), font_medium(12.5)))
+        v.spacer("sp", .Fill, .Hug)
+        v.text("kind", if e.kind == .Topic { "Topic" } else { "Queue" }, text_style(mut v, col_text_muted(), font_regular(11.5)))
+    }
+}

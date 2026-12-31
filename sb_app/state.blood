@@ -20,6 +20,7 @@ pub enum ModalKind {
     ReplayNewId
     ReplayGroup
     Purge
+    Move
     Entity
     CancelScheduled
     /// Shows the number of a message scheduled on a topic, which cannot be looked up later.
@@ -111,6 +112,10 @@ pub enum Msg {
     ExportSelected
     GenerateReplayId
     /// Asks whether to delete all dead letters of the selected entity.
+    AskMove
+    SetMoveTarget { text: str }
+    ConfirmMove
+    StopMove
     AskPurge
     SetPurgeName { text: str }
     ConfirmPurge
@@ -163,6 +168,8 @@ pub struct AppState {
     last_check_id: u64 = 0
     /// The purge that is running, or shown in the dialog that asks whether to.
     purge: Purge = Purge {}
+    /// The move that is running, or shown in the dialog that asks for its target.
+    moving: Move = Move {}
     entity_form: EntityForm = EntityForm {}
     rules: RulesDialog = RulesDialog {}
     /// The entity being deleted, or shown in the dialog that asks whether to.
@@ -228,6 +235,7 @@ pub struct AppState {
     pending_recount: Vec<str> = []
     pending_write: Option<sb_client.LiveWrite> = .None
     pending_purge: Option<sb_client.PurgeBatch> = .None
+    pending_move: Option<sb_client.MoveBatch> = .None
     pending_change: Option<sb_client.EntityChange> = .None
     pending_settings: Option<sb_client.SettingsRequest> = .None
     pending_rules: Option<sb_client.SettingsRequest> = .None
@@ -605,7 +613,7 @@ fn AppState.send_in_demo(mut s: AppState, due_ms: u64) -> u64 fails { sb_core.Sb
 }
 
 fn AppState.write_is_busy(s: AppState) -> bool {
-    s.group.paused || s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_change is .Some(_)
+    s.group.paused || s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_move is .Some(_) || s.pending_change is .Some(_)
 }
 
 /// Reports and returns true while an earlier change is unfinished.
@@ -929,6 +937,10 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ExportSelected => {
             if s.selected_message() is .Some(m) { s.request_export([m.clone()]) }
         }
+        .AskMove => { s.ask_move() }
+        .SetMoveTarget { text } => { s.moving.target = text }
+        .ConfirmMove => { s.start_move() }
+        .StopMove => { s.stop_move() }
         .AskPurge => { s.ask_purge() }
         .SetPurgeName { text } => { s.purge.typed = text }
         .ConfirmPurge => { s.start_purge() }

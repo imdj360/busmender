@@ -162,6 +162,21 @@ pub fn live_purge(
     amqp_purge(cfg, entity, sub_queue, max_count, token_for(cfg, entity)?, 10_000u32)?
 }
 
+/// Moves up to `max_count` messages from `sub_queue` of `entity_path` to `target_path`.
+pub fn live_move(
+    cfg: sb_core.ConnectionConfig,
+    entity_path: str,
+    sub_queue: sb_core.SubQueue,
+    target_path: str,
+    max_count: u32,
+    new_ids: bool,
+) -> sb_core.MoveReport needs { AmqpNative, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    let entity = sb_core.trim_entity_path(entity_path)
+    let target = sb_core.trim_entity_path(target_path)
+    let target_token = if target == entity { "" } else { token_for(cfg, target)? }
+    amqp_move(cfg, entity, sub_queue, target, max_count, new_ids, token_for(cfg, entity)?, target_token, 10_000u32)?
+}
+
 /// Reads the namespace that `cfg` connects to.
 pub layer BrokerRead(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusRead needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, AccessTokens } {
     fn list_entities() -> Vec<sb_core.EntityInfo> fails { sb_core.SbError } {
@@ -203,6 +218,9 @@ pub layer BrokerWrite(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusWrite ne
     }
     fn purge(entity_path: str, sub_queue: sb_core.SubQueue, max_count: u32) -> sb_core.PurgeReport fails { sb_core.SbError } {
         live_purge(cfg, entity_path, sub_queue, max_count)?
+    }
+    fn move_messages(entity_path: str, sub_queue: sb_core.SubQueue, target_path: str, max_count: u32, new_ids: bool) -> sb_core.MoveReport fails { sb_core.SbError } {
+        live_move(cfg, entity_path, sub_queue, target_path, max_count, new_ids)?
     }
 }
 

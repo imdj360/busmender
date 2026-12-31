@@ -19,6 +19,7 @@ Package {
             "sb_amqp_replay_dlq",
             "sb_amqp_replay_many",
             "sb_amqp_purge",
+            "sb_amqp_move",
             "sb_amqp_probe",
         ]
         common: Link {

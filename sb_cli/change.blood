@@ -4,6 +4,8 @@ namespace sb_cli
 const REPLAY_BATCH: u64 = 20
 /// Messages deleted over one connection.
 const PURGE_BATCH: u32 = 500
+/// Messages moved over one connection.
+const MOVE_BATCH: u64 = 200
 /// Ends a purge of a queue whose consumer keeps adding dead letters.
 const PURGE_MAX_BATCHES: u64 = 1000
 /// Replay finds a dead letter only among this many at the head of the queue.
@@ -82,28 +84,77 @@ fn preview_purge(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRe
     Output { text: "Would permanently delete $how_many from ${printable(entity)}. This cannot be undone.", note }
 }
 
-/// How many messages a purge may delete.
+/// How many messages a purge may delete, or a move may take.
 @derive(Copy)
-struct PurgeLimit {
+struct Limit {
     count: u64
     /// Whether others may be left after that.
     more: bool
 }
 
-/// Counts the active messages of `entity`. Scheduled ones do not count, as they are not deleted.
-fn count_waiting(entity: str) -> PurgeLimit needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
-    if (try sb_core.ServiceBusRead.entity_settings(entity)) is .Ok(settings) {
+/// Counts the messages of `entity`. Scheduled ones do not count, as they stay where they are.
+/// `doing` completes the reason why a queue with sessions is refused.
+fn count_messages(entity: str, sub_queue: sb_core.SubQueue, doing: str) -> Limit needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    if !sub_queue.is_dlq() && (try sb_core.ServiceBusRead.entity_settings(entity)) is .Ok(settings) {
         for set in settings {
             if set.name == "RequiresSession" && std.text.eq_ignore_ascii_case(set.value, "true") {
-                fail sb_core.SbError.Unsupported { detail: "$entity has sessions, and emptying those is not possible yet" }
+                fail sb_core.SbError.Unsupported { detail: "$entity has sessions, and $doing is not possible yet" }
             }
         }
     }
-    if (try sb_core.ServiceBusRead.entity_counts(entity)) is .Ok(c) { return PurgeLimit { count: c.active, more: false } }
-    let msgs = sb_core.peek_up_to(entity, .Active, 0, REPLAY_REACH)?
+    if (try sb_core.ServiceBusRead.entity_counts(entity)) is .Ok(c) { return Limit { count: if sub_queue.is_dlq() { c.dead_letter } else { c.active }, more: false } }
+    let msgs = sb_core.peek_up_to(entity, sub_queue, 0, REPLAY_REACH)?
     let count: u64 = 0
     for m in msgs { if m.scheduled_for_utc.is_empty() { count += 1 } }
-    PurgeLimit { count, more: msgs.len() == REPLAY_REACH.to_u64() }
+    Limit { count, more: msgs.len() == REPLAY_REACH.to_u64() }
+}
+
+fn count_waiting(entity: str) -> Limit needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    count_messages(entity, .Active, "emptying those")?
+}
+
+fn count_to_move(entity: str, sub_queue: sb_core.SubQueue, target: str) -> Limit needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let problem = sb_core.move_problem(entity, sub_queue, target)
+    if !problem.is_empty() { fail sb_core.SbError.Unsupported { detail: problem } }
+    count_messages(entity, sub_queue, "moving its waiting messages")?
+}
+
+fn preview_move(entity: str, sub_queue: sb_core.SubQueue, target: str, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let n = count_to_move(entity, sub_queue, target)?
+    let note = if n.count == 0 { "" } else { ASK_CONFIRMATION.clone() }
+    if json { return Output { text: result_json("wouldMove", n.count, [], [], n.more, ""), note } }
+    if n.count == 0 { return Output { text: "${printable(entity)} has no ${if sub_queue.is_dlq() { "dead letters" } else { "active messages" }} to move." } }
+    let text = "Would move ${count_of(n.count, sub_queue)} from ${printable(entity)} to ${printable(target)}, oldest first.${if sub_queue.is_dlq() { "" } else { " Scheduled messages stay." }}"
+    if (try sb_core.ServiceBusRead.list_entities()) is .Ok(list) && list.any({ e => e.kind == .Topic && std.text.eq_ignore_ascii_case(e.path, target) }) {
+        text = "$text\nEvery subscription of ${printable(target)} would receive them."
+    }
+    if may_drop_repeated_ids(target) { text = "$text\nEvery copy would get a new message ID, as ${printable(target)} may discard repeated ones." }
+    if n.more { text = "$text\nThere may be more; only the first $REPLAY_REACH messages were counted." }
+    Output { text, note }
+}
+
+/// What is unclear after a move that stopped, or nothing.
+fn uncertain_text(r: sb_core.MoveReport, entity: str) -> str {
+    if r.uncertain == 0 { "" } else { "${r.uncertain} more may have arrived although they are still in ${printable(entity)}" }
+}
+
+priv fn move_all(entity: str, sub_queue: sb_core.SubQueue, target: str, limit: Limit, new_ids: bool, json: bool) -> Output needs { sb_core.ServiceBusWrite } {
+    let moved: u64 = 0
+    let last = sb_core.MoveReport {}
+    while moved < limit.count && last.stopped.is_empty() {
+        let batch = std.num.min(limit.count - moved, MOVE_BATCH).to_u32()
+        last = sb_core.ServiceBusWrite.move_messages(entity, sub_queue, target, batch, new_ids) catch {
+            e => sb_core.MoveReport { stopped: sb_core.error_text(e) }
+        }
+        moved += last.moved.to_u64()
+        if last.moved < batch { break }
+    }
+    let failed = !last.stopped.is_empty()
+    let unclear = uncertain_text(last, entity)
+    let why = if unclear.is_empty() { last.stopped.clone() } else { "${last.stopped}. $unclear" }
+    if json { return Output { text: result_json("moved", moved, [], [], limit.more || failed, why), failed } }
+    let note = if failed { "Stopped early: ${printable(why)}" } else if limit.more { "There may be more. Run it again for the rest." } else { "" }
+    Output { text: "Moved ${count_of(moved, sub_queue)} from ${printable(entity)} to ${printable(target)}.", note, failed }
 }
 
 fn preview_empty(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
@@ -171,9 +222,12 @@ pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
         }
         .Replay { entity, pick, first, confirmed: true } => replay_all(plan_replay(entity, pick, first)?, call.json)
         .Purge { entity, sub_queue: .DeadLetter, confirmed: true } => {
-            purge_all(entity, .DeadLetter, PurgeLimit { count: PURGE_MAX_BATCHES * PURGE_BATCH.to_u64(), more: true }, call.json)
+            purge_all(entity, .DeadLetter, Limit { count: PURGE_MAX_BATCHES * PURGE_BATCH.to_u64(), more: true }, call.json)
         }
         .Purge { entity, confirmed: true, .. } => purge_all(entity, .Active, count_waiting(entity)?, call.json)
+        .Move { entity, sub_queue, target, confirmed: true } => {
+            move_all(entity, sub_queue, target, count_to_move(entity, sub_queue, target)?, may_drop_repeated_ids(target), call.json)
+        }
         _ => Output { text: "" }
     }
 }
@@ -222,7 +276,7 @@ priv fn replay_all(p: ReplayPlan, json: bool) -> Output needs { sb_core.ServiceB
     Output { text: "Replayed $replayed of ${count_of(wanted, .DeadLetter)} to ${printable(p.target)}.", note: lines(notes), failed }
 }
 
-fn purge_all(entity: str, sub_queue: sb_core.SubQueue, limit: PurgeLimit, json: bool) -> Output needs { sb_core.ServiceBusWrite } {
+fn purge_all(entity: str, sub_queue: sb_core.SubQueue, limit: Limit, json: bool) -> Output needs { sb_core.ServiceBusWrite } {
     let removed: u64 = 0
     let stopped = if limit.more { "there may be more. Run it again for the rest" } else { "" }
     while removed < limit.count {

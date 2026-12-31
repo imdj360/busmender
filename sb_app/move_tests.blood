@@ -1,0 +1,239 @@
+namespace sb_app
+
+fn move_card() -> ui.Id { ui.Id.root().child("root").child("mv_backdrop").child("mv_card") }
+
+/// `orders` has 450 failed and 3 waiting messages.
+fn move_state(sub_queue: sb_core.SubQueue) -> AppState {
+    let s = live_state(1u16, "orders")
+    s.sub_queue = sub_queue
+    for e in mut s.entities {
+        if e.path != "orders" { continue }
+        e.dlq_count = 450
+        e.active_count = 3
+    }
+    s
+}
+
+fn AppState.move_to(mut s: AppState, target: str) {
+    send_msg(mut s, .AskMove)
+    assert s.modal == .Move
+    send_msg(mut s, .SetMoveTarget { text: target.clone() })
+    send_msg(mut s, .ConfirmMove)
+}
+
+fn AppState.take_move(mut s: AppState) -> sb_client.MoveBatch {
+    if s.take_live_job() is .Some(.Move { batch }) { return batch.clone() }
+    assert false
+    sb_client.MoveBatch { config: s.config.clone(), entity: "", sub_queue: .DeadLetter, target: "", max: 0, new_ids: false }
+}
+
+fn AppState.finish_move(mut s: AppState, batch: sb_client.MoveBatch, report: sb_core.MoveReport) {
+    s.apply_live_result(.Move { batch: batch.clone(), report: report.clone() })
+}
+
+test "all failed messages are moved in batches, and no more than the dialog said" {
+    let s = move_state(.DeadLetter)
+    send_msg(mut s, .AskMove)
+    assert s.moving.question() == "Move the 450 failed messages of orders"
+    send_msg(mut s, .SetMoveTarget { text: " orders-retry " })
+    send_msg(mut s, .ConfirmMove)
+    assert s.modal == .None && !s.can_write()
+    let first = s.take_move()
+    assert first.entity == "orders" && first.sub_queue == .DeadLetter && first.target == "orders-retry" && first.max == 200 && !first.new_ids
+    s.finish_move(first, .{ moved: 200 })
+    assert s.status_text == "Moving 450 failed messages from orders to orders-retry, 200 so far..."
+    let second = s.take_move()
+    s.finish_move(second, .{ moved: 200 })
+    let third = s.take_move()
+    assert third.max == 50
+    s.finish_move(third, .{ moved: 50 })
+    assert s.status_text == "Moved 450 failed messages from orders to orders-retry" && !s.status_is_error
+    assert s.can_write()
+    assert s.take_read().keep_status
+}
+
+test "a move ends when nothing is left" {
+    let s = move_state(.Active)
+    s.move_to("orders-retry")
+    let batch = s.take_move()
+    assert batch.sub_queue == .Active && batch.max == 3
+    s.finish_move(batch, .{ moved: 1 })
+    assert !s.moving.running && s.status_text == "Moved 1 waiting message from orders to orders-retry"
+}
+
+test "a move can be stopped between batches" {
+    let s = move_state(.DeadLetter)
+    s.move_to("orders-retry")
+    let first = s.take_move()
+    send_msg(mut s, .StopMove)
+    s.finish_move(first, .{ moved: 200 })
+    assert s.pending_move is .None && s.can_write()
+    assert s.status_text == "Moved 200 failed messages from orders to orders-retry, then stopped" && !s.status_is_error
+
+    s.move_to("orders-retry")
+    send_msg(mut s, .StopMove)
+    assert s.pending_move is .None && s.can_write()
+}
+
+test "a move that fails says how far it came and what is unclear" {
+    let s = move_state(.DeadLetter)
+    s.move_to("orders-retry")
+    let first = s.take_move()
+    s.finish_move(first, .{ moved: 12, uncertain: 3, stopped: "no answer" })
+    assert s.status_text == "Moved 12 failed messages from orders to orders-retry, then stopped. 3 more may have arrived although they are still in orders: no answer"
+    assert s.status_is_error && s.can_write()
+}
+
+test "copies get new IDs unless the target is known to accept repeated ones" {
+    let s = move_state(.DeadLetter)
+    s.move_to("dedup")
+    assert s.take_move().new_ids
+}
+
+test "a target that cannot take the messages is refused with a reason" {
+    let s = move_state(.Active)
+    s.entities.push(sb_core.EntityInfo { kind: .Subscription, name: "billing", path: "order-events/Subscriptions/billing", parent_topic: "order-events", active_count: 2 })
+    send_msg(mut s, .AskMove)
+    for (target, why) in [
+        ("orders", "The messages are already waiting in orders."),
+        ("order-events/Subscriptions/billing", "Only its topic can send to a subscription. Choose order-events."),
+        ("nope", "There is no queue or topic called nope."),
+        ("", ""),
+    ] {
+        send_msg(mut s, .SetMoveTarget { text: target.clone() })
+        assert s.move_problem() == why
+        send_msg(mut s, .ConfirmMove)
+        assert s.modal == .Move && s.pending_move is .None
+    }
+    send_msg(mut s, .CloseModal)
+    s.selected_entity = "order-events/Subscriptions/billing"
+    send_msg(mut s, .AskMove)
+    send_msg(mut s, .SetMoveTarget { text: "order-events" })
+    assert s.move_problem() == "order-events/Subscriptions/billing would receive them again."
+}
+
+test "failed messages can go back to their own queue" {
+    let s = move_state(.DeadLetter)
+    s.move_to("ORDERS")
+    assert s.take_move().target == "orders"
+}
+
+test "a key for one entity can move to a name that is not listed" {
+    let s = move_state(.DeadLetter)
+    s.config.entity_path = "orders"
+    s.move_to("parking")
+    assert s.take_move().new_ids
+}
+
+test "read-only mode, sessions, topics and empty queues block a move" {
+    let s = move_state(.Active)
+    s.read_only = true
+    send_msg(mut s, .AskMove)
+    assert s.modal == .None && s.status_is_error
+    s.read_only = false
+    send_msg(mut s, .AskMove)
+    send_msg(mut s, .SetMoveTarget { text: "orders-retry" })
+    s.read_only = true
+    send_msg(mut s, .ConfirmMove)
+    assert s.modal == .None && s.pending_move is .None && s.status_is_error
+
+    let sessions = move_state(.Active)
+    for e in mut sessions.entities { e.requires_session = true }
+    send_msg(mut sessions, .AskMove)
+    assert sessions.modal == .None && sessions.status_text.contains("has sessions")
+
+    let topic = move_state(.Active)
+    topic.selected_entity = "order-events"
+    send_msg(mut topic, .AskMove)
+    assert topic.modal == .None && topic.status_is_error
+
+    let empty = move_state(.DeadLetter)
+    empty.selected_entity = "orders-retry"
+    empty.messages = []
+    send_msg(mut empty, .AskMove)
+    assert empty.modal == .None && empty.status_text == "orders-retry has no failed messages to move"
+}
+
+test "locking writes stops a move, and opening another queue does not" {
+    let s = move_state(.DeadLetter)
+    s.move_to("orders-retry")
+    let first = s.take_move()
+    send_msg(mut s, .SelectEntity { path: "dedup" })
+    s.finish_move(first, .{ moved: 200 })
+    let second = s.take_move()
+    assert second.entity == "orders"
+    send_msg(mut s, .ToggleReadOnly)
+    s.finish_move(second, .{ moved: 200 })
+    assert s.pending_move is .None && !s.moving.running
+}
+
+test "the notes say what a move includes" {
+    let s = move_state(.DeadLetter)
+    send_msg(mut s, .AskMove)
+    send_msg(mut s, .SetMoveTarget { text: "order-events" })
+    assert s.move_notes().any { n => n == "Every subscription of order-events receives the messages." }
+    for e in mut s.entities { e.dlq_count = 0 }
+    s.has_more = true
+    send_msg(mut s, .CloseModal)
+    send_msg(mut s, .AskMove)
+    assert s.moving.limit == 1
+    assert s.move_notes().any { n => n.contains("cannot see how many") }
+}
+
+test "the target is chosen from the list, which the field searches" {
+    let s = move_state(.DeadLetter)
+    send_msg(mut s, .AskMove)
+    assert s.move_targets().len() == 4
+    send_msg(mut s, .SetMoveTarget { text: "retry" })
+    assert s.move_targets().len() == 1
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, move_card().child("mv_list").child("orders-retry"))
+    assert s.moving.target == "orders-retry" && s.move_targets().len() == 4
+    click_corner(mut scene, mut s, move_card().child("mv_btns").child("mv_go"))
+    assert s.moving.running
+}
+
+test "the menu leads to the move" {
+    let s = move_state(.DeadLetter)
+    send_msg(mut s, .OpenMenu)
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, menu_id().child("btn_move"))
+    assert s.modal == .Move
+}
+
+test "a move works with the sample data" {
+    let s = demo_window()
+    s.read_only = false
+    let failed = s.messages.len()
+    s.move_to("inventory-sync")
+    assert s.status_text == "Moved $failed failed messages from orders to inventory-sync" && s.messages.is_empty()
+    let moved = s.mem_store.peek("inventory-sync", .Active, 0, 50)?
+    assert moved.len() == failed + 1
+}
+
+test "a problem is shown once the name is complete" {
+    let s = move_state(.Active)
+    send_msg(mut s, .AskMove)
+    for (typed, shown) in [("ord", false), ("orders", true), ("zzz", true), ("orders-retry", false)] {
+        send_msg(mut s, .SetMoveTarget { text: typed.clone() })
+        assert s.shown_move_problem().is_empty() == !shown
+    }
+}
+
+test "the move dialog fits in the smallest window with many targets and every note" {
+    let s = move_state(.DeadLetter)
+    s.parked = [Namespace { id: 9, config: sb_core.ConnectionConfig.demo() }]
+    s.has_more = true
+    for e in mut s.entities { e.dlq_count = 0 }
+    for i in 0..30u64 { s.entities.push(sb_core.EntityInfo { kind: .Topic, name: "topic-$i", path: "topic-$i" }) }
+    send_msg(mut s, .AskMove)
+    send_msg(mut s, .SetMoveTarget { text: "topic-7" })
+    assert s.move_notes().len() == 4
+    let scene = ui.Scene.open<Msg>(1024, 960.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let .Some(card) = scene.rect_of(move_card()) else { assert false; return }
+    assert card.y >= 0.0 && card.bottom() <= 600.0
+    let .Some(go) = scene.rect_of(move_card().child("mv_btns").child("mv_go")) else { assert false; return }
+    assert go.bottom() <= card.bottom()
+}

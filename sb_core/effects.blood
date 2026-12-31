@@ -30,6 +30,10 @@ pub service ServiceBusWrite {
     /// Permanently deletes up to `max_count` messages, oldest first, but none that is scheduled.
     /// Fewer without a reason in the report means that no more were available.
     fn purge(entity_path: str, sub_queue: SubQueue, max_count: u32) -> PurgeReport fails { SbError }
+    /// Copies up to `max_count` messages to `target_path`, oldest first but none that is scheduled,
+    /// and removes each original once its copy has arrived. `new_ids` gives the copies new message
+    /// IDs. Fewer without a reason in the report means that no more were available.
+    fn move_messages(entity_path: str, sub_queue: SubQueue, target_path: str, max_count: u32, new_ids: bool) -> MoveReport fails { SbError }
 }
 
 /// Creates, changes and deletes entities. Separate from `ServiceBusWrite`, so code that may send messages
@@ -571,6 +575,19 @@ pub fn MemStore.purge(mut s: MemStore, entity_path: str, sub_queue: SubQueue, ma
         }
     }
     fail SbError.EntityNotFound { path: entity_path.clone() }
+}
+
+/// Moves the oldest messages, up to `max_count`. Scheduled ones stay.
+pub fn MemStore.move_messages(mut s: MemStore, entity_path: str, sub_queue: SubQueue, target_path: str, max_count: u32) -> u32 fails { SbError } {
+    let moved: u32 = 0
+    for m in s.peek(entity_path, sub_queue, 0, std.u32.MAX)? {
+        if moved == max_count { break }
+        if !m.scheduled_for_utc.is_empty() { continue }
+        let _ = s.deliver(target_path, m)?
+        moved += 1
+    }
+    if moved > 0 { let _ = s.purge(entity_path, sub_queue, moved)? }
+    moved
 }
 
 /// Snapshot-backed read-only layer for `ServiceBusRead`.
