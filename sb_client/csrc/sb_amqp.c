@@ -2919,6 +2919,45 @@ static int sb_copy_prepare(pn_message_t *msg, const char *id_prefix) {
     return sb_prepare_copy(msg, &change, false);
 }
 
+// How far apart the messages that are read together may be. They stay in memory until they are
+// sent, and each may be large.
+enum { SB_COPY_READ_SPAN = 10 };
+
+typedef struct {
+    uint64_t seq;
+    bool asked;
+    pn_message_t *found;
+} sb_copy_item;
+
+typedef struct {
+    sb_copy_item *items;
+    size_t count;
+} sb_copy_list;
+
+static bool sb_copy_keep(void *user, pn_message_t *msg) {
+    sb_copy_list *list = user;
+    uint64_t seq = sb_message_sequence(msg);
+    for (size_t i = 0; i < list->count; i++) {
+        sb_copy_item *item = &list->items[i];
+        if (item->seq != seq || !item->asked || item->found) continue;
+        item->found = msg;
+        return true;
+    }
+    return false;
+}
+
+// Reads the first of `items`, and others that come shortly after it in the source.
+static int sb_copy_read(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, bool is_dlq, sb_copy_item *items, size_t count) {
+    uint64_t from = items[0].seq, last = from;
+    for (size_t i = 0; i < count; i++) {
+        if (items[i].asked || items[i].seq < from || items[i].seq - from >= SB_COPY_READ_SPAN) continue;
+        items[i].asked = true;
+        if (items[i].seq > last) last = items[i].seq;
+    }
+    sb_copy_list list = {items, count};
+    return sb_peek_messages(ctx, ssn, entity_path, is_dlq, from, (uint32_t)(last - from + 1), SB_BUSY_RETRIES, sb_copy_keep, &list);
+}
+
 int32_t sb_amqp_copy_to(
     const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path, int32_t dead_letters,
     const char *target_host, uint16_t target_port, int32_t target_use_tls, const char *target_sas_token, const char *target_path,
@@ -2930,6 +2969,9 @@ int32_t sb_amqp_copy_to(
         return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_copy_to");
     }
     memset(results, SB_SEND_NOT_TRIED, count);
+    sb_copy_item *items = calloc(count, sizeof(*items));
+    if (!items) return write_err(err_buf, err_cap, err_len, "out of memory");
+    for (size_t i = 0; i < count; i++) items[i].seq = seqs[i];
     char detail[900] = "";
     char cause[600] = "";
     sb_amqp_ctx source, target;
@@ -2969,18 +3011,20 @@ int32_t sb_amqp_copy_to(
     }
 
     for (size_t i = 0; i < count && !stopped; i++) {
-        sb_peek_one one = {.seq = seqs[i], .found = NULL};
-        if (sb_peek_messages(&source, from, entity_path, dead_letters != 0, seqs[i], 1, SB_BUSY_RETRIES, sb_keep_exact, &one) != 0) {
+        if (!items[i].asked && sb_copy_read(&source, from, entity_path, dead_letters != 0, &items[i], count - i) != 0) {
             snprintf(detail, sizeof(detail), "the source namespace: %s", source.err);
             stopped = true;
-        } else if (!one.found || sb_annotation(one.found, "x-opt-message-state") == SB_STATE_SCHEDULED) {
+            break;
+        }
+        pn_message_t *msg = items[i].found;
+        if (!msg || sb_annotation(msg, "x-opt-message-state") == SB_STATE_SCHEDULED) {
             results[i] = SB_COPY_GONE;
         } else {
             char why[400] = "failed to prepare the copy";
             results[i] = SB_SEND_REFUSED;
-            if (sb_copy_prepare(one.found, id_prefix) == 0) {
+            if (sb_copy_prepare(msg, id_prefix) == 0) {
                 results[i] = SB_SEND_NOT_TRIED;
-                stopped = sb_send_one(&target, tx, one.found, &results[i], why, sizeof(why)) != 0;
+                stopped = sb_send_one(&target, tx, msg, &results[i], why, sizeof(why)) != 0;
             }
             if (stopped) {
                 snprintf(detail, sizeof(detail), "the target namespace: %s", target.err[0] ? target.err : "sending failed");
@@ -2988,8 +3032,11 @@ int32_t sb_amqp_copy_to(
                 snprintf(detail, sizeof(detail), "message #%llu: %s", (unsigned long long)seqs[i], why);
             }
         }
-        if (one.found) pn_message_free(one.found);
+        if (msg) pn_message_free(msg);
+        items[i].found = NULL;
     }
+    for (size_t i = 0; i < count; i++) if (items[i].found) pn_message_free(items[i].found);
+    free(items);
 
     source.idle = NULL;
     target.idle = NULL;

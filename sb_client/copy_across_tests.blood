@@ -242,3 +242,17 @@ test "a copy job uses both connections and reports back" {
         assert report.copied == [2] && report.stopped == "" && target.copies() == 1
     }
 }
+
+test "messages that are next to each other are read together" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let source = sb_testbroker.Broker.start(.{ dlq_messages: 60 })
+        defer source.stop()
+        let target = sb_testbroker.Broker.start(.{ dlq_messages: 0 })
+        defer target.stop()
+        let r = copy_to(source, .DeadLetter, [40, 2, 41, 99, 3, 42], target, "parking", false)?
+        assert r.copied == [40, 2, 41, 3, 42] && r.gone == [99]
+        assert source.peeks() == 3
+        assert copy_to(source, .DeadLetter, first(50), target, "parking", false)?.copied == first(50)
+        assert source.peeks() == 8
+    }
+}
