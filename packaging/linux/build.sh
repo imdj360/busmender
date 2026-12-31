@@ -2,7 +2,7 @@
 # Builds the `busmender` command line for Linux in Docker: build.sh [arm64|amd64]
 set -eu
 
-VERSION=0.7.0
+VERSION=0.8.0
 arch=${1:-$(docker version --format '{{.Server.Arch}}')}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 work=${WORK_DIR:-$root/target/packaging}

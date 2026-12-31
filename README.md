@@ -23,12 +23,12 @@ brew install imdj360/busmender/busmender
 
 That installs the `busmender` command line, and on a Mac also the window. Open it with `open "$(brew --prefix)/opt/busmender/BusMender.app"`.
 
-Both this and the files below are version 0.7.0.
+Both this and the files below are version 0.8.0.
 
-Or get version 0.7.0 from the [release page](https://github.com/imdj360/busmender/releases/tag/v0.7.0), which also lists the checksums:
+Or get version 0.8.0 from the [release page](https://github.com/imdj360/busmender/releases/tag/v0.8.0), which also lists the checksums:
 
-- **Mac** (Apple Silicon, macOS 15 or later): [BusMender-0.7.0-macos-arm64.zip](https://github.com/imdj360/busmender/releases/download/v0.7.0/BusMender-0.7.0-macos-arm64.zip), about 7 MB. Unzip it and move BusMender to Applications. The command line is inside, at `BusMender.app/Contents/MacOS/busmender`.
-- **Linux** (Debian 12, Ubuntu 24.04, Fedora 41, openSUSE Leap 15.6 or newer): the `busmender` command line for [Intel and AMD](https://github.com/imdj360/busmender/releases/download/v0.7.0/busmender-0.7.0-linux-amd64.tar.gz) or [ARM](https://github.com/imdj360/busmender/releases/download/v0.7.0/busmender-0.7.0-linux-arm64.tar.gz). Unpack it and run `./busmender/busmender list --demo`. It needs the `ca-certificates` package to connect to Azure. There is no window yet, and connections cannot be saved.
+- **Mac** (Apple Silicon, macOS 15 or later): [BusMender-0.8.0-macos-arm64.zip](https://github.com/imdj360/busmender/releases/download/v0.8.0/BusMender-0.8.0-macos-arm64.zip), about 8 MB. Unzip it and move BusMender to Applications. The command line is inside, at `BusMender.app/Contents/MacOS/busmender`.
+- **Linux** (Debian 12, Ubuntu 24.04, Fedora 41, openSUSE Leap 15.6 or newer): the `busmender` command line for [Intel and AMD](https://github.com/imdj360/busmender/releases/download/v0.8.0/busmender-0.8.0-linux-amd64.tar.gz) or [ARM](https://github.com/imdj360/busmender/releases/download/v0.8.0/busmender-0.8.0-linux-arm64.tar.gz). Unpack it and run `./busmender/busmender list --demo`. It needs the `ca-certificates` package to connect to Azure. There is no window yet, and connections cannot be saved.
 
 The scripts in [packaging](packaging) build these files.
 
@@ -216,7 +216,7 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 
 This is what the pages of the other tools said on 31 December 2026, and for Service Bus Explorer also its code. A dash means that we found no mention of it, not that it is certainly missing. If something here is wrong or out of date, please [open an issue](https://github.com/imdj360/busmender/issues).
 
-| | BusMender 0.7 | [Dispatched](https://github.com/Horizon-Tech-doo/dispatched) 0.1 | [Busman](https://github.com/matiaspalomeque/busman) 0.1.42 | [PurpleExplorer](https://github.com/philipmat/PurpleExplorer) | [Service Bus Explorer](https://github.com/paolosalvatori/ServiceBusExplorer) 6.5 |
+| | BusMender 0.8 | [Dispatched](https://github.com/Horizon-Tech-doo/dispatched) 0.1 | [Busman](https://github.com/matiaspalomeque/busman) 0.1.42 | [PurpleExplorer](https://github.com/philipmat/PurpleExplorer) | [Service Bus Explorer](https://github.com/paolosalvatori/ServiceBusExplorer) 6.5 |
 |---|:-:|:-:|:-:|:-:|:-:|
 | Window for | Mac | Mac, Windows, Linux | Mac, Windows, Linux | Mac, Windows, Linux | Windows |
 | Command line | Mac and Linux | ✅ | – | – | – |
@@ -240,17 +240,17 @@ The others also do things that BusMender does not. Dispatched is in the app stor
 
 ## How fast it is
 
-The command line of BusMender 0.5.0 on a real Azure namespace (Standard tier), from a Mac at home on 31 December 2026. Each number is the median of 6 runs for deleting and replaying, 12 for reading, counting and listing, and 39 for starting:
+The command line of BusMender 0.8.0 on a real Azure namespace (Standard tier), from a Mac at home on 31 December 2026. Each number is the median of 6 runs, and of 39 for starting:
 
 | | Time |
 |---|---|
-| Start | 0.005 s |
-| List queues and topics | 1.15 s |
-| Read 50 dead letters | 0.40 s |
-| Read 500 dead letters | 0.62 s |
-| Count 500 dead letters by reason | 0.59 s |
-| Delete 100 dead letters | 0.92 s |
-| Replay 100 dead letters | 17.0 s |
+| Start | 0.006 s |
+| List queues and topics | 1.08 s |
+| Read 50 dead letters | 0.35 s |
+| Read 500 dead letters | 0.68 s |
+| Count 500 dead letters by reason | 0.63 s |
+| Delete 100 dead letters | 0.94 s |
+| Replay 100 dead letters | 2.76 s |
 
 Your numbers depend on your network and the distance to Azure. [bench/speed.py](bench/speed.py) repeats all of these except starting, and counts the messages after every deletion and replay.
 
