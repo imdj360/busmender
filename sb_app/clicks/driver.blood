@@ -71,10 +71,11 @@ fn Drive.press(mut d: Drive, mut s: sb_app.AppState, path: str) needs { std.sys.
     d.render(s)
 }
 
-/// Scrolls the list on the left when `path` is a part of it that is out of sight.
+/// Scrolls the list of queues or messages when `path` is a part of it that is out of sight.
 fn Drive.scroll_to(mut d: Drive, s: sb_app.AppState, path: str) {
-    if !path.starts_with("$SIDE/entity_scroll/") { return }
-    let list_id = id_at("$SIDE/entity_scroll")
+    let list_path = if path.starts_with("$PANE/msg_scroll/") { "$PANE/msg_scroll" } else { "$SIDE/entity_scroll" }
+    if !path.starts_with("$list_path/") { return }
+    let list_id = id_at(list_path)
     let .Some(list) = d.scene.rect_of(list_id) else { return }
     let .Some(r) = d.scene.rect_of(id_at(path)) else { return }
     let by = if r.y < list.y { r.y - list.y } else if r.bottom() > list.bottom() { r.bottom() - list.bottom() } else { 0.0 }

@@ -351,7 +351,7 @@ class Checks:
     def picked_waiting(self):
         left = self.a.waiting(PICK)
         got = ids(left), sorted({m.delivery_count for m in left})
-        self.a.check(got == ([f"q{n}" for n in range(1, 41) if n != 30], [0]), "only that one is gone, and the others count no try", got)
+        self.a.check(got == (sorted(f"q{n}" for n in range(1, 41) if n != 30), [0]), "only that one is gone, and the others count no try", got)
         with self.a.client.get_queue_receiver(PICK) as receiver:
             m = receiver.receive_messages(1, max_wait_time=20)
             first = [(x.message_id, x.delivery_count) for x in m]

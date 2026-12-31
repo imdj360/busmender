@@ -419,6 +419,7 @@ fn delete_chosen(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppStat
     ask("picked-failed")
     d.click(mut s, turn, "$QUEUE/subq_tabs/tab_active")
     d.press(mut s, "$PANE/msg_scroll/#29")
+    d.check(s.selected_message() is .Some(m) && m.message_id == "q30", "the 30th message is open", s)
     d.press(mut s, "$INSPECTOR/insp_hdr/insp_name/btn_delete")
     let start = std.time.wall_ns()
     d.click(mut s, turn, "$ask_card/dm_btns/dm_go")
