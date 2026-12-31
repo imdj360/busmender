@@ -281,7 +281,7 @@ bench/           Compares the speed with Dispatched
 docs/            The guide and its pictures
 ```
 
-Run `blood check`, `blood lint` and `blood test` before you send a change.
+The tests of a package are in its `tests/` folder. Run `blood check`, `blood lint` and `blood test` before you send a change.
 
 ### Test the window on Azure
 
