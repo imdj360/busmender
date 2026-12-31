@@ -30,6 +30,7 @@ void sb_window_title_double_click(void) {
 int32_t sb_window_choose_file(uint8_t *out, size_t cap, uint32_t *out_len) {
     void *pool = objc_autoreleasePoolPush();
     int32_t rc = -1;
+    *out_len = 0;
     id panel = ((send_get)objc_msgSend)((id)objc_getClass("NSOpenPanel"), sel_registerName("openPanel"));
     if (panel) {
         const void *json = CFSTR("json");

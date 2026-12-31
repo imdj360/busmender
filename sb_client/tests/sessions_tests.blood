@@ -140,3 +140,17 @@ test "messages of a session in use are left, and that is said" {
         }
     }
 }
+
+test "a deferred message with a session ID in a queue without sessions is deleted, but not over a broken connection" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 5, third_deferred: true })
+        defer b.stop()
+        assert amqp_delete_many(broker_config(b), "orders", .Active, [3], "", 2_000u32)?.deleted == [3]
+        let broken = sb_testbroker.Broker.start(.{ active_messages: 5, third_deferred: true })
+        defer broken.stop()
+        let r = amqp_delete_many(broker_config(broken), "lost-session", .Active, [3], "", 1_000u32)?
+        assert r.deleted.is_empty() && r.stopped != "" && r.uncertain == 0
+        broken.wait_idle()
+        assert broken.waiting() == 5
+    }
+}

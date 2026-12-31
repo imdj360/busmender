@@ -6,6 +6,7 @@ const WATCH_ERRORS: u32 = 5
 /// So that a forgotten window does not ask Azure forever.
 const WATCH_FOR_NS: i64 = 1_800_000_000_000
 const WATCH_MAX_MESSAGES: u64 = 1000
+const FIRST_OF_SECOND_PART: u64 = 281_474_976_710_656
 const NEW_FOR_NS: i64 = 30_000_000_000
 
 @derive(Copy)
@@ -46,6 +47,8 @@ pub struct Watch {
     hurry: bool = false
     told_dropping: bool = false
     marks: Vec<NewMark> = []
+    /// The numbers of messages that left the list to keep it short.
+    dropped: Vec<u64> = []
 }
 
 priv fn AppState.watch_fits(s: AppState) -> bool {
@@ -153,14 +156,18 @@ priv fn AppState.after_loaded(s: AppState) -> u64 {
     if s.messages.is_empty() { 0 } else { s.messages[s.messages.len() - 1].sequence_number + 1 }
 }
 
-/// Where the watch reads from. A message keeps its number when it fails, so among the failed ones a
-/// new one can be anywhere.
-priv fn AppState.watch_from(s: AppState) -> u64 { if s.sub_queue.is_dlq() { 0 } else { s.after_loaded() } }
+/// Whether a new message can have a lower number than the ones listed. A message keeps its number when
+/// it fails, and each part of a partitioned queue counts by itself, with the part in the upper 16 bits.
+priv fn AppState.new_can_be_anywhere(s: AppState) -> bool {
+    s.sub_queue.is_dlq() || s.after_loaded() > FIRST_OF_SECOND_PART
+}
+
+priv fn AppState.watch_from(s: AppState) -> u64 { if s.new_can_be_anywhere() { 0 } else { s.after_loaded() } }
 
 priv fn AppState.watch_wanted(s: AppState) -> u32 {
     let listed = std.num.min(s.messages.len(), WATCH_MAX_MESSAGES)
     let more = sb_client.PEEK_LIMIT.to_u64()
-    let wanted = if s.sub_queue.is_dlq() {
+    let wanted = if s.new_can_be_anywhere() {
         if s.watch.to_end { std.num.min(listed + more, WATCH_MAX_MESSAGES) } else { WATCH_MAX_MESSAGES }
     } else {
         if s.watch.to_end { more } else { std.num.max(WATCH_MAX_MESSAGES - listed, 1) }
@@ -266,6 +273,7 @@ priv fn AppState.add_found(mut s: AppState, found: Vec<sb_core.ServiceBusMessage
     let end = s.after_loaded()
     let listed: Set<u64> = Set.new<u64>()
     for m in s.messages { let _ = listed.insert(m.sequence_number) }
+    for seq in s.watch.dropped { let _ = listed.insert(seq) }
     let late: Vec<sb_core.ServiceBusMessage> = []
     let marks: Vec<NewMark> = []
     for m in found {
@@ -304,6 +312,7 @@ priv fn AppState.drop_oldest(mut s: AppState) {
     for m in s.messages {
         if dropped < excess && m.sequence_number != s.selected_seq && !s.ticked.contains(m.sequence_number) {
             dropped += 1
+            s.watch.dropped.push(m.sequence_number)
         } else {
             kept.push(m.clone())
         }

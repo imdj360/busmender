@@ -58,8 +58,13 @@ pub fn live_update_entity(
     let request = put_entry(cfg, path, changed)?
     request = with_header(move request, "If-Match", "*")?
     request = with_proof(cfg, move request, changed)?
+    let keys = sb_core.policy_keys(entry)
     let _ = send_management(request) catch {
         sb_core.SbError.Refused { detail } if detail == CONFLICT => fail sb_core.SbError.Refused { detail: "another change to $path is still running" }
+        // Azure may quote the description that was sent, which holds the keys of the policies.
+        sb_core.SbError.Refused { detail } => fail explain_refusal(cfg, .Refused { detail: scrubbed(detail, keys) })
+        sb_core.SbError.Transport { detail } => fail sb_core.SbError.Transport { detail: scrubbed(detail, keys) }
+        sb_core.SbError.Protocol { detail } => fail sb_core.SbError.Protocol { detail: scrubbed(detail, keys) }
         e => fail explain_refusal(cfg, e)
     }
     wait_until(cfg, path) { now =>
@@ -123,6 +128,7 @@ pub fn live_put_rule(
     rule: sb_core.SubscriptionRule,
     replace: bool,
 ) needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    if rule.name.is_empty() { fail sb_core.SbError.InvalidRule { reason: "the filter has no name" } }
     let request = http.ClientRequest.put(rules_url(cfg, path, rule.name)?).with_text_body(sb_core.rule_entry(rule)?)
     request = with_header(move request, "Content-Type", ENTRY_TYPE)?
     request = with_header(move request, "Authorization", authorization_for(cfg, path)?)?

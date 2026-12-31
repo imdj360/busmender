@@ -402,3 +402,9 @@ test "numbers that are close together are looked up at once" {
         }
     }
 }
+
+test "numbers at both ends of the range do no harm" {
+    provide { sb_core.MemRead(store_with(3, .Off)) } {
+        assert look_up("orders", .DeadLetter, [0, 1, 18446744073709551615])?.len() == 1
+    }
+}

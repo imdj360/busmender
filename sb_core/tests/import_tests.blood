@@ -180,3 +180,7 @@ test "the demo sends many, with binary bodies, and refuses one without its sessi
     let nowhere = store.send_many("nope", [.{ body: "a" }])
     assert nowhere.sent == 0 && nowhere.refused.is_empty() && nowhere.stopped == "there is no entity 'nope'"
 }
+
+test "a type that is given twice is refused" {
+    assert (try messages_from_json(r#"[{"body":"x","properties":{"n":"1"},"propertyTypes":{"n":"number","n":"text"}}]"#)).is_err()
+}

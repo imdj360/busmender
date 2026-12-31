@@ -203,3 +203,14 @@ test "settings that could not be written are tried again when the app closes, no
         assert load_settings("/deep/er/BusMender/settings.json").light
     }
 }
+
+test "a dialog of one namespace does not stay open over another that opens by itself" {
+    for modal in [ModalKind.Policies, ModalKind.Sessions, ModalKind.Entity, ModalKind.Rules, ModalKind.Purge, ModalKind.Send] {
+        let s = fresh()
+        s.restore(.{ open: [.{ address: "mid.servicebus.windows.net" }, .{ saved: "dev" }] })
+        s.modal = modal
+        s.apply_vault_result(.{ job: s.take_vault(), secret: WITH_KEY })
+        assert s.config.endpoint_host != "mid.servicebus.windows.net" || s.parked.len() == 1
+        assert s.modal == .None
+    }
+}

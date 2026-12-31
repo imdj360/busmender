@@ -99,11 +99,13 @@ fn preview_purge(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRe
 
 /// Most messages to read at a time while looking for some by their numbers.
 const LOOK_UP_PAGE: u64 = 100
+const LAST_NUMBER: u64 = 9_223_372_036_854_775_807
 
 /// Those of the messages `seqs` that are there and not scheduled. Reads numbers that are close
 /// together at once, as every read makes a connection.
 fn look_up(entity: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>) -> Vec<sb_core.ServiceBusMessage> needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
-    let left = seqs.clone()
+    // Service Bus numbers messages with a signed 64-bit number.
+    let left = seqs.filter { seq => seq <= LAST_NUMBER }
     left.sort()
     let out: Vec<sb_core.ServiceBusMessage> = []
     while !left.is_empty() {

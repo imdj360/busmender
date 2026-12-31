@@ -219,3 +219,17 @@ test "extreme numbers do no harm" {
     }
     assert tried > 10
 }
+
+test "numbers that are none, or too large to divide exactly, are not guessed" {
+    let msg = ServiceBusMessage { sequence_number: 1, props: [MessageProp { key: "x", value: "1e308", kind: .Number }] }
+    for sql in ["x * 10 - x * 10 = 5", "x * 10 * 0 = 42", "1e20 % 1 = 0", "x % 7 = 1"] {
+        assert parse_sql_filter(sql)?.test(msg) is .CannotTell { .. }
+    }
+    assert (try parse_sql_filter("x = 1e400")) is .Err(_)
+}
+
+test "a match filter with a value that is no text is not judged" {
+    let msg = ServiceBusMessage { sequence_number: 1, props: [MessageProp { key: "size", value: "150" }] }
+    let rule = SubscriptionRule { name: "r", filter: .Match { conditions: [MessageProp { key: "size", value: "150" }] }, fixed: "the value of size is not text (int)" }
+    assert rules_answer([rule], msg) is .CannotTell { .. }
+}

@@ -133,3 +133,9 @@ test "the log names the policy of each change" {
         assert Change { change: change.clone(), entity: "orders", target: "app", count: 1, outcome: "done" }.sentence() == want
     }
 }
+
+test "a policy is found by its name in any case, as Azure does" {
+    let entry = queue_with("$POLICY_APP$POLICY_ADMIN")
+    assert policy_key(entry, "APP")? == "made-up-primary-app"
+    assert parse_policies(edit_policies(entry, "App", .Delete, [])?).len() == 1
+}

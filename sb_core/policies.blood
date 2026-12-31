@@ -112,7 +112,7 @@ pub fn parse_policies(entry: str) -> Vec<Policy> {
 priv fn span_of(entry: str, name: str) -> (u64, u64) fails { SbError } {
     for span in rule_spans(entry) {
         let (from, to) = span
-        if policy_of(entry[from..to].clone()).name == name { return span }
+        if std.text.eq_ignore_ascii_case(policy_of(entry[from..to].clone()).name, name) { return span }
     }
     fail no_policy(name)
 }
@@ -247,13 +247,13 @@ pub fn MemStore.edit_policies(mut s: MemStore, path: str, name: str, edit: Polic
         new = old.clone()
         new.push(Policy { name: name.clone(), rights: wanted })
     } else {
-        if !old.any({ p => p.name == name }) { fail no_policy(name) }
-        for p in old { if edit == .Renew || p.name != name { new.push(p.clone()) } }
+        if !old.any({ p => std.text.eq_ignore_ascii_case(p.name, name) }) { fail no_policy(name) }
+        for p in old { if edit == .Renew || !std.text.eq_ignore_ascii_case(p.name, name) { new.push(p.clone()) } }
     }
     s.buckets[at].policies = new
 }
 
 pub fn MemStore.policy_connection(s: MemStore, host: str, path: str, name: str) -> str fails { SbError } {
-    if !s.policies(path)?.any({ p => p.name == name }) { fail no_policy(name) }
+    if !s.policies(path)?.any({ p => std.text.eq_ignore_ascii_case(p.name, name) }) { fail no_policy(name) }
     PolicyAccess { host: host.clone(), entity: path.clone(), name: name.clone(), key: "made-up-key-not-a-real-key" }.connection_string()
 }

@@ -140,7 +140,10 @@ fn add_message(mut plan: ImportPlan, m: std.json.Cursor, place: u64) fails { Imp
             std.Malformed { .. } => fail wrong(who, "the body is not Base64")
         }
     }
+    let typed: Vec<str> = []
     for (name, kind) in types {
+        if typed.contains(name) { fail wrong(who, "the type of $name is given twice") }
+        typed.push(name.clone())
         if is_failure_reason(name) { continue }
         let found = false
         for p in mut props {

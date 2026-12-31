@@ -496,6 +496,8 @@ static void refuse_link(pn_link_t *l, const char *name, const char *description)
     pn_condition_t *cond = pn_link_condition(l);
     pn_condition_set_name(cond, name);
     pn_condition_set_description(cond, description);
+    // AMQP answers a refused link without the terminus it asked for.
+    pn_terminus_set_type(pn_link_is_sender(l) ? pn_link_source(l) : pn_link_target(l), PN_UNSPECIFIED);
     pn_link_open(l);
     pn_link_close(l);
 }
@@ -625,6 +627,11 @@ static void on_link_open(conn_state *c, pn_link_t *l) {
     }
     bool dead = strstr(address, "/$DeadLetterQueue") != NULL;
     if (broker_sends && (c->b->flags & FLAG_SESSIONS) && !dead && !take_session(c, l, address)) return;
+    if (broker_sends && !(c->b->flags & FLAG_SESSIONS) && at_session_filter(pn_terminus_filter(pn_link_remote_source(l)))) {
+        if (strcmp(address, "lost-session") == 0) refuse_link(l, "amqp:internal-error", "The service was unable to process the request.");
+        else refuse_link(l, "amqp:not-allowed", "A sessionful message receiver cannot be created on an entity that does not require sessions.");
+        return;
+    }
     if (broker_sends) {
         pn_link_set_rcv_settle_mode(l, pn_link_remote_rcv_settle_mode(l));
         pn_link_open(l);

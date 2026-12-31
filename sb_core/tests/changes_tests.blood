@@ -113,3 +113,13 @@ test "the log and the templates are where each system keeps such files" {
     assert data_folder("/home/me", "/data", false) == "/data/busmender"
     assert change_log_path("/f") == "/f/changes.jsonl" && templates_path("/f") == "/f/templates.json"
 }
+
+test "keys are taken out of details however they are written" {
+    for text in [
+        "Endpoint=sb://x/;sharedaccesskey=s3cr3t;EntityPath=q", "SHAREDACCESSKEY=s3cr3t", "SIG=s3cr3t&se=1", "Authorization: Bearer s3cr3t was refused", "bearer s3cr3t",
+        "<PrimaryKey>s3cr3t</PrimaryKey>", "<SecondaryKey>s3cr3t</SecondaryKey> é",
+    ] {
+        assert !clean_detail(text).contains("s3cr3t") && clean_detail(text).contains("***")
+    }
+    assert clean_detail("the bearer") == "the bearer" && clean_detail("é sig=a é") == "é sig=*** é"
+}

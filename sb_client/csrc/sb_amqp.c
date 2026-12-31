@@ -2507,9 +2507,10 @@ static bool sb_delete_deferred(
             pn_link_set_snd_settle_mode(held, PN_SND_SETTLED);
             // A queue without sessions can hold messages with a session ID too.
             if (sb_await_session(&ctx, held, item_ms) != SB_SESSION_HELD) {
-                ok = !ctx.failed || strstr(ctx.err, "cannot-be-locked") == NULL;
+                ok = ctx.failed && strstr(ctx.err, "not require sessions") != NULL;
                 if (!ok) break;
                 ctx.failed = false;
+                ctx.err[0] = '\0';
                 pn_link_close(held);
                 held = NULL;
             }
@@ -2825,10 +2826,15 @@ static void sb_purge_sessions(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *e
             *more = 1;
             return;
         }
+        // Taking one more session would lock it for nothing.
+        if (fruitless == SB_FRUITLESS_SESSIONS) {
+            sb_check_sessions_left(ctx, ssn, entity_path, p->item_ms);
+            return;
+        }
         p->rx = sb_session_link(ssn, n, entity_path, NULL, p->item_ms);
         sb_session_answer answer = sb_await_session(ctx, p->rx, p->item_ms);
         if (answer == SB_SESSION_FAILED) return;
-        if (answer == SB_SESSION_NONE || fruitless == SB_FRUITLESS_SESSIONS) {
+        if (answer == SB_SESSION_NONE) {
             sb_check_sessions_left(ctx, ssn, entity_path, p->item_ms);
             return;
         }
@@ -3119,10 +3125,15 @@ static void sb_move_sessions(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *en
             *more = 1;
             return;
         }
+        // Taking one more session would lock it for nothing.
+        if (fruitless == SB_FRUITLESS_SESSIONS) {
+            sb_check_sessions_left(ctx, ssn, entity_path, m->item_ms);
+            return;
+        }
         m->rx = sb_session_link(ssn, n, entity_path, NULL, m->item_ms);
         sb_session_answer answer = sb_await_session(ctx, m->rx, m->item_ms);
         if (answer == SB_SESSION_FAILED) return;
-        if (answer == SB_SESSION_NONE || fruitless == SB_FRUITLESS_SESSIONS) {
+        if (answer == SB_SESSION_NONE) {
             sb_check_sessions_left(ctx, ssn, entity_path, m->item_ms);
             return;
         }

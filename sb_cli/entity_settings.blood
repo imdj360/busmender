@@ -86,7 +86,7 @@ fn show_settings(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRe
         let value = setting_of(settings, s.azure)
         if value.is_empty() {
             w.field_null(s.key)
-        } else if value == "true" || value == "false" {
+        } else if (value == "true" || value == "false") && s.azure != "UserMetadata" && !sb_core.is_forwarding(s.azure) {
             w.field_bool(s.key, value == "true")
         } else if s.azure == "MaxDeliveryCount" || s.azure == "MaxSizeInMegabytes" || s.azure == "MaxMessageSizeInKilobytes" {
             w.field_u64(s.key, std.num.parse_u64(value) ?? 0)

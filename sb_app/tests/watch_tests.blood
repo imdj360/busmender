@@ -317,3 +317,27 @@ test "that the oldest left the list is said once" {
     s.answer_watch(s.due_read(11), 1004, 1006)
     assert s.messages.len() == 1000 && s.status_text == "Deleted 3 messages"
 }
+
+test "a partitioned queue numbers each part by itself, so it is read from the start too" {
+    let part: u64 = 281474976710656
+    let s = watched()
+    s.messages = numbered_messages([part * 3 + 1, part * 9 + 4])
+    let read = s.due_read(5)
+    assert read.from_seq == 0
+    let msgs = numbered_messages([part * 3 + 1, part * 3 + 2, part * 9 + 4])
+    s.apply_live_result(.Read { result: sb_client.ReadResult { request: read.clone(), entity: read.entity.clone(), messages: msgs } })
+    assert seqs(s) == [part * 3 + 1, part * 3 + 2, part * 9 + 4] && s.is_new(part * 3 + 2)
+}
+
+test "messages that left a full list do not come back as new" {
+    let s = watched_tab(.DeadLetter)
+    s.messages = []
+    for i in 1..1000 { s.messages.push(sb_core.ServiceBusMessage { sequence_number: i }) }
+    s.selected_seq = 500
+    let read = s.due_read(5)
+    s.answer_watch(read, 900, 1005)
+    assert s.messages.len() == 1000 && seqs(s)[0] == 5
+    assert s.watch_is_idle(6)
+    s.answer_watch(s.due_read(11), 2, 900)
+    assert s.messages.len() == 1000 && seqs(s)[0] == 5 && !s.is_new(3)
+}

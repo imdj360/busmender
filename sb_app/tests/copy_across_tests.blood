@@ -369,3 +369,22 @@ test "the footer with the button fits the narrowest list" {
     let .Some(clear) = scene.rect_of(message_pane_id().child("msg_foot").child("tick_clear")) else { assert false; return }
     assert pane.w == 300.0 && clear.right() <= pane.right()
 }
+
+test "messages can be copied to the namespace that the app was started with" {
+    let s = AppState.initial(sb_core.parse_connection_string(PROD)?, true, "test")
+    let first = s.namespace_id
+    s.read_only = false
+    s.connect(DEV)
+    s.finish_listing(s.take_read(), "only-dev")
+    s.pending_read = .None
+    s.selected_entity = "orders"
+    s.messages = [sb_core.ServiceBusMessage { sequence_number: 1, session_id: "a" }]
+    s.ticked = [1]
+    send_msg(mut s, .AskCopyAcross)
+    assert s.across.to == first && !s.pending_listings.is_empty()
+    let listed = s.entities.clone()
+    for n in mut s.parked { n.entities = listed.clone() }
+    send_msg(mut s, .SetCopyTarget { text: "orders" })
+    send_msg(mut s, .ConfirmCopyAcross)
+    assert s.across.running
+}

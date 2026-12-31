@@ -79,6 +79,7 @@ const MAX_NESTING: u64 = 100
 const MAX_FILTER_BYTES: u64 = 200000
 /// Above this, whole number arithmetic could overflow.
 const MAX_EXACT: f64 = 4.0e18
+const TOO_LARGE: str = "a number is too large to calculate with"
 const KEYWORDS: [str; 10] = ["and", "or", "not", "like", "escape", "in", "is", "null", "exists", "true"]
 
 priv fn is_keyword(word: str) -> bool {
@@ -441,6 +442,7 @@ fn SqlParser.number(p: SqlParser, text: str) -> SqlOp fails { FilterProblem } {
         return .Whole { number }
     }
     let number = std.num.parse_f64(text) catch { std.Malformed { .. } => fail p.problem("the number cannot be read") }
+    if !is_finite(number) { fail p.problem("the number is too large") }
     .Real { number }
 }
 
@@ -547,6 +549,9 @@ priv fn as_real(value: SqlValue) -> Option<f64> {
     }
 }
 
+/// Neither infinite nor "not a number", whose difference with itself is not zero.
+priv fn is_finite(x: f64) -> bool { x - x == 0.0 }
+
 /// -1, 0 or 1.
 priv fn order_of<T: std.Ord>(a: T, b: T) -> i64 { if a < b { -1 } else if b < a { 1 } else { 0 } }
 
@@ -568,6 +573,7 @@ priv fn compare_values(how: SqlComparison, a: SqlValue, b: SqlValue) -> SqlValue
         _ => {
             let .Some(x) = as_real(a) else { return .Unknown }
             let .Some(y) = as_real(b) else { return .Unknown }
+            if !is_finite(x) || !is_finite(y) { return .CannotTell { reason: TOO_LARGE.clone() } }
             order = order_of(x, y)
         }
     }
@@ -596,12 +602,17 @@ priv fn calculate(how: Calc, a: SqlValue, b: SqlValue) -> SqlValue {
         .Subtract => x - y
         .Multiply => x * y
         .Divide => x / y
-        .Remainder => x - y * (x / y).to_i64().to_f64()
+        .Remainder => {
+            let times = x / y
+            if times > MAX_EXACT || times < 0.0 - MAX_EXACT { return .CannotTell { reason: TOO_LARGE.clone() } }
+            x - y * times.to_i64().to_f64()
+        }
     }
+    if !is_finite(real) { return .CannotTell { reason: TOO_LARGE.clone() } }
     match (a, b) {
         (.Whole { number: m }, .Whole { number: n }) => {
             let size = std.num.max(x, 0.0 - x) + std.num.max(y, 0.0 - y)
-            if size > MAX_EXACT || (how == .Multiply && (real > MAX_EXACT || real < 0.0 - MAX_EXACT)) { return .CannotTell { reason: "a number is too large to calculate with" } }
+            if size > MAX_EXACT || (how == .Multiply && (real > MAX_EXACT || real < 0.0 - MAX_EXACT)) { return .CannotTell { reason: TOO_LARGE.clone() } }
             .Whole {
                 number: match how {
                     .Add => m + n
@@ -790,6 +801,11 @@ priv fn match_answer(conditions: Vec<MessageProp>, msg: ServiceBusMessage) -> Fi
 pub fn rules_answer(rules: Vec<SubscriptionRule>, msg: ServiceBusMessage) -> FilterAnswer {
     let unsure = ""
     for r in rules {
+        // The conditions that BusMender keeps as text are of another type in Azure.
+        if r.filter is .Match { .. } && !r.can_change() {
+            unsure = r.fixed.clone()
+            continue
+        }
         let answer: FilterAnswer = try {
             r.filter.ready()?.test(msg)
         } catch { e => .CannotTell { reason: error_text(e) } }

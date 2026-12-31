@@ -327,3 +327,11 @@ test "the inspector says what a message that was set aside can do" {
     let .Some(m) = s.selected_message() else { assert false; return }
     assert set_aside_text(m) == "A receiver set this message aside (deferred). Only that receiver can fetch it, by its number #411. You can send a copy with Edit & Resend, or delete it."
 }
+
+test "closing the dialog drops a state that was not read yet, as reading takes the session" {
+    let s = live_sessions()
+    ses(mut s, .ShowState { id: s.sessions.list.sessions[0].id.clone() })
+    assert s.pending_session_state is .Some(_)
+    send_msg(mut s, .CloseModal)
+    assert s.pending_session_state is .None && s.take_live_job() is .None
+}

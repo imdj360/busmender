@@ -98,16 +98,32 @@ priv fn AppState.park(mut s: AppState) {
     s.parked = all
 }
 
+/// Forgets what a dialog asked for and is not on its way yet.
+fn AppState.drop_dialog_reads(mut s: AppState) {
+    s.pending_settings = .None
+    s.pending_rules = .None
+    s.pending_policies = .None
+    s.pending_policy_key = .None
+    s.pending_sessions = .None
+    s.pending_try = .None
+    if s.pending_session_state is .Some(_) {
+        s.pending_session_state = .None
+        s.sessions.reading = false
+    }
+}
+
 priv fn AppState.use_namespace(mut s: AppState, n: Namespace) {
     s.leave_view()
     s.collapsed_reasons = []
     s.pending_read = .None
     s.read_keeps_status = false
     s.pending_recount = []
-    s.pending_settings = .None
-    s.pending_rules = .None
-    s.pending_policies = .None
-    s.pending_policy_key = .None
+    s.drop_dialog_reads()
+    // A dialog about the namespace before this one would act on this one.
+    match s.modal {
+        .None | .Welcome | .Connect | .SignIn | .Log => ()
+        _ => { s.modal = .None }
+    }
     s.trace = Trace {}
     s.namespace_id = n.id
     s.config = n.config.clone()
@@ -212,6 +228,7 @@ fn AppState.stop_changes_in(mut s: AppState, cfg: sb_core.ConnectionConfig) {
     if s.importing.running && s.importing.config == cfg { s.stop_import() }
     if s.across.running && (s.across.source == cfg || s.across.target_config == cfg) { s.stop_across() }
     if s.cancel_all.running && s.cancel_all.config == cfg { s.stop_cancel_all() }
+    if s.pending_policy_key is .Some(r) && r.config == cfg { s.pending_policy_key = .None }
     // Reading a state takes the session, so it is dropped like a change.
     if s.pending_session_state is .Some(r) && r.config == cfg {
         s.pending_session_state = .None

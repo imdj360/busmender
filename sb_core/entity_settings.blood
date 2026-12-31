@@ -40,23 +40,29 @@ pub fn duration_text(iso: str) -> str {
     let bytes = std.bytes.of_str(iso)
     let out = ""
     let digits = ""
+    let in_time = false
+    let parts: u64 = 0
     for i in 1..iso.len() {
         let c = bytes[i]
         if c >= 48 && c <= 57 {
             digits.push(iso[i..i + 1])
-        } else if c == 84 && digits.is_empty() {
-            continue
+        } else if c == 84 && digits.is_empty() && !in_time {
+            in_time = true
         } else if c >= 128 {
             return iso.clone()
         } else {
             let unit = std.text.ascii_lower_str(iso[i..i + 1].clone())
-            if digits.is_empty() || !"dhms".contains(unit) { return iso.clone() }
-            let is_zero = (std.num.parse_u64(digits) ?? 0) == 0
-            if !is_zero { out.push(if out.is_empty() { "$digits$unit" } else { " $digits$unit" }) }
+            // An M before the T would be months.
+            let units = if in_time { "hms" } else { "d" }
+            let amount: Option<u64> = try std.num.parse_u64(digits)
+            let .Some(n) = amount else { return iso.clone() }
+            if !units.contains(unit) { return iso.clone() }
+            if n != 0 { out.push(if out.is_empty() { "$digits$unit" } else { " $digits$unit" }) }
             digits = ""
+            parts += 1
         }
     }
-    if !digits.is_empty() { return iso.clone() }
+    if !digits.is_empty() || parts == 0 { return iso.clone() }
     if out.is_empty() { "0s" } else { out }
 }
 
@@ -134,8 +140,8 @@ priv fn described_kind(entry: str) -> EntityKind {
 pub fn change_settings(entry: str, changes: Vec<EntitySetting>) -> str fails { SbError } {
     let out = entry.clone()
     let kind = described_kind(entry)
+    check_settings(kind, changes)?
     for c in changes {
-        check_setting(c)?
         let forwards = is_forwarding(c.name)
         if !forwards && c.name != "Status" {
             let .Some((from, to)) = setting_range(out, c.name) else { fail missing_setting(c.name) }
@@ -192,7 +198,7 @@ fn element_span(entry: str, name: str) -> Option<(u64, u64)> {
         if after >= entry.len() { return .None }
         let next = entry.byte(after)
         // Another element whose name starts the same.
-        if next != '>' && next != ' ' && next != '/' { continue }
+        if next != '>' && next != ' ' && next != '/' && next != '\n' && next != '\r' && next != '\t' { continue }
         let close = entry[after..].find(">") catch { NotFound => return .None }
         let end = after + close + 1
         if entry.byte(end - 2) == '/' { return .Some((at, end)) }
@@ -204,7 +210,7 @@ fn element_span(entry: str, name: str) -> Option<(u64, u64)> {
 
 /// The description of a new entity. Azure chooses what `settings` leaves out.
 pub fn entity_entry(kind: EntityKind, settings: Vec<EntitySetting>) -> str fails { SbError } {
-    for s in settings { check_setting(s)? }
+    check_settings(kind, settings)?
     let inner = ""
     for name in known_settings(kind) {
         for s in settings { if s.name == name && !s.value.is_empty() { inner.push("<$name>${s.value}</$name>") } }
@@ -220,6 +226,16 @@ priv fn setting_range(entry: str, name: str) -> Option<(u64, u64)> {
     let from = at + open.len()
     let len = entry[from..].find("</$name>") catch { NotFound => return .None }
     .Some((from, from + len))
+}
+
+priv fn check_settings(kind: EntityKind, settings: Vec<EntitySetting>) fails { SbError } {
+    let seen: Vec<str> = []
+    for s in settings {
+        check_setting(s)?
+        if s.name == "Status" && !statuses(kind).contains(s.value) { fail SbError.Protocol { detail: "invalid value for the setting Status" } }
+        if seen.contains(s.name) { fail SbError.Protocol { detail: "the setting ${s.name} is given twice" } }
+        seen.push(s.name.clone())
+    }
 }
 
 priv fn check_setting(s: EntitySetting) fails { SbError } {

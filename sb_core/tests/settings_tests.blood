@@ -76,3 +76,14 @@ test "demo entities can be created and changed" {
     assert settings.contains(EntitySetting { name: "MaxDeliveryCount", value: "3" })
     assert settings.contains(EntitySetting { name: "LockDuration", value: "PT1M" })
 }
+
+test "a duration that has no exact words stays as Azure wrote it" {
+    for iso in ["P1M", "P", "PT", "P99999999999999999999D", "P1Y", "PT1D"] { assert duration_text(iso) == iso }
+    assert duration_text("P1DT2M") == "1d 2m" && duration_text("PT0S") == "0s"
+}
+
+test "each kind of entity only takes a status that it can have" {
+    let topic = "<entry><content><TopicDescription xmlns=\"x\"><Status>Active</Status></TopicDescription></content></entry>"
+    assert (try change_settings(topic, [EntitySetting { name: "Status", value: "ReceiveDisabled" }])).is_err()
+    assert (try entity_entry(.Subscription, [EntitySetting { name: "Status", value: "SendDisabled" }])).is_err()
+}

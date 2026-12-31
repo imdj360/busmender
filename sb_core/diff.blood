@@ -291,6 +291,8 @@ pub fn compare_messages(a: ServiceBusMessage, b: ServiceBusMessage) -> Compariso
     add_field(mut c.fields, "Delivery count", "${a.delivery_count}", "${b.delivery_count}")
     add_field(mut c.fields, "Reason", a.dead_letter_reason, b.dead_letter_reason)
     add_field(mut c.fields, "Error", a.dead_letter_error_description, b.dead_letter_error_description)
+    add_field(mut c.fields, "Scheduled for", a.scheduled_for_utc, b.scheduled_for_utc)
+    add_field(mut c.fields, "Set aside", if a.deferred { "yes" } else { "no" }, if b.deferred { "yes" } else { "no" })
     prop_diffs(a, b, mut c.fields)
     c.apart = [
         FieldDiff { name: "Sequence number", left: "${a.sequence_number}", right: "${b.sequence_number}" },

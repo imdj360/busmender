@@ -343,8 +343,9 @@ pub struct AppState {
     first_wanted_read: u64 = 0
     /// The newest read whose entity list or counts are shown.
     last_listing_id: u64 = 0
-    namespace_id: u64 = 0
-    last_namespace_id: u64 = 0
+    /// Never 0, which stands for no namespace.
+    namespace_id: u64 = 1
+    last_namespace_id: u64 = 1
     /// The name of the saved connection that `config` came from, if any.
     namespace_label: str = ""
     /// Namespaces of last time that have yet to be opened.
@@ -868,6 +869,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .OpenConnectModal => { s.open_connect_dialog() }
         .CloseModal => {
             s.stop_connecting()
+            s.drop_dialog_reads()
             s.modal = .None
         }
         .SetConnInput { text } => {

@@ -368,6 +368,7 @@ pub fn amqp_cancel_scheduled(
     sas_token: str,
     timeout_ms: u32,
 ) -> sb_core.CancelReport needs { AmqpNative } fails { sb_core.SbError } {
+    if seqs.is_empty() { return sb_core.CancelReport {} }
     let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
     let err_len: u32 = 0
     let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }
@@ -502,6 +503,7 @@ pub fn amqp_replay_many(
     target_sas_token: str,
     timeout_ms: u32,
 ) -> sb_core.ReplayReport needs { AmqpNative } fails { sb_core.SbError } {
+    if items.is_empty() { return sb_core.ReplayReport {} }
     let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
     let err_len: u32 = 0
     let use_tls: i32 = if cfg.use_tls { 1 } else { 0 }

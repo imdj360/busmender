@@ -262,3 +262,13 @@ test "a key asked for before the policies were opened again is not copied" {
     act(mut s, .Open { path: "orders" })
     assert s.copied_by(.PolicyKey { request: late, connection: MADE_UP, error: "" }) == "" && s.policy.copied == ""
 }
+
+test "closing the dialog or turning Read-Only on drops a key that was not read yet" {
+    for close in [true, false] {
+        let s = policy_state()
+        act(mut s, .Copy { name: "app" })
+        assert s.pending_policy_key is .Some(_)
+        send_msg(mut s, if close { .CloseModal } else { .ToggleReadOnly })
+        assert s.pending_policy_key is .None
+    }
+}

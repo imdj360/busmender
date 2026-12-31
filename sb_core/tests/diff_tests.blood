@@ -161,3 +161,12 @@ test "a long line is shown around its first difference" {
     let (s, t) = clip_pair("short", "shorter", 40)
     assert s == "short" && t == "shorter"
 }
+
+test "messages that only differ in being scheduled or set aside are not the same" {
+    let a = msg_to_compare(1, "x")
+    let later = msg_to_compare(1, "x")
+    later.scheduled_for_utc = "2027-01-01T00:00:00Z"
+    let aside = msg_to_compare(1, "x")
+    aside.deferred = true
+    assert !compare_messages(a, later).same && !compare_messages(a, aside).same && compare_messages(a, a).same
+}

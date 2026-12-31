@@ -115,3 +115,11 @@ test "the demo forwards like Azure" {
     s.update_entity("orders", [pair("ForwardTo", "")])?
     for x in s.entity_settings("orders")? { assert x.name != "ForwardTo" }
 }
+
+test "the size of a partitioned queue on the Premium tier is not divided" {
+    let read: std.Vec<EntitySetting> = [
+        EntitySetting { name: "MaxSizeInMegabytes", value: "10240" }, EntitySetting { name: "EnablePartitioning", value: "true" },
+        EntitySetting { name: "MaxMessageSizeInKilobytes", value: "1024" },
+    ]
+    assert settings_for_copy(read).any({ s => s.name == "MaxSizeInMegabytes" && s.value == "10240" })
+}

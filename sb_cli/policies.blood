@@ -85,7 +85,7 @@ priv fn policy_json(done: str, name: str, entity: str) -> str {
 }
 
 priv fn preview_policy(cfg: sb_core.ConnectionConfig, entity: str, name: str, edit: sb_core.PolicyEdit, json: bool) -> Output needs { http.Client, std.sys.Clock, sb_client.AccessTokens } fails { sb_core.SbError } {
-    if !read_policies(cfg, entity)?.any({ p => p.name == name }) {
+    if !read_policies(cfg, entity)?.any({ p => std.text.eq_ignore_ascii_case(p.name, name) }) {
         fail sb_core.SbError.Refused { detail: "there is no policy named '$name'" }
     }
     let own = own_warning(cfg, entity, name)
