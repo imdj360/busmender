@@ -152,6 +152,7 @@ Replaying, moving, deleting and cancelling first tell what they would do, and th
 - **Trace** a correlation ID or message ID through all queues and subscriptions of a namespace, waiting and failed, oldest first. It searches the first 500 messages of each list, says where there are more, and can search further. Messages that a receiver finished are gone, so it cannot show those.
 - **Watch** a queue: new messages appear within seconds, without locking any.
 - **Compare** two messages side by side, field by field and line by line.
+- **Compare two namespaces**, such as test and production: queues, topics and subscriptions that only one has, and settings and filters that differ. It only reads, and says what it could not read instead of calling it missing.
 - **Light or dark**, with columns that you can drag wider. The app remembers both, and opens the namespaces of last time again, read-only. `~/Library/Application Support/BusMender/settings.json` holds their names and addresses, never a key.
 - **Copy** a message ID, error, body or property with one click.
 - **Use the keyboard**: ↑ and ↓ move through the messages, ⌘F searches them, ⌘R refreshes, and Escape closes a dialog.
@@ -291,6 +292,7 @@ sb_app/          The app
   templates      Saved messages
   changes        The log of changes
   compare, watch Two messages side by side, and new messages as they arrive
+  compare_spaces Two namespaces side by side
   try_filter     What a filter would match
   policies       Access policies
   sessions       Sessions and their states

@@ -1,0 +1,557 @@
+namespace sb_core
+
+/// A queue, topic or subscription with its settings.
+@derive(Eq)
+pub struct EntityDescription {
+    kind: EntityKind
+    path: str
+    settings: Vec<EntitySetting> = []
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Side {
+    Left
+    Right
+}
+
+/// What is read of a namespace in one go.
+@derive(Eq)
+pub enum ComparePart {
+    /// Its queues and topics.
+    Entities
+    Subscriptions { topic: str }
+    Rules { subscription: str }
+}
+
+@derive(Eq)
+pub struct CompareRead {
+    side: Side
+    part: ComparePart
+}
+
+pub struct CompareAnswer {
+    entities: Vec<EntityDescription> = []
+    rules: Vec<SubscriptionRule> = []
+    /// Why it could not be read; empty when it was.
+    error: str = ""
+}
+
+/// A setting as Azure writes it on both sides; empty where Azure did not tell it.
+@derive(Eq)
+pub struct SettingDiff {
+    name: str
+    left: str
+    right: str
+}
+
+@derive(Copy, Eq, Hash)
+pub enum RulePart {
+    /// The whole filter, which only one side has.
+    Rule
+    Filter
+    Action
+}
+
+@derive(Eq)
+pub struct RuleDiff {
+    name: str
+    part: RulePart
+    left: str
+    right: str
+}
+
+/// Something that both sides have, and how it differs.
+@derive(Eq)
+pub struct EntityDiff {
+    kind: EntityKind
+    path: str
+    settings: Vec<SettingDiff> = []
+    rules: Vec<RuleDiff> = []
+}
+
+/// Something that could not be compared, as `side` did not tell enough about it.
+@derive(Eq)
+pub struct UnreadPart {
+    what: str
+    side: Option<Side>
+    error: str
+}
+
+pub struct SpaceDiff {
+    only_left: Vec<EntityDescription> = []
+    only_right: Vec<EntityDescription> = []
+    changed: Vec<EntityDiff> = []
+    unread: Vec<UnreadPart> = []
+    /// Queues, topics and subscriptions that both sides have.
+    compared: u64 = 0
+    /// Topics and subscriptions that were left out because the user stopped.
+    skipped: u64 = 0
+    filter: str = ""
+}
+
+pub fn read_for_comparison(part: ComparePart) -> CompareAnswer needs { ServiceBusRead } {
+    try {
+        match part {
+            .Entities => CompareAnswer { entities: ServiceBusRead.describe("")? }
+            .Subscriptions { topic } => CompareAnswer { entities: ServiceBusRead.describe(topic)? }
+            .Rules { subscription } => CompareAnswer { rules: ServiceBusRead.rules(subscription)? }
+        }
+    } catch { e => CompareAnswer { error: error_text(e) } }
+}
+
+/// Reads a list of the management API. One that was cut off is refused, as what is missing in it
+/// would look as if it did not exist.
+pub fn parse_descriptions(feed: str, kind: EntityKind, parent_topic: str) -> Vec<EntityDescription> fails { SbError } {
+    let end = feed.trim()
+    if !end.ends_with("</feed>") && !end.ends_with("/>") { fail SbError.XmlParse { detail: "the list is not complete" } }
+    let out: Vec<EntityDescription> = []
+    for part in feed.split("</entry>") {
+        let at = part.find("<entry") catch { NotFound => continue }
+        let entry = "${part[at..]}</entry>"
+        let found = parse_atom_entities(entry, kind, parent_topic)?
+        if found.len() != 1 { fail SbError.XmlParse { detail: "an entry has no name" } }
+        out.push(EntityDescription { kind, path: found[0].path.clone(), settings: parse_settings(entry) })
+    }
+    out
+}
+
+struct HalfRead {
+    read: CompareRead
+    answer: CompareAnswer
+}
+
+/// Compares two namespaces step by step. Whoever drives it reads what `take` returns, in any order
+/// and as many at once as it likes, and passes on each `answer`.
+@derive(std.Default)
+pub struct CompareRun {
+    waiting: Vec<CompareRead> = []
+    /// Answers whose other side has yet to answer.
+    half: Vec<HalfRead> = []
+    dropped: Vec<CompareRead> = []
+    diff: SpaceDiff = SpaceDiff {}
+    answered: u64 = 0
+    listed: bool = false
+    stopped: bool = false
+    /// The side whose queues could not be listed, which ends the comparison.
+    failed: Option<Side> = .None
+    error: str = ""
+}
+
+/// Compares only what has `filter` in its path, if that is not empty.
+pub fn CompareRun.start(filter: str) -> CompareRun {
+    let run = CompareRun { diff: SpaceDiff { filter: std.text.ascii_lower_str(filter.trim()) } }
+    run.ask(.Entities, .Entities)
+    run
+}
+
+priv fn CompareRun.ask(mut r: CompareRun, left: ComparePart, right: ComparePart) {
+    for (side, part) in [(Side.Left, left.clone()), (Side.Right, right.clone())] {
+        let read = CompareRead { side, part: part.clone() }
+        if r.stopped { r.dropped.push(read) } else { r.waiting.push(read) }
+    }
+}
+
+/// The next thing to read, or `.None` while there is nothing to do.
+pub fn CompareRun.take(mut r: CompareRun) -> Option<CompareRead> {
+    if r.waiting.is_empty() { return .None }
+    let next = r.waiting[0].clone()
+    r.waiting = r.waiting.slice(1, r.waiting.len())
+    .Some(next)
+}
+
+/// Asks for nothing more. Answers that are on their way still count.
+pub fn CompareRun.stop(mut r: CompareRun) {
+    r.stopped = true
+    for read in std.mem.take(mut r.waiting) { r.dropped.push(read.clone()) }
+}
+
+/// Whether both sides told their queues and topics, so that there is something to show.
+pub fn CompareRun.is_listed(r: CompareRun) -> bool { r.listed }
+
+/// How many reads have yet to be handed out.
+pub fn CompareRun.left_to_read(r: CompareRun) -> u64 { r.waiting.len() }
+
+/// Why nothing was compared, or nothing.
+pub fn CompareRun.failure(r: CompareRun, left: str, right: str) -> str {
+    let .Some(side) = r.failed else { return "" }
+    "Could not list the queues and topics of ${if side == .Left { left } else { right }}: ${r.error}"
+}
+
+pub fn CompareRun.answer(mut r: CompareRun, read: CompareRead, answer: CompareAnswer) {
+    r.answered += 1
+    if r.failed is .Some(_) { return }
+    if read.part == .Entities && !answer.error.is_empty() {
+        r.failed = .Some(read.side)
+        r.error = answer.error.clone()
+        r.waiting = []
+        r.half = []
+        return
+    }
+    let mine = HalfRead { read: read.clone(), answer: answer.clone() }
+    let key = part_key(read.part)
+    let other: Option<HalfRead> = .None
+    let kept: Vec<HalfRead> = []
+    for h in std.mem.take(mut r.half) {
+        if h.read.side != read.side && part_key(h.read.part) == key { other = .Some(h.clone()) } else { kept.push(h.clone()) }
+    }
+    r.half = kept
+    let .Some(theirs) = other else {
+        r.half.push(mine)
+        return
+    }
+    if read.side == .Left { r.pair(mine, theirs) } else { r.pair(theirs, mine) }
+}
+
+/// The same for both sides, which may write a name in another case.
+priv fn part_key(part: ComparePart) -> str {
+    match part {
+        .Entities => ""
+        .Subscriptions { topic } => "s ${std.text.ascii_lower_str(topic)}"
+        .Rules { subscription } => "r ${std.text.ascii_lower_str(subscription)}"
+    }
+}
+
+priv fn CompareRun.pair(mut r: CompareRun, left: HalfRead, right: HalfRead) {
+    let unread = false
+    for h in [left.clone(), right.clone()] {
+        if h.answer.error.is_empty() { continue }
+        unread = true
+        let what = match h.read.part {
+            .Entities => ""
+            .Subscriptions { topic } => "the subscriptions of $topic"
+            .Rules { subscription } => "the filters of $subscription"
+        }
+        r.diff.unread.push(UnreadPart { what, side: .Some(h.read.side), error: h.answer.error.clone() })
+    }
+    if unread { return }
+    if left.read.part is .Rules { subscription } {
+        r.diff.compare_rules(subscription, left.answer.rules, right.answer.rules)
+        return
+    }
+    if left.read.part == .Entities { r.listed = true }
+    r.pair_entities(left.answer.entities, right.answer.entities)
+}
+
+priv fn entity_key(e: EntityDescription) -> str { "${e.kind} ${std.text.ascii_lower_str(e.path)}" }
+
+priv fn SpaceDiff.wants(d: SpaceDiff, path: str) -> bool { d.filter.is_empty() || contains_ci(path, d.filter) }
+
+priv fn CompareRun.pair_entities(mut r: CompareRun, left: Vec<EntityDescription>, right: Vec<EntityDescription>) {
+    let theirs: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..right.len() { let _ = theirs.insert(entity_key(right[i]), i) }
+    let shared: Set<str> = Set.new<str>()
+    for a in left {
+        let key = entity_key(a)
+        let wanted = r.diff.wants(a.path)
+        let found: Option<u64> = try theirs.get(key)
+        let .Some(at) = found else {
+            if wanted { r.diff.only_left.push(a.clone()) }
+            continue
+        }
+        let _ = shared.insert(key)
+        let b = right[at].clone()
+        if wanted {
+            r.diff.compared += 1
+            let settings = setting_diffs(a, b)
+            if !settings.is_empty() { r.diff.changed.push(EntityDiff { kind: a.kind, path: a.path.clone(), settings }) }
+        }
+        match a.kind {
+            .Queue => ()
+            // One of its subscriptions may match the filter where the topic does not.
+            .Topic => r.ask(.Subscriptions { topic: a.path.clone() }, .Subscriptions { topic: b.path.clone() })
+            .Subscription => { if wanted { r.ask(.Rules { subscription: a.path.clone() }, .Rules { subscription: b.path.clone() }) } }
+        }
+    }
+    for b in right { if !shared.contains(entity_key(b)) && r.diff.wants(b.path) { r.diff.only_right.push(b.clone()) } }
+}
+
+priv fn setting_diffs(a: EntityDescription, b: EntityDescription) -> Vec<SettingDiff> {
+    let out: Vec<SettingDiff> = []
+    let both_detect = is_on(a.settings, "RequiresDuplicateDetection") && is_on(b.settings, "RequiresDuplicateDetection")
+    for name in known_settings(a.kind) {
+        if name == "DuplicateDetectionHistoryTimeWindow" && !both_detect { continue }
+        let left = setting_in(a.settings, name)
+        let right = setting_in(b.settings, name)
+        if !is_same_setting(name, left, right) { out.push(SettingDiff { name: name.clone(), left, right }) }
+    }
+    out
+}
+
+priv fn setting_in(settings: Vec<EntitySetting>, name: str) -> str {
+    for s in settings { if s.name == name { return s.value.clone() } }
+    ""
+}
+
+priv fn is_on(settings: Vec<EntitySetting>, name: str) -> bool { std.text.eq_ignore_ascii_case(setting_in(settings, name), "true") }
+
+priv fn is_duration(name: str) -> bool {
+    name == "LockDuration" || name == "DefaultMessageTimeToLive" || name == "DuplicateDetectionHistoryTimeWindow" || name == "AutoDeleteOnIdle"
+}
+
+priv fn is_same_setting(name: str, a: str, b: str) -> bool {
+    if a == b { return true }
+    if name == "UserMetadata" { return decoded(a) == decoded(b) }
+    if is_duration(name) && duration_secs(a) is .Some(x) && duration_secs(b) is .Some(y) { return x == y }
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+/// The length of a duration that has whole seconds, such as `PT1M`.
+priv fn duration_secs(iso: str) -> Option<u64> {
+    let total: u64 = 0
+    let text = duration_text(iso)
+    if text == iso || text == "never" { return .None }
+    for part in text.split(" ") {
+        let unit: u64 = match part[part.len() - 1..] {
+            "d" => 86_400
+            "h" => 3600
+            "m" => 60
+            _ => 1
+        }
+        let amount: Option<u64> = try std.num.parse_u64(part[0..part.len() - 1])
+        let .Some(n) = amount else { return .None }
+        if n > MAX_DAYS * 86_400 { return .None }
+        total += n * unit
+    }
+    .Some(total)
+}
+
+priv fn SpaceDiff.compare_rules(mut d: SpaceDiff, path: str, left: Vec<SubscriptionRule>, right: Vec<SubscriptionRule>) {
+    let out: Vec<RuleDiff> = []
+    for a in left {
+        let twin: Option<SubscriptionRule> = .None
+        for b in right { if std.text.eq_ignore_ascii_case(a.name, b.name) { twin = .Some(b.clone()) } }
+        let .Some(b) = twin else {
+            out.push(RuleDiff { name: a.name.clone(), part: .Rule, left: comparable(a.filter), right: "" })
+            continue
+        }
+        let before = out.len()
+        let (x, y) = (comparable(a.filter), comparable(b.filter))
+        if x != y || a.filter.kind_name() != b.filter.kind_name() { out.push(RuleDiff { name: a.name.clone(), part: .Filter, left: x, right: y }) }
+        let (p, q) = (a.action.trim(), b.action.trim())
+        if p != q { out.push(RuleDiff { name: a.name.clone(), part: .Action, left: p, right: q }) }
+        let unsure = if a.fixed.is_empty() { b.fixed.clone() } else { a.fixed.clone() }
+        if out.len() == before && !unsure.is_empty() {
+            d.unread.push(UnreadPart { what: "the filter ${a.name} of $path", side: .None, error: unsure })
+        }
+    }
+    for b in right {
+        if !left.any({ a => std.text.eq_ignore_ascii_case(a.name, b.name) }) { out.push(RuleDiff { name: b.name.clone(), part: .Rule, left: "", right: comparable(b.filter) }) }
+    }
+    if out.is_empty() { return }
+    for c in mut d.changed {
+        if c.path != path { continue }
+        c.rules = out
+        return
+    }
+    d.changed.push(EntityDiff { kind: .Subscription, path: path.clone(), rules: out })
+}
+
+/// The filter as text that is equal for equal filters, as far as BusMender can tell.
+priv fn comparable(f: RuleFilter) -> str {
+    match f {
+        .Sql { expression } => expression.trim()
+        .Match { conditions } => {
+            let sorted = conditions.clone()
+            sorted.sort_by { a, b => a.key.cmp(b.key) }
+            if sorted.is_empty() { "(no conditions)" } else { match_text(sorted) }
+        }
+        .Other { .. } => f.text()
+    }
+}
+
+/// What was found so far, in the order of the names.
+pub fn CompareRun.result(r: CompareRun) -> SpaceDiff {
+    let d = r.diff.clone()
+    let open: Set<str> = Set.new<str>()
+    if r.listed && r.stopped {
+        for read in r.dropped { let _ = open.insert(part_key(read.part)) }
+        for h in r.half { let _ = open.insert(part_key(h.read.part)) }
+    }
+    d.skipped = open.len()
+    d.only_left.sort_by { a, b => a.path.cmp(b.path) }
+    d.only_right.sort_by { a, b => a.path.cmp(b.path) }
+    d.changed.sort_by { a, b => a.path.cmp(b.path) }
+    d.unread.sort_by { a, b => a.what.cmp(b.what) }
+    d
+}
+
+pub fn SpaceDiff.has_differences(d: SpaceDiff) -> bool { !d.only_left.is_empty() || !d.only_right.is_empty() || !d.changed.is_empty() }
+
+/// Whether everything was compared and nothing differs.
+pub fn SpaceDiff.is_same(d: SpaceDiff) -> bool { !d.has_differences() && d.unread.is_empty() && d.skipped == 0 }
+
+pub fn EntityKind.word(k: EntityKind) -> str {
+    match k {
+        .Queue => "Queue"
+        .Topic => "Topic"
+        .Subscription => "Subscription"
+    }
+}
+
+/// What the setting is called for the user.
+pub fn SettingDiff.label(d: SettingDiff) -> str {
+    match d.name {
+        "LockDuration" => "Lock duration"
+        "DefaultMessageTimeToLive" => "Messages expire after"
+        "MaxDeliveryCount" => "Max deliveries"
+        "DeadLetteringOnMessageExpiration" => "Dead-letter expired messages"
+        "DeadLetteringOnFilterEvaluationExceptions" => "Dead-letter on filter errors"
+        "RequiresSession" => "Require sessions"
+        "RequiresDuplicateDetection" => "Detect duplicates"
+        "DuplicateDetectionHistoryTimeWindow" => "Duplicates are remembered for"
+        "ForwardTo" => "Forward messages to"
+        "ForwardDeadLetteredMessagesTo" => "Forward failed messages to"
+        "AutoDeleteOnIdle" => "Deleted when unused for"
+        "EnablePartitioning" => "Partitioned"
+        "EnableBatchedOperations" => "Batched operations"
+        "MaxSizeInMegabytes" => "Max size in MB"
+        "MaxMessageSizeInKilobytes" => "Max message size in KB"
+        "UserMetadata" => "User metadata"
+        _ => d.name.clone()
+    }
+}
+
+/// Both values as the user reads them.
+pub fn SettingDiff.values(d: SettingDiff) -> (str, str) { (shown_setting(d.name, d.left), shown_setting(d.name, d.right)) }
+
+priv fn shown_setting(name: str, value: str) -> str {
+    if value.is_empty() { return if is_forwarding(name) || name == "UserMetadata" { "none" } else { "not told" } }
+    if name == "UserMetadata" { return decoded(value) }
+    if name == "Status" { return status_word(value) }
+    if is_duration(name) { return duration_text(value) }
+    if std.text.eq_ignore_ascii_case(value, "true") { return "yes" }
+    if std.text.eq_ignore_ascii_case(value, "false") { return "no" }
+    value.clone()
+}
+
+pub fn RuleDiff.label(d: RuleDiff) -> str { if d.part == .Action { "Changes made by filter ${d.name}" } else { "Filter ${d.name}" } }
+
+/// Both values as the user reads them.
+pub fn RuleDiff.values(d: RuleDiff) -> (str, str) {
+    let none = if d.part == .Action { "none" } else { "not there" }
+    (if d.left.is_empty() { none.clone() } else { d.left.clone() }, if d.right.is_empty() { none.clone() } else { d.right.clone() })
+}
+
+/// `what`, and on which side it could not be read.
+pub fn UnreadPart.text(u: UnreadPart, left: str, right: str) -> str {
+    let place = if u.side is .Some(side) { " in ${if side == .Left { left } else { right }}" } else { "" }
+    "${u.what}$place: ${u.error}"
+}
+
+/// How far to trust the comparison, or nothing.
+pub fn SpaceDiff.notes(d: SpaceDiff) -> Vec<str> {
+    let out: Vec<str> = []
+    if d.skipped > 0 {
+        let what = if d.skipped == 1 { "1 topic or subscription" } else { "${d.skipped} topics and subscriptions" }
+        out.push("Stopped early: $what were not compared in full.")
+    }
+    if d.changed.any({ c => c.rules.any({ x => x.part != .Rule }) }) { out.push("SQL is compared as text. Filters that mean the same can be written in different ways.") }
+    out
+}
+
+pub fn SpaceDiff.summary(d: SpaceDiff) -> str {
+    if d.compared == 0 && !d.has_differences() { return if d.filter.is_empty() { "There is nothing to compare." } else { "Nothing matches '${d.filter}'." } }
+    let both = if d.compared == 1 { "1 queue, topic or subscription is in both." } else { "${d.compared} queues, topics and subscriptions are in both." }
+    if d.is_same() { return "No differences. $both" }
+    if !d.has_differences() { return "No differences found, but not everything could be compared. $both" }
+    let only = d.only_left.len() + d.only_right.len()
+    "$only ${if only == 1 { "is" } else { "are" }} only on one side, ${d.changed.len()} ${if d.changed.len() == 1 { "differs" } else { "differ" }}. $both"
+}
+
+/// The comparison as plain text, one difference on each line.
+pub fn SpaceDiff.report(d: SpaceDiff, left: str, right: str) -> str {
+    let out = "Compared $left with $right"
+    if !d.has_differences() { out.push("\n${d.summary()}") }
+    for (name, list) in [(left.clone(), d.only_left.clone()), (right.clone(), d.only_right.clone())] {
+        if list.is_empty() { continue }
+        out.push("\n\nOnly in $name:")
+        for e in list { out.push("\n  ${e.kind.word()} ${e.path}") }
+    }
+    if !d.changed.is_empty() { out.push("\n\nDifferent ($left → $right):") }
+    for c in d.changed {
+        out.push("\n  ${c.kind.word()} ${c.path}")
+        for x in c.settings {
+            let (a, b) = x.values()
+            out.push("\n    ${x.label()}: ${one_line(a)} → ${one_line(b)}")
+        }
+        for x in c.rules {
+            let (a, b) = x.values()
+            out.push("\n    ${x.label()}: ${one_line(a)} → ${one_line(b)}")
+        }
+    }
+    if !d.unread.is_empty() { out.push("\n\nCould not compare:") }
+    for u in d.unread { out.push("\n  ${one_line(u.text(left, right))}") }
+    let notes = d.notes()
+    if !notes.is_empty() { out.push("\n") }
+    for n in notes { out.push("\n$n") }
+    out
+}
+
+priv fn one_line(text: str) -> str { text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ") }
+
+pub fn SpaceDiff.to_json(d: SpaceDiff) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("same", d.is_same())
+    w.field_u64("compared", d.compared)
+    for (key, list) in [("onlyLeft", d.only_left.clone()), ("onlyRight", d.only_right.clone())] {
+        w.key(key)
+        w.begin_array()
+        for e in list {
+            w.begin_object()
+            w.field_str("kind", e.kind.word())
+            w.field_str("path", e.path)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.key("different")
+    w.begin_array()
+    for c in d.changed {
+        w.begin_object()
+        w.field_str("kind", c.kind.word())
+        w.field_str("path", c.path)
+        w.key("settings")
+        w.begin_array()
+        for x in c.settings { write_sides(mut w, x.name, "", (x.left.clone(), x.right.clone())) }
+        w.end_array()
+        w.key("filters")
+        w.begin_array()
+        for x in c.rules {
+            write_sides(mut w, x.name, match x.part {
+                .Rule => "filter missing"
+                .Filter => "filter"
+                .Action => "action"
+            }, (x.left.clone(), x.right.clone()))
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.key("notCompared")
+    w.begin_array()
+    for u in d.unread {
+        w.begin_object()
+        w.field_str("what", u.what)
+        if u.side is .Some(side) { w.field_str("side", if side == .Left { "left" } else { "right" }) }
+        w.field_str("error", u.error)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("skipped", d.skipped)
+    w.end_object()
+    let compact = w.finish()
+    std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+}
+
+/// A side that has nothing is null.
+priv fn write_sides(mut w: std.json.Writer, name: str, part: str, sides: (str, str)) {
+    let (left, right) = sides
+    w.begin_object()
+    w.field_str("name", name)
+    if !part.is_empty() { w.field_str("part", part) }
+    for (key, value) in [("left", left.clone()), ("right", right.clone())] {
+        if value.is_empty() { w.field_null(key) } else { w.field_str(key, value) }
+    }
+    w.end_object()
+}

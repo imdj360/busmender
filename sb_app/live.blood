@@ -8,7 +8,7 @@ const MAX_RECOUNTS: u64 = 10
 /// hangs does not block the namespace in use.
 const MAX_LISTINGS: u32 = 2
 /// Threads needed to run every job at once; writes run one at a time.
-pub const LIVE_WORKERS: u32 = MAX_READS + MAX_LISTINGS + MAX_TRACES + MAX_SCANS + MAX_TRIES + 1
+pub const LIVE_WORKERS: u32 = MAX_READS + MAX_LISTINGS + MAX_TRACES + MAX_SCANS + MAX_TRIES + MAX_COMPARES + 1
 
 /// What to read from the live namespace next.
 @derive(Copy, Eq, Hash)
@@ -85,6 +85,7 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
     }
     if s.take_scan_job() is .Some(job) { return .Some(job) }
     if s.take_try_job() is .Some(job) { return .Some(job) }
+    if s.take_compare_job() is .Some(job) { return .Some(job) }
     if s.take_watch_job() is .Some(job) { return .Some(job) }
     if s.pending_check is .Some(c) && s.reads_running < MAX_READS {
         let request = c.clone()
@@ -161,7 +162,7 @@ pub fn AppState.is_loading(s: AppState) -> bool {
 }
 
 pub fn AppState.is_working(s: AppState) -> bool {
-    s.reads_running > 0 || s.listings_running > 0 || s.traces_running > 0 || s.scans_running > 0 || s.tries_running > 0 || s.write_running
+    s.reads_running > 0 || s.listings_running > 0 || s.traces_running > 0 || s.scans_running > 0 || s.tries_running > 0 || s.compares_running > 0 || s.write_running
 }
 
 pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult) {
@@ -215,6 +216,7 @@ pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult)
             s.apply_policy_change(change, error)
             s.name_status(change.config)
         }
+        .ReadForComparison { request, answer } => s.apply_comparison(request, answer)
         .TryFilter { request, sample, error } => s.apply_try_filter(request, sample, error)
         .ReadSettings { request, settings, error } => s.apply_settings(request, settings, error)
         .Trace { request, place, find, error } => s.apply_trace(request.id, place, find, error)

@@ -85,6 +85,7 @@ layer PartlyBroken(store: MemStore): ServiceBusRead {
     fn list_entities() -> Vec<EntityInfo> fails { SbError } { store.list_entities() }
     fn entity_counts(path: str) -> EntityCounts fails { SbError } { fail SbError.EntityNotFound { path: path.clone() } }
     fn entity_settings(path: str) -> Vec<EntitySetting> fails { SbError } { store.entity_settings(path)? }
+    fn describe(topic: str) -> Vec<EntityDescription> fails { SbError } { store.describe(topic)? }
     fn rules(path: str) -> Vec<SubscriptionRule> fails { SbError } { store.rules(path)? }
     fn peek(entity_path: str, sub_queue: SubQueue, from_seq: u64, max_count: u32) -> Vec<ServiceBusMessage> fails { SbError } {
         if entity_path == "payments" { fail SbError.Transport { detail: "no answer" } }

@@ -122,7 +122,7 @@ priv fn AppState.change_in(s: AppState, result: sb_client.LiveResult) -> Option<
             noted(b.config, "cancel", b.entity, "", r.cancelled.len(), r.stopped, r.uncertain != 0, s.cancel_all.done + b.seqs.len() >= s.cancel_all.found.seqs.len())
         }
         .SessionCleared { request: r, error } => noted(r.config, "clear state", r.path, r.session_id, if error.is_empty() { 1 } else { 0 }, error, false, true)
-        .Sessions { .. } | .SessionState { .. } | .ReadPolicies { .. } | .PolicyKey { .. } | .FindScheduled { .. } | .FollowCopies { .. } | .Read { .. } | .ReadRules { .. } | .ReadSettings { .. } | .Trace { .. } | .TracePlaces { .. } | .TryFilter { .. } => .None
+        .Sessions { .. } | .SessionState { .. } | .ReadPolicies { .. } | .PolicyKey { .. } | .FindScheduled { .. } | .FollowCopies { .. } | .Read { .. } | .ReadRules { .. } | .ReadSettings { .. } | .Trace { .. } | .TracePlaces { .. } | .TryFilter { .. } | .ReadForComparison { .. } => .None
     }
 }
 

@@ -67,6 +67,7 @@ priv fn draw_window(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             .Policies => draw_policies_modal(s, mut v)
             .Compare => draw_compare_modal(s, mut v)
             .Sessions => draw_sessions_modal(s, mut v)
+            .CompareSpaces => draw_compare_spaces_modal(s, mut v)
             .None => ()
         }
     }

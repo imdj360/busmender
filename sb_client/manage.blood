@@ -22,11 +22,40 @@ pub fn live_entity_settings(
 }
 
 priv fn shown_settings(cfg: sb_core.ConnectionConfig, entry: str) -> Vec<sb_core.EntitySetting> {
-    let out = sb_core.parse_settings(entry)
+    shown_forwards(cfg, sb_core.parse_settings(entry))
+}
+
+/// `settings` with only the name of a queue or topic of this namespace that messages go to.
+priv fn shown_forwards(cfg: sb_core.ConnectionConfig, settings: Vec<sb_core.EntitySetting>) -> Vec<sb_core.EntitySetting> {
+    let out = settings.clone()
     for s in mut out {
         if !sb_core.is_forwarding(s.name) { continue }
         // One of another namespace stays a whole address.
         if (try target_path(cfg, s.value)) is .Ok(target) { s.value = target.clone() }
+    }
+    out
+}
+
+/// The queues and topics with their settings, or the subscriptions of `topic` when it is not empty.
+/// Azure's lists hold every setting, so this takes one request for each 100 of them.
+pub fn live_descriptions(
+    cfg: sb_core.ConnectionConfig,
+    topic: str,
+) -> Vec<sb_core.EntityDescription> needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    if !topic.is_empty() && !sb_core.is_entity_path(topic) { fail sb_core.SbError.Refused { detail: "'$topic' is not a topic" } }
+    let lists: Vec<(str, sb_core.EntityKind)> = if topic.is_empty() { [("$$Resources/Queues", .Queue), ("$$Resources/Topics", .Topic)] } else { [("$topic/Subscriptions", .Subscription)] }
+    let out: Vec<sb_core.EntityDescription> = []
+    for (resource, kind) in lists {
+        for page in 0..MAX_PAGES {
+            let url = "${management_base(cfg)}/$resource?api-version=2021-05&$$skip=${page * PAGE_SIZE}&$$top=$PAGE_SIZE"
+            let request = with_header(http.ClientRequest.get(url), "Authorization", authorization_for(cfg, topic)?)?
+            let feed = send_management(request) catch { e => fail explain_refusal(cfg, e) }
+            // For an unknown topic, Azure answers with this list instead of an error.
+            if feed.contains("Publicly Listed Services") { fail sb_core.SbError.EntityNotFound { path: topic.clone() } }
+            let found = sb_core.parse_descriptions(feed, kind, topic)?
+            for d in found { out.push(sb_core.EntityDescription { kind, path: d.path.clone(), settings: shown_forwards(cfg, d.settings) }) }
+            if found.len() < PAGE_SIZE { break }
+        }
     }
     out
 }

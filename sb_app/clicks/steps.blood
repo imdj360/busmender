@@ -39,6 +39,7 @@ const TRACE: str = "tr_backdrop/tr_card"
 const FORM: str = "ent_backdrop/ent_card"
 const RULES: str = "rul_backdrop/rul_card"
 const CARD: str = "ca_backdrop/ca_card"
+const SPACES: str = "cs_backdrop/cs_card"
 const POLICIES: str = "pol_backdrop/pol_card"
 
 /// The parts use different entities, so that `run.py` can run them at the same time.

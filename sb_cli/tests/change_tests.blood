@@ -52,6 +52,7 @@ layer PartialRead(store: sb_core.MemStore, settings_known: bool): sb_core.Servic
         for set in mut settings { if set.value == "false" { set.value = "False" } }
         settings
     }
+    fn describe(topic: str) -> Vec<sb_core.EntityDescription> fails { sb_core.SbError } { store.describe(topic)? }
     fn rules(path: str) -> Vec<sb_core.SubscriptionRule> fails { sb_core.SbError } { store.rules(path)? }
     fn peek(entity_path: str, sub_queue: sb_core.SubQueue, from_seq: u64, max_count: u32) -> Vec<sb_core.ServiceBusMessage> fails { sb_core.SbError } {
         store.peek(entity_path, sub_queue, from_seq, max_count)?

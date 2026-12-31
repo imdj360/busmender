@@ -38,7 +38,7 @@ priv fn CopyAcross.count_text(c: CopyAcross, n: u64) -> str {
 }
 
 /// The open namespaces other than `source` that are not sample data, in the order of the list.
-priv fn AppState.copy_spaces(s: AppState, source: sb_core.ConnectionConfig) -> Vec<Namespace> {
+fn AppState.copy_spaces(s: AppState, source: sb_core.ConnectionConfig) -> Vec<Namespace> {
     let here = Namespace { id: s.namespace_id, config: s.config.clone(), label: s.namespace_label.clone(), entities: s.entities.clone(), read_only: s.read_only, error: s.listing_error.clone() }
     let out: Vec<Namespace> = []
     let placed = false
@@ -292,7 +292,7 @@ fn draw_copy_across_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
                 v.text("ca_which", "To which namespace?", sub_st)
                 let rows = std.num.min(spaces.len(), SPACE_ROWS)
                 v.scroll("ca_spaces", ui.Box { w: .Fill, h: ui.Sizing.fixed(rows.to_f32() * SPACE_ROW_H) }) { mut v =>
-                    for n in spaces { draw_copy_space(n, n.id == s.across.to, mut v) }
+                    for n in spaces { draw_space_row(n, n.id == s.across.to, .SetCopySpace { id: n.id }, mut v) }
                 }
             }
             if space is .Some(n) {
@@ -333,10 +333,11 @@ priv fn copy_row_style(mut v: ui.View<Msg>, chosen: bool) -> ui.StyleId needs { 
     })
 }
 
-priv fn draw_copy_space(n: Namespace, chosen: bool, mut v: ui.View<Msg>) needs { Look } {
+/// An open namespace to choose, which sends `choice`.
+priv fn draw_space_row(n: Namespace, chosen: bool, move choice: Msg, mut v: ui.View<Msg>) needs { Look } {
     let st = copy_row_style(mut v, chosen)
     v.row("ns_${n.id}", ui.Box { w: .Fill, h: ui.Sizing.fixed(SPACE_ROW_H), gap: 8.0, align: .Center, style: st }) { mut v =>
-        v.on_click(.SetCopySpace { id: n.id })
+        v.on_click(move choice)
         v.text("name", fit_text(mut v, namespace_name(n.label, n.config), font_medium(12.5), 210.0), text_style(mut v, col_text(), font_medium(12.5)))
         v.text("host", fit_text(mut v, n.config.display_target(), font_regular(11.5), 210.0), text_style(mut v, col_text_muted(), font_regular(11.5)))
         v.spacer("sp", .Fill, .Hug)

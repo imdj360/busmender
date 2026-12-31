@@ -1,0 +1,35 @@
+namespace sb_client
+
+fn description_feed(kind: str, entries: Vec<(str, str)>) -> str {
+    let out = "<feed>"
+    for (name, inner) in entries { out.push("<entry><title>$name</title><content><${kind}Description xmlns=\"x\">$inner</${kind}Description></content></entry>") }
+    "$out</feed>"
+}
+
+test "queues and topics are described from two lists, with forwards of this namespace as names" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused") } {
+        http.ClientStubCtrl.on_get("/$$Resources/Queues", 200, description_feed("Queue", [
+            ("a", "<ForwardTo>sb://test-ns.servicebus.windows.net/b</ForwardTo>"),
+            ("b", "<LockDuration>PT30S</LockDuration><ForwardDeadLetteredMessagesTo>sb://other.servicebus.windows.net/x</ForwardDeadLetteredMessagesTo>"),
+        ]))
+        http.ClientStubCtrl.on_get("/$$Resources/Topics", 200, description_feed("Topic", [("events", "<Status>Active</Status>")]))
+        let list = live_descriptions(cloud_config(""), "")?
+        assert list.len() == 3 && http.ClientStubCtrl.requests().len() == 2
+        assert list[0].settings.contains(setting("ForwardTo", "b"))
+        assert list[1].settings.contains(setting("ForwardDeadLetteredMessagesTo", "sb://other.servicebus.windows.net/x"))
+        assert list[2].kind == .Topic && list[2].settings.contains(setting("Status", "Active"))
+    }
+}
+
+test "the subscriptions of one topic are described with their whole path, and an unknown topic is an error" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused") } {
+        http.ClientStubCtrl.on_get("/events/Subscriptions", 200, description_feed("Subscription", [("s", "<MaxDeliveryCount>3</MaxDeliveryCount>")]))
+        http.ClientStubCtrl.on_get("/gone/Subscriptions", 200, "<feed><title>Publicly Listed Services</title></feed>")
+        http.ClientStubCtrl.on_get("/$$Resources/Queues", 401, "")
+        let list = live_descriptions(cloud_config(""), "events")?
+        assert list.len() == 1 && list[0].path == "events/Subscriptions/s" && list[0].settings.contains(setting("MaxDeliveryCount", "3"))
+        assert (try live_descriptions(cloud_config(""), "gone")) is .Err(.EntityNotFound { .. })
+        assert (try live_descriptions(cloud_config(""), "")) is .Err(_)
+        assert (try live_descriptions(cloud_config(""), "a?b")) is .Err(_)
+    }
+}

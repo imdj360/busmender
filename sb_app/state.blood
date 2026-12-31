@@ -42,6 +42,8 @@ pub enum ModalKind {
     Compare
     /// The sessions of a queue or subscription.
     Sessions
+    /// What differs between two open namespaces.
+    CompareSpaces
 }
 
 /// What the send dialog does when submitted.
@@ -187,6 +189,7 @@ pub enum Msg {
     CancelAll { act: CancelAllAct }
     Template { act: TemplateAct }
     Log { act: LogAct }
+    CompareSpaces { act: CompareSpacesAct }
     Policy { act: PolicyAct }
     TryFilter { act: TryFilterAct }
     Compare { act: CompareAct }
@@ -226,6 +229,10 @@ pub struct AppState {
     moving: Move = Move {}
     trace: Trace = Trace {}
     last_trace_id: u64 = 0
+    comparing: CompareSpaces = CompareSpaces {}
+    last_compare_id: u64 = 0
+    /// Reads for a comparison without an answer, also those of earlier dialogs.
+    compares_running: u32 = 0
     /// Trace jobs without an answer, also those of earlier traces.
     traces_running: u32 = 0
     /// The message that a trace led to, until the messages of its queue are loaded.
@@ -1146,6 +1153,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .CancelAll { act } => { s.on_cancel_all(move act) }
         .Template { act } => { s.on_template(move act) }
         .Log { act } => { s.on_log(move act) }
+        .CompareSpaces { act } => { s.on_compare_spaces(move act) }
         .Policy { act } => { s.on_policy(move act) }
         .TryFilter { act } => { s.on_try_filter(move act) }
         .Compare { act } => { s.on_compare(move act) }

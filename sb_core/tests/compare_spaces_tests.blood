@@ -1,0 +1,206 @@
+namespace sb_core
+
+const FEED_NS: str = "http://schemas.microsoft.com/netservices/2010/10/servicebus/connect"
+
+fn described(kind: EntityKind, path: str, settings: Vec<(str, str)>) -> EntityDescription {
+    let list: Vec<EntitySetting> = []
+    for (name, value) in settings { list.push(EntitySetting { name: name.clone(), value: value.clone() }) }
+    EntityDescription { kind, path: path.clone(), settings: list }
+}
+
+fn plain_queue(path: str) -> EntityDescription { described(.Queue, path, [("LockDuration", "PT1M")]) }
+
+fn sql_rule(name: str, sql: str) -> SubscriptionRule { SubscriptionRule { name: name.clone(), filter: .Sql { expression: sql.clone() } } }
+
+/// What one namespace answers. A part that is missing here cannot be read.
+struct FakeSpace {
+    entities: Vec<EntityDescription>
+    subscriptions: Vec<(str, Vec<EntityDescription>)> = []
+    rules: Vec<(str, Vec<SubscriptionRule>)> = []
+}
+
+fn FakeSpace.answer(f: FakeSpace, part: ComparePart) -> CompareAnswer {
+    match part {
+        .Entities => return CompareAnswer { entities: f.entities.clone() }
+        .Subscriptions { topic } => { for (path, list) in f.subscriptions { if path == topic { return CompareAnswer { entities: list.clone() } } } }
+        .Rules { subscription } => { for (path, list) in f.rules { if path == subscription { return CompareAnswer { rules: list.clone() } } } }
+    }
+    CompareAnswer { error: "no answer" }
+}
+
+fn finish_comparing(mut run: CompareRun, left: FakeSpace, right: FakeSpace) {
+    while run.take() is .Some(read) {
+        run.answer(read, if read.side == .Left { left.answer(read.part) } else { right.answer(read.part) })
+    }
+}
+
+fn compared_spaces(left: FakeSpace, right: FakeSpace, filter: str) -> SpaceDiff {
+    let run = CompareRun.start(filter)
+    finish_comparing(mut run, left, right)
+    run.result()
+}
+
+/// `orders` with one subscription, `billing`, whose settings and filters are given.
+fn topic_space(settings: Vec<(str, str)>, rules: Vec<SubscriptionRule>) -> FakeSpace {
+    FakeSpace {
+        entities: [described(.Topic, "orders", [])]
+        subscriptions: [("orders", [described(.Subscription, "orders/Subscriptions/billing", settings)])]
+        rules: [("orders/Subscriptions/billing", rules.clone())]
+    }
+}
+
+test "namespaces with the same queues in another case are the same" {
+    let d = compared_spaces(FakeSpace { entities: [plain_queue("Orders"), plain_queue("b")] }, FakeSpace { entities: [plain_queue("b"), plain_queue("orders")] }, "")
+    assert d.is_same() && d.compared == 2
+    assert d.report("prod", "test") == "Compared prod with test\nNo differences. 2 queues, topics and subscriptions are in both."
+}
+
+test "what is only on one side is listed there, a missing topic without its subscriptions" {
+    let left = FakeSpace { entities: [plain_queue("b-old"), plain_queue("a-old"), described(.Topic, "events", [])] }
+    let right = FakeSpace { entities: [plain_queue("new")] }
+    let run = CompareRun.start("")
+    finish_comparing(mut run, left, right)
+    let d = run.result()
+    assert d.only_left.map({ e => e.path.clone() }) == ["a-old", "b-old", "events"] && d.only_right.map({ e => e.path.clone() }) == ["new"]
+    assert d.unread.is_empty() && !d.is_same() && run.answered == 2
+    assert d.report("prod", "test") == "Compared prod with test\n\nOnly in prod:\n  Queue a-old\n  Queue b-old\n  Topic events\n\nOnly in test:\n  Queue new"
+}
+
+test "a queue and a topic with one name are two things" {
+    let d = compared_spaces(FakeSpace { entities: [plain_queue("x")] }, FakeSpace { entities: [described(.Topic, "x", [])] }, "")
+    assert d.only_left.len() == 1 && d.only_right.len() == 1 && d.compared == 0
+}
+
+test "settings that differ are told with both values" {
+    let left = described(.Queue, "orders", [("LockDuration", "PT1M"), ("MaxDeliveryCount", "10"), ("Status", "Active"), ("RequiresSession", "true"), ("ForwardTo", "archive"), ("DefaultMessageTimeToLive", "P14D")])
+    let right = described(.Queue, "orders", [("LockDuration", "PT30S"), ("MaxDeliveryCount", "10"), ("Status", "Disabled"), ("RequiresSession", "false"), ("DefaultMessageTimeToLive", "P10675199DT2H48M5.4775807S")])
+    let d = compared_spaces(FakeSpace { entities: [left] }, FakeSpace { entities: [right] }, "")
+    assert d.changed.len() == 1 && d.changed[0].settings.len() == 5
+    let text = d.report("prod", "test")
+    for line in ["  Queue orders\n", "    Lock duration: 1m → 30s", "    Status: Working → Paused", "    Require sessions: yes → no", "    Forward messages to: archive → none", "    Messages expire after: 14d → never"] {
+        assert text.contains(line)
+    }
+    assert !text.contains("Max deliveries") && d.to_json().contains("\"left\": \"PT1M\"")
+}
+
+test "values that mean the same are no difference" {
+    let left = described(.Queue, "q", [("LockDuration", "PT60S"), ("AutoDeleteOnIdle", "PT24H"), ("ForwardTo", "Archive"), ("EnablePartitioning", "False"), ("RequiresDuplicateDetection", "false"), ("DuplicateDetectionHistoryTimeWindow", "PT10M")])
+    let right = described(.Queue, "q", [("LockDuration", "PT1M"), ("AutoDeleteOnIdle", "P1D"), ("ForwardTo", "archive"), ("EnablePartitioning", "false"), ("RequiresDuplicateDetection", "false"), ("DuplicateDetectionHistoryTimeWindow", "PT1M")])
+    // The window only matters while duplicates are detected.
+    assert compared_spaces(FakeSpace { entities: [left] }, FakeSpace { entities: [right] }, "").is_same()
+    // The user's own text is compared as it is.
+    let noted = described(.Queue, "q", [("UserMetadata", "Team A &amp; B")])
+    let other = described(.Queue, "q", [("UserMetadata", "team a &amp; b")])
+    let d = compared_spaces(FakeSpace { entities: [noted] }, FakeSpace { entities: [other] }, "")
+    assert d.report("l", "r").contains("User metadata: Team A & B → team a & b")
+}
+
+test "filters are paired by name, and compared by what they let through and change" {
+    let left_rules: std.Vec<SubscriptionRule> = [sql_rule("$$Default", "1=1"), sql_rule("eu", "region = 'eu'"), SubscriptionRule { name: "tag", filter: .Sql { expression: "1=1" }, action: "SET a = 1" }]
+    let right_rules: std.Vec<SubscriptionRule> = [sql_rule("EU", "region = 'us'"), sql_rule("tag", " 1=1 "), sql_rule("extra", "x = 1")]
+    let d = compared_spaces(topic_space([], left_rules), topic_space([], right_rules), "")
+    let text = d.report("prod", "test")
+    assert d.changed.len() == 1 && d.changed[0].rules.len() == 4 && d.compared == 2
+    for line in ["  Subscription orders/Subscriptions/billing\n", "    Filter $$Default: 1=1 → not there", "    Filter eu: region = 'eu' → region = 'us'", "    Filter extra: not there → x = 1", "    Changes made by filter tag: SET a = 1 → none"] {
+        assert text.contains(line)
+    }
+    assert text.contains("SQL is compared as text")
+}
+
+test "the order of the conditions of a match filter does not matter" {
+    let a = MessageProp { key: "a", value: "1" }
+    let b = MessageProp { key: "sys.Label", value: "x" }
+    let left = SubscriptionRule { name: "m", filter: .Match { conditions: [a.clone(), b.clone()] } }
+    let right = SubscriptionRule { name: "m", filter: .Match { conditions: [b, a] } }
+    assert compared_spaces(topic_space([], [left]), topic_space([], [right]), "").is_same()
+}
+
+test "a filter that cannot be read completely is not called the same" {
+    let rule = SubscriptionRule { name: "m", filter: .Match { conditions: [] }, fixed: "the value of size is not text" }
+    let d = compared_spaces(topic_space([], [rule.clone()]), topic_space([], [rule]), "")
+    assert !d.is_same() && !d.has_differences() && d.unread.len() == 1
+    assert d.report("prod", "test").contains("Could not compare:\n  the filter m of orders/Subscriptions/billing: the value of size is not text")
+}
+
+test "what one side does not answer is told, and never called missing or the same" {
+    let whole = topic_space([], [sql_rule("eu", "1=1")])
+    let no_rules = FakeSpace { entities: whole.entities.clone(), subscriptions: whole.subscriptions.clone() }
+    let d = compared_spaces(whole, no_rules, "")
+    assert !d.is_same() && !d.has_differences() && d.unread.len() == 1 && d.unread[0].side is .Some(.Right)
+    assert d.report("prod", "test").contains("the filters of orders/Subscriptions/billing in test: no answer")
+    let no_subs = FakeSpace { entities: whole.entities.clone() }
+    let e = compared_spaces(no_subs, whole, "")
+    assert e.only_right.is_empty() && e.unread.len() == 1 && e.unread[0].side is .Some(.Left) && e.compared == 1
+    assert e.report("prod", "test").contains("the subscriptions of orders in prod: no answer")
+}
+
+test "nothing is compared when one namespace cannot be listed" {
+    let run = CompareRun.start("")
+    while run.take() is .Some(read) {
+        run.answer(read, if read.side == .Left { CompareAnswer { entities: [plain_queue("a")] } } else { CompareAnswer { error: "no access" } })
+    }
+    assert run.failure("prod", "test") == "Could not list the queues and topics of test: no access"
+    assert run.take() is .None && run.result().only_left.is_empty()
+}
+
+test "the filter chooses by name, also a subscription of another topic" {
+    let left = topic_space([("LockDuration", "PT1M")], [])
+    left.entities.push(plain_queue("other"))
+    let right = topic_space([("LockDuration", "PT5M")], [])
+    let d = compared_spaces(left, right, "BILL")
+    assert d.only_left.is_empty() && d.compared == 1 && d.changed.len() == 1
+    let none = compared_spaces(left, right, "nothing")
+    assert none.compared == 0 && none.is_same() && none.report("a", "b").contains("Nothing matches")
+}
+
+test "stopping keeps what was found and tells what was not compared" {
+    let left = topic_space([], [sql_rule("eu", "1=1")])
+    left.entities.push(plain_queue("old"))
+    let right = topic_space([], [sql_rule("eu", "1=2")])
+    let run = CompareRun.start("")
+    for side in [Side.Left, Side.Right] {
+        let .Some(read) = run.take() else { assert false; return }
+        assert read.side == side
+        run.answer(read, if side == .Left { left.answer(read.part) } else { right.answer(read.part) })
+    }
+    let .Some(on_its_way) = run.take() else { assert false; return }
+    run.stop()
+    assert run.take() is .None
+    // An answer that was on its way is kept, but asks for nothing more.
+    run.answer(on_its_way, left.answer(on_its_way.part))
+    assert run.take() is .None
+    let d = run.result()
+    assert d.only_left.len() == 1 && d.skipped == 1 && !d.is_same()
+    assert d.report("prod", "test").contains("Stopped early")
+}
+
+test "stopping before both were listed compares nothing" {
+    let run = CompareRun.start("")
+    let .Some(read) = run.take() else { assert false; return }
+    run.stop()
+    run.answer(read, CompareAnswer { entities: [plain_queue("a")] })
+    assert !run.is_listed() && run.take() is .None && run.result().only_left.is_empty()
+}
+
+test "a list of Azure is read with every setting, and a cut one is refused" {
+    let entry = "<entry><title type=\"text\">orders</title><content type=\"application/xml\"><QueueDescription xmlns=\"$FEED_NS\"><LockDuration>PT30S</LockDuration><UserMetadata>a &amp; b</UserMetadata></QueueDescription></content></entry>"
+    let list = parse_descriptions("<feed>$entry${entry.replace("orders", "more")}</feed>", .Queue, "")?
+    assert list.len() == 2 && list[0].path == "orders" && list[1].path == "more"
+    assert list[0].settings.contains(EntitySetting { name: "LockDuration", value: "PT30S" })
+    let sub = entry.replace("QueueDescription", "SubscriptionDescription")
+    assert parse_descriptions("<feed>$sub</feed>", .Subscription, "events")?[0].path == "events/Subscriptions/orders"
+    assert parse_descriptions("<feed></feed>", .Queue, "")?.is_empty() && parse_descriptions("<feed />", .Queue, "")?.is_empty()
+    assert (try parse_descriptions("<feed>$entry<entry><title>lost", .Queue, "")).is_err()
+}
+
+test "the sample data is described like a namespace" {
+    provide { MemRead(MemStore.seeded()) } {
+        let all = read_for_comparison(.Entities)
+        assert all.error.is_empty() && all.entities.any({ e => e.path == "orders" && !e.settings.is_empty() })
+        assert !all.entities.any({ e => e.kind == .Subscription })
+        let subs = read_for_comparison(.Subscriptions { topic: "order-events" })
+        assert subs.entities.len() == 2
+        assert !read_for_comparison(.Rules { subscription: subs.entities[0].path.clone() }).rules.is_empty()
+        assert !read_for_comparison(.Rules { subscription: "nowhere" }).error.is_empty()
+    }
+}

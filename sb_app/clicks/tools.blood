@@ -180,4 +180,26 @@ fn copy_across(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState)
     d.click(mut s, turn, "$CARD/ca_btns/ca_go")
     d.check(!s.status_is_error && s.status_text.contains("Copied 3"), s.status_text, s)
     ask("tool-copied-across")
+    compare_namespaces(mut d, mut s, turn)
+}
+
+/// `run.py` made the second namespace differ in these ways.
+fn compare_namespaces(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {
+    say("COMPARE NAMESPACES")
+    d.press(mut s, "$QUEUE/btn_more")
+    d.press(mut s, "$MENU/btn_compare_spaces")
+    d.type_in(mut s, "$SPACES/cs_ask/cs_filter", TOOL)
+    d.click(mut s, turn, "$SPACES/cs_ask/cs_go")
+    let .Some(diff) = s.comparing.diff.clone() else {
+        d.check(false, "compares two namespaces: ${s.compare_status()}", s)
+        return
+    }
+    d.check(diff.unread.is_empty() && diff.compared == 3, "reads both: ${diff.summary()}", s)
+    let report = diff.report("first", "second")
+    for line in ["  Queue $TOOL_FILE", "  Queue $TOOL_FAILED", "    Max deliveries: 7 → 10", "    User metadata: a<b & c → none", "    Filter $$Default: 1=1 → not there", "    Filter eu: not there → region = 'eu'"] {
+        d.check(report.contains(line), "finds:${line}", s)
+    }
+    d.check(!report.contains("Lock duration") && diff.only_right.is_empty(), "and nothing that is the same", s)
+    d.press(mut s, "$SPACES/cs_btns/cs_copy")
+    d.press(mut s, "$SPACES/cs_btns/cs_close")
 }

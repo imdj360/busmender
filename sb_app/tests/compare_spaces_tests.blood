@@ -1,0 +1,160 @@
+namespace sb_app
+
+fn spaces_card() -> ui.Id { ui.Id.root().child("root").child("cs_backdrop").child("cs_card") }
+
+fn spaces(mut s: AppState, move act: CompareSpacesAct) { send_msg(mut s, .CompareSpaces { act: move act }) }
+
+/// `dev` is in use and `prod` is the only other one, which the dialog has chosen.
+fn comparing() -> AppState {
+    let s = two_namespaces()
+    s.pending_listings = []
+    spaces(mut s, .Open)
+    s
+}
+
+fn AppState.take_part(mut s: AppState) -> sb_client.CompareRequest {
+    let .Some(.ReadForComparison { request }) = s.take_live_job() else {
+        assert false
+        return sb_client.CompareRequest { id: 0, config: s.config.clone(), read: sb_core.CompareRead { side: .Left, part: .Entities } }
+    }
+    request.clone()
+}
+
+fn AppState.answer_part(mut s: AppState, request: sb_client.CompareRequest, answer: sb_core.CompareAnswer) {
+    s.apply_live_result(.ReadForComparison { request: request.clone(), answer: answer.clone() })
+}
+
+fn entity_of(kind: sb_core.EntityKind, path: str, lock: str) -> sb_core.EntityDescription {
+    sb_core.EntityDescription { kind, path: path.clone(), settings: [sb_core.EntitySetting { name: "LockDuration", value: lock.clone() }] }
+}
+
+fn AppState.answer_lists(mut s: AppState) {
+    let left = s.take_part()
+    let right = s.take_part()
+    assert left.config.shared_access_key == "dev-key" && right.config.shared_access_key == "prod-key"
+    s.answer_part(left, .{ entities: [entity_of(.Queue, "orders", "PT1M"), entity_of(.Queue, "old", "PT1M"), entity_of(.Topic, "events", "")] })
+    s.answer_part(right, .{ entities: [entity_of(.Queue, "orders", "PT30S"), entity_of(.Topic, "events", "")] })
+}
+
+test "comparing is offered only when another real namespace is open" {
+    let alone = live_state(1u16, "orders")
+    send_msg(mut alone, .OpenMenu)
+    let item = ui.Id.root().child("root").child("menu_backdrop").child("menu_card").child("btn_compare_spaces")
+    assert !shows(alone, item)
+    spaces(mut alone, .Open)
+    assert alone.modal != .CompareSpaces
+    let s = two_namespaces()
+    send_msg(mut s, .OpenMenu)
+    assert shows(s, item)
+    spaces(mut s, .Open)
+    assert s.modal == .CompareSpaces && s.comparing.chosen is .Some(id) && id == s.prod_id()
+}
+
+test "with several others, the user chooses one first" {
+    let s = two_namespaces()
+    s.connect("Endpoint=sb://third.servicebus.windows.net/;SharedAccessKeyName=k;SharedAccessKey=third-key")
+    s.pending_read = .None
+    s.pending_listings = []
+    spaces(mut s, .Open)
+    assert s.comparing.chosen is .None
+    spaces(mut s, .Start)
+    assert !s.comparing.started && s.take_live_job() is .None
+    spaces(mut s, .Choose { id: s.prod_id() })
+    spaces(mut s, .Start)
+    assert s.take_part().config.shared_access_key == "third-key" && s.take_part().config.shared_access_key == "prod-key"
+}
+
+test "both namespaces are read, and the differences are shown and can be copied" {
+    let s = comparing()
+    spaces(mut s, .Start)
+    assert s.compare_status() == "Listing the queues and topics of both namespaces…" && s.is_working() == false
+    s.answer_lists()
+    assert s.compare_status() == "Read 2 lists, 2 still to read…"
+    let a = s.take_part()
+    let b = s.take_part()
+    assert s.take_live_job() is .None && s.is_working()
+    s.answer_part(a, .{})
+    s.answer_part(b, .{})
+    assert !s.comparing.is_busy() && !s.is_working()
+    assert s.compare_status() == "1 is only on one side, 1 differs. 2 queues, topics and subscriptions are in both."
+    spaces(mut s, .Copy)
+    let .Copy { text } = s.clip else { assert false; return }
+    assert text.contains("Only in dev:\n  Queue old") && text.contains("    Lock duration: 1m → 30s")
+    assert shows(s, spaces_card().child("cs_list")) && shows(s, spaces_card().child("cs_btns").child("cs_copy"))
+}
+
+test "closing the dialog ends the comparison, and a late answer changes nothing" {
+    let s = comparing()
+    spaces(mut s, .Start)
+    let first = s.take_part()
+    send_msg(mut s, .CloseModal)
+    assert s.take_live_job() is .None
+    spaces(mut s, .Open)
+    s.answer_part(first, .{ entities: [entity_of(.Queue, "orders", "PT1M")] })
+    assert !s.comparing.started && !s.is_working()
+    spaces(mut s, .Start)
+    s.answer_lists()
+    assert s.comparing.is_busy()
+}
+
+test "stopping shows what was found, once the reads on their way have answered" {
+    let s = comparing()
+    spaces(mut s, .Start)
+    s.answer_lists()
+    let last = s.take_part()
+    spaces(mut s, .Stop)
+    assert s.take_live_job() is .None && s.compare_status() == "Stopping…"
+    s.answer_part(last, .{})
+    assert !s.comparing.is_busy()
+    let .Some(d) = s.comparing.diff else { assert false; return }
+    assert d.only_left.len() == 1 && d.skipped == 1
+
+    let early = comparing()
+    spaces(mut early, .Start)
+    spaces(mut early, .Stop)
+    assert early.comparing.diff is .None && early.compare_status() == "Stopped before both namespaces were listed. Nothing was compared."
+}
+
+test "a namespace that cannot be listed ends the comparison with the reason" {
+    let s = comparing()
+    spaces(mut s, .Start)
+    let left = s.take_part()
+    let right = s.take_part()
+    s.answer_part(right, .{ error: "no access" })
+    s.answer_part(left, .{ entities: [entity_of(.Queue, "orders", "PT1M")] })
+    assert s.compare_status() == "Could not list the queues and topics of prod: no access" && s.comparing.diff is .None
+    assert !s.comparing.is_busy() && s.take_live_job() is .None
+}
+
+test "opening another namespace ends the comparison" {
+    let s = comparing()
+    spaces(mut s, .Start)
+    send_msg(mut s, .InNamespace { id: s.prod_id(), act: .Show })
+    assert s.modal == .None && !s.comparing.started
+}
+
+test "choosing another namespace drops the result of the one before" {
+    let s = comparing()
+    spaces(mut s, .Start)
+    s.answer_lists()
+    spaces(mut s, .Choose { id: s.prod_id() })
+    assert s.comparing.started
+    spaces(mut s, .Choose { id: 99 })
+    assert !s.comparing.started
+}
+
+test "a long comparison fits in the smallest window" {
+    let s = comparing()
+    spaces(mut s, .Start)
+    let left = s.take_part()
+    let right = s.take_part()
+    let many: Vec<sb_core.EntityDescription> = []
+    for i in 0..300 { many.push(entity_of(.Queue, "queue-with-a-rather-long-name-$i", "PT1M")) }
+    s.answer_part(left, .{ entities: many })
+    s.answer_part(right, .{ entities: [entity_of(.Queue, "queue-with-a-rather-long-name-1", "PT5M")] })
+    let scene = ui.Scene.open<Msg>(16384, 960.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let .Some(card) = scene.rect_of(spaces_card()) else { assert false; return }
+    assert card.y >= 0.0 && card.bottom() <= 600.0 && card.x >= 0.0 && card.right() <= 960.0
+}

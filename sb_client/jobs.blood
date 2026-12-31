@@ -172,6 +172,13 @@ pub struct EntityChange {
     action: EntityAction
 }
 
+pub struct CompareRequest {
+    /// Tells the answers of one comparison from those of another.
+    id: u64
+    config: sb_core.ConnectionConfig
+    read: sb_core.CompareRead
+}
+
 pub enum LiveJob {
     CancelScheduled { batch: CancelBatch }
     ChangePolicy { change: PolicyChange }
@@ -194,6 +201,8 @@ pub enum LiveJob {
     Trace { request: TraceRequest, place: sb_core.TracePlace }
     /// Asks where the trace has to look.
     TracePlaces { request: TraceRequest }
+    /// Reads a list or the filters of one of two namespaces that are compared.
+    ReadForComparison { request: CompareRequest }
     /// Reads messages to try a filter of the subscription on.
     TryFilter { request: SettingsRequest }
     Write { write: LiveWrite }
@@ -218,6 +227,7 @@ pub enum LiveResult {
     Move { batch: MoveBatch, report: sb_core.MoveReport }
     Purge { batch: PurgeBatch, report: sb_core.PurgeReport }
     Read { result: ReadResult }
+    ReadForComparison { request: CompareRequest, answer: sb_core.CompareAnswer }
     ReadRules { request: SettingsRequest, rules: Vec<sb_core.SubscriptionRule>, error: str }
     ReadSettings { request: SettingsRequest, settings: Vec<sb_core.EntitySetting>, error: str }
     Trace { request: TraceRequest, place: sb_core.TracePlace, find: sb_core.TraceFind, error: str }
@@ -279,6 +289,11 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
                     let places = sb_core.trace_places(sb_core.ServiceBusRead.list_entities()?, request.config.mode == .AzureCloud)
                     .TracePlaces { request: request.clone(), places, error: "" }
                 } catch { e => .TracePlaces { request: request.clone(), places: [], error: sb_core.error_text(e) } }
+            }
+        }
+        .ReadForComparison { request } => {
+            provide { BrokerRead(request.config.clone()) } {
+                .ReadForComparison { request: request.clone(), answer: sb_core.read_for_comparison(request.read.part) }
             }
         }
         .TryFilter { request } => {

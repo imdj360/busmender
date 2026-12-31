@@ -8,6 +8,8 @@ pub service ServiceBusRead {
     fn list_entities() -> Vec<EntityInfo> fails { SbError }
     fn entity_counts(path: str) -> EntityCounts fails { SbError }
     fn entity_settings(path: str) -> Vec<EntitySetting> fails { SbError }
+    /// The queues and topics with their settings, or the subscriptions of `topic` when it is not empty.
+    fn describe(topic: str) -> Vec<EntityDescription> fails { SbError }
     /// The filters of a subscription.
     fn rules(path: str) -> Vec<SubscriptionRule> fails { SbError }
     fn peek(entity_path: str, sub_queue: SubQueue, from_seq: u64, max_count: u32) -> Vec<ServiceBusMessage> fails { SbError }
@@ -695,6 +697,9 @@ pub layer MemRead(store: MemStore): ServiceBusRead {
     }
     fn entity_settings(path: str) -> Vec<EntitySetting> fails { SbError } {
         store.entity_settings(path)?
+    }
+    fn describe(topic: str) -> Vec<EntityDescription> fails { SbError } {
+        store.describe(topic)?
     }
     fn rules(path: str) -> Vec<SubscriptionRule> fails { SbError } {
         store.rules(path)?

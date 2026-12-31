@@ -199,6 +199,9 @@ pub layer BrokerRead(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusRead need
     fn entity_settings(path: str) -> Vec<sb_core.EntitySetting> fails { sb_core.SbError } {
         live_entity_settings(cfg, path)?
     }
+    fn describe(topic: str) -> Vec<sb_core.EntityDescription> fails { sb_core.SbError } {
+        live_descriptions(cfg, topic)?
+    }
     fn rules(path: str) -> Vec<sb_core.SubscriptionRule> fails { sb_core.SbError } {
         live_rules(cfg, path)?
     }

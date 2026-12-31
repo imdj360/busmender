@@ -366,3 +366,12 @@ pub fn MemStore.entity_settings(s: MemStore, path: str) -> Vec<EntitySetting> fa
     }
     fail SbError.EntityNotFound { path: path.clone() }
 }
+
+pub fn MemStore.describe(s: MemStore, topic: str) -> Vec<EntityDescription> fails { SbError } {
+    let out: Vec<EntityDescription> = []
+    for b in s.buckets {
+        if b.entity.parent_topic != topic { continue }
+        out.push(EntityDescription { kind: b.entity.kind, path: b.entity.path.clone(), settings: s.entity_settings(b.entity.path)? })
+    }
+    out
+}

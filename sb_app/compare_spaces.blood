@@ -1,0 +1,215 @@
+namespace sb_app
+
+/// Lists and filters read at once. Counted apart from the reads, so that a comparison never holds up
+/// opening a queue.
+const MAX_COMPARES: u32 = 4
+/// Lines of a comparison that are drawn. The copied report has them all.
+const SPACE_LINES: u64 = 1000
+
+pub enum CompareSpacesAct {
+    Open
+    /// Chooses the namespace to compare the one in use with.
+    Choose { id: u64 }
+    SetFilter { text: str }
+    Start
+    Stop
+    Copy
+}
+
+/// Compares the namespace in use with another open one.
+@derive(std.Default)
+pub struct CompareSpaces {
+    /// Tells the answers of this comparison from those of an earlier one.
+    id: u64 = 0
+    chosen: Option<u64> = .None
+    filter: str = ""
+    left: sb_core.ConnectionConfig = sb_core.ConnectionConfig {}
+    left_name: str = ""
+    right: sb_core.ConnectionConfig = sb_core.ConnectionConfig {}
+    right_name: str = ""
+    started: bool = false
+    run: sb_core.CompareRun = sb_core.CompareRun {}
+    /// Reads of this comparison that have yet to answer.
+    running: u32 = 0
+    /// The result, once there is nothing left to read.
+    diff: Option<sb_core.SpaceDiff> = .None
+}
+
+pub fn CompareSpaces.is_busy(c: CompareSpaces) -> bool { c.running > 0 || c.run.left_to_read() > 0 }
+
+fn AppState.on_compare_spaces(mut s: AppState, move act: CompareSpacesAct) {
+    match move act {
+        .Open => {
+            if !s.can_copy_across() { return }
+            s.comparing = CompareSpaces {}
+            let others = s.copy_spaces(s.config)
+            if others.len() == 1 { s.comparing.chosen = .Some(others[0].id) }
+            s.modal = .CompareSpaces
+        }
+        .Choose { id } => {
+            if s.comparing.chosen is .Some(old) && old == id { return }
+            s.comparing = CompareSpaces { chosen: .Some(id), filter: s.comparing.filter.clone() }
+        }
+        .SetFilter { text } => { s.comparing.filter = text }
+        .Start => { s.start_comparing() }
+        .Stop => {
+            s.comparing.run.stop()
+            s.finish_comparing()
+        }
+        .Copy => {
+            if s.comparing.diff is .Some(d) { s.copy_text(d.report(s.comparing.left_name, s.comparing.right_name), "the comparison") }
+        }
+    }
+}
+
+priv fn AppState.compare_with(s: AppState) -> Option<Namespace> {
+    let .Some(id) = s.comparing.chosen else { return .None }
+    for n in s.copy_spaces(s.config) { if n.id == id { return .Some(n.clone()) } }
+    .None
+}
+
+priv fn AppState.start_comparing(mut s: AppState) {
+    if s.comparing.is_busy() { return }
+    let .Some(other) = s.compare_with() else { return }
+    s.last_compare_id += 1
+    s.comparing = CompareSpaces {
+        id: s.last_compare_id
+        chosen: .Some(other.id)
+        filter: s.comparing.filter.clone()
+        left: s.config.clone()
+        left_name: namespace_name(s.namespace_label, s.config)
+        right: other.config.clone()
+        right_name: namespace_name(other.label, other.config)
+        started: true
+        run: sb_core.CompareRun.start(s.comparing.filter)
+    }
+}
+
+fn AppState.take_compare_job(mut s: AppState) -> Option<sb_client.LiveJob> {
+    if s.compares_running >= MAX_COMPARES { return .None }
+    let .Some(read) = s.comparing.run.take() else { return .None }
+    s.compares_running += 1
+    s.comparing.running += 1
+    let config = if read.side == .Left { s.comparing.left.clone() } else { s.comparing.right.clone() }
+    .Some(.ReadForComparison { request: sb_client.CompareRequest { id: s.comparing.id, config, read } })
+}
+
+fn AppState.apply_comparison(mut s: AppState, request: sb_client.CompareRequest, answer: sb_core.CompareAnswer) {
+    s.compares_running -= 1
+    if s.comparing.id != request.id { return }
+    s.comparing.running -= 1
+    s.comparing.run.answer(request.read, answer)
+    s.finish_comparing()
+}
+
+priv fn AppState.finish_comparing(mut s: AppState) {
+    if s.comparing.is_busy() { return }
+    if s.comparing.run.is_listed() { s.comparing.diff = .Some(s.comparing.run.result()) }
+}
+
+/// How far the comparison is, or what came of it.
+fn AppState.compare_status(s: AppState) -> str {
+    let c = s.comparing
+    if !c.started { return "" }
+    let run = c.run
+    if run.failed is .Some(_) { return run.failure(c.left_name, c.right_name) }
+    if c.is_busy() {
+        if run.stopped { return "Stopping…" }
+        if !run.is_listed() { return "Listing the queues and topics of both namespaces…" }
+        return "Read ${run.answered} lists, ${run.left_to_read() + c.running.to_u64()} still to read…"
+    }
+    if c.diff is .Some(d) { d.summary() } else { "Stopped before both namespaces were listed. Nothing was compared." }
+}
+
+fn draw_compare_spaces_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
+    let c = s.comparing
+    let others = s.copy_spaces(s.config)
+    let other = s.compare_with()
+    let status = s.compare_status()
+    let failed = c.run.failed is .Some(_)
+    let rows = std.num.min(others.len(), SPACE_ROWS)
+    // What the title, the choice, the status and the buttons leave over.
+    let list_h = std.num.max(std.num.min(v.height() - 270.0 - rows.to_f32() * SPACE_ROW_H, 560.0), 160.0)
+
+    v.col("cs_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
+        v.key(.Enter, ui.Mods {}, .CompareSpaces { act: .Start })
+        v.col("cs_card", ui.Box { w: ui.Sizing.fixed(COMPARE_W), h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+            v.text("cs_title", "Compare Namespaces", text_style(mut v, col_text(), font_bold(15.0)))
+            v.text("cs_sub", "Shows which queues, topics, settings and filters differ. It only reads, and leaves out the messages.", sub_st)
+            if others.len() > 1 {
+                v.text("cs_which", fit_text(mut v, "Compare ${namespace_name(s.namespace_label, s.config)} with:", font_regular(12.0), COMPARE_W - 48.0), sub_st)
+                v.scroll("cs_spaces", ui.Box { w: .Fill, h: ui.Sizing.fixed(rows.to_f32() * SPACE_ROW_H) }) { mut v =>
+                    for n in others { draw_space_row(n, c.chosen is .Some(id) && id == n.id, .CompareSpaces { act: .Choose { id: n.id } }, mut v) }
+                }
+            } else if other is .Some(n) {
+                let both = "${namespace_name(s.namespace_label, s.config)}  →  ${namespace_name(n.label, n.config)}"
+                v.text("cs_both", fit_text(mut v, both, font_medium(12.5), COMPARE_W - 48.0), text_style(mut v, col_accent(), font_medium(12.5)))
+            }
+            v.row("cs_ask", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.field("cs_filter", "Only names that contain this (optional)", c.filter, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, c.filter) }, { move text => Msg.CompareSpaces { act: .SetFilter { text } } })
+                if c.is_busy() {
+                    v.button_styled("cs_stop", "Stop", btn_secondary_style(mut v), .CompareSpaces { act: .Stop })
+                } else {
+                    v.button_styled("cs_go", "Compare", btn_primary_style(mut v, other is .Some(_)), .CompareSpaces { act: .Start })
+                }
+            }
+            if !status.is_empty() { v.text_box("cs_status", status, .Fill, .Hug, text_style(mut v, if failed { col_red() } else { col_text() }, font_semibold(12.5))) }
+            if c.diff is .Some(d) && (d.has_differences() || !d.unread.is_empty() || !d.notes().is_empty()) {
+                v.scroll("cs_list", ui.Box { w: .Fill, h: ui.Sizing.fixed(list_h), gap: 2.0 }) { mut v => draw_space_diff(c, d, mut v) }
+            }
+            v.row("cs_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("cs_sp", .Fill, .Hug)
+                if c.diff is .Some(_) { v.button_styled("cs_copy", "Copy Report", btn_secondary_style(mut v), .CompareSpaces { act: .Copy }) }
+                v.button_styled("cs_close", "Close", btn_secondary_style(mut v), .CloseModal)
+            }
+        }
+    }
+}
+
+priv fn draw_space_diff(c: CompareSpaces, d: sb_core.SpaceDiff, mut v: ui.View<Msg>) needs { Look } {
+    let text_st = text_style(mut v, col_text(), font_regular(12.0))
+    let muted_st = text_style(mut v, col_text_muted(), font_regular(11.5))
+    let note_st = text_style(mut v, col_alert(), font_regular(12.0))
+    let line: u64 = 0
+    for n in d.notes() {
+        v.row_ix(line, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text_box("note", n, .Fill, .Hug, note_st) }
+        line += 1
+    }
+    if !d.unread.is_empty() { draw_heading(mut v, "cs_unread", "Could not compare") }
+    for u in d.unread {
+        if line >= SPACE_LINES { break }
+        v.row_ix(line, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text_box("unread", sb_core.message_preview(u.text(c.left_name, c.right_name), COMPARE_CHARS), .Fill, .Hug, note_st) }
+        line += 1
+    }
+    for (key, name, list) in [("cs_left", c.left_name.clone(), d.only_left.clone()), ("cs_right", c.right_name.clone(), d.only_right.clone())] {
+        if list.is_empty() || line >= SPACE_LINES { continue }
+        draw_heading(mut v, key, "Only in $name")
+        for e in list {
+            if line >= SPACE_LINES { break }
+            v.row_ix(line, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text_box("only", "${e.kind.word()} ${e.path}", .Fill, .Hug, text_st) }
+            line += 1
+        }
+    }
+    if !d.changed.is_empty() && line < SPACE_LINES { draw_heading(mut v, "cs_changed", "Different: ${c.left_name} on the left, ${c.right_name} on the right") }
+    for x in d.changed {
+        if line >= SPACE_LINES { break }
+        v.col_ix(line, ui.Box { w: .Fill, h: .Hug, gap: 1.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 6.0, bottom: 0.0 } }) { mut v =>
+            v.text_box("entity", "${x.kind.word()} ${x.path}", .Fill, .Hug, text_style(mut v, col_text(), font_semibold(12.5)))
+            for i in 0..x.settings.len() { draw_two_values(mut v, i, x.settings[i].label(), x.settings[i].values(), muted_st) }
+            for i in 0..x.rules.len() { draw_two_values(mut v, 100 + i, x.rules[i].label(), x.rules[i].values(), muted_st) }
+        }
+        line += 1 + x.settings.len() + x.rules.len()
+    }
+    if line >= SPACE_LINES { v.text("cs_capped", "This is only the first part. Copy Report has everything.", note_st) }
+}
+
+priv fn draw_two_values(mut v: ui.View<Msg>, ix: u64, label: str, values: (str, str), label_st: ui.StyleId) needs { Look } {
+    let (left, right) = values
+    v.col_ix(ix, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.text("label", label, label_st)
+        draw_sides(mut v, "values", .Some(sb_core.message_preview(left, COMPARE_CHARS)), .Some(sb_core.message_preview(right, COMPARE_CHARS)), true)
+    }
+}

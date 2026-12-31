@@ -18,6 +18,7 @@ This guide starts with a five-minute tour on sample data, so you need no Azure a
 - [Save messages to a file](#save-messages-to-a-file)
 - [Send the messages of a file](#send-the-messages-of-a-file)
 - [Copy messages to another namespace](#copy-messages-to-another-namespace)
+- [Compare two namespaces](#compare-two-namespaces)
 - [Create and change queues, topics and subscriptions](#create-and-change-queues-topics-and-subscriptions)
 - [Pause, forward and copy settings](#pause-forward-and-copy-settings)
 - [Access policies](#access-policies)
@@ -274,6 +275,23 @@ This puts copies of messages in a queue or topic of another namespace, for examp
 **The copies hold the real content, including any personal data.** Check that it may be in the other namespace.
 
 A copy keeps the body, properties, IDs, session and time to live, but not the reason it failed. When the target discards messages with an ID it has seen before, the copies get new IDs. Copying the same messages again then adds nothing. **Stop** at the bottom ends it after the current batch of up to 50 messages. The sample data cannot be copied.
+
+## Compare two namespaces
+
+Does it work in test, but not in production? A setting or filter that differs is often the reason.
+
+1. [Open both namespaces](#work-with-several-namespaces). Both can stay read-only, as comparing changes nothing.
+2. Click **···** at the top right, then **Compare Namespaces…**. This is only there while two namespaces are open.
+3. Choose the other namespace if there are several. To compare only a part, type what the names have in common.
+4. Click **Compare**. **Stop** ends it early and shows what was found until then.
+
+![Two namespaces compared: queues that only one has, a missing filter and three settings that differ](guide-spaces.png)
+
+You see which queues, topics and subscriptions only one of them has, and which settings and filters differ. Messages and their counts are left out. **Copy Report** copies everything as text.
+
+- When a whole topic is missing, its subscriptions are not listed one by one.
+- SQL filters are compared as text. Two that mean the same but are written in another way show up as different.
+- If something could not be read, for example because your account may not see it, it says so. It is never shown as missing or as the same.
 
 ## Create and change queues, topics and subscriptions
 

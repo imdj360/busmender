@@ -128,6 +128,7 @@ test "peek reads a real AMQP connection" {
 layer LimitedRead(store: sb_core.MemStore, most: u32): sb_core.ServiceBusRead {
     fn list_entities() -> Vec<sb_core.EntityInfo> fails { sb_core.SbError } { store.list_entities() }
     fn entity_counts(path: str) -> sb_core.EntityCounts fails { sb_core.SbError } { fail sb_core.SbError.EntityNotFound { path: path.clone() } }
+    fn describe(topic: str) -> Vec<sb_core.EntityDescription> fails { sb_core.SbError } { store.describe(topic)? }
     fn rules(path: str) -> Vec<sb_core.SubscriptionRule> fails { sb_core.SbError } { store.rules(path)? }
     fn entity_settings(path: str) -> Vec<sb_core.EntitySetting> fails { sb_core.SbError } { store.entity_settings(path)? }
     fn peek(entity_path: str, sub_queue: sb_core.SubQueue, from_seq: u64, max_count: u32) -> Vec<sb_core.ServiceBusMessage> fails { sb_core.SbError } {

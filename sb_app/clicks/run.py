@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 
 from azure.identity import AzureCliCredential
 from azure.servicebus import ServiceBusClient, ServiceBusMessage, ServiceBusSubQueue
-from azure.servicebus.management import ServiceBusAdministrationClient
+from azure.servicebus.management import ServiceBusAdministrationClient, SqlRuleFilter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 READ, DEAD, DEDUP, SEED = "clicks-read", "clicks-dead", "clicks-dedup", "clicks-seed"
@@ -529,10 +529,15 @@ def tools(host, program):
         return azure, click(azure, "tools", host, program)
     other = ServiceBusAdministrationClient.from_connection_string(second)
     other.create_queue(TOOL)
+    other.create_topic(TOOL_TOPIC)
+    other.create_subscription(TOOL_TOPIC, "s1")
+    other.create_rule(TOOL_TOPIC, "s1", "eu", filter=SqlRuleFilter("region = 'eu'"))
+    other.delete_rule(TOOL_TOPIC, "s1", "$Default")
     try:
         return azure, click(azure, "tools", host, program)
     finally:
         other.delete_queue(TOOL)
+        other.delete_topic(TOOL_TOPIC)
 
 
 def main():
