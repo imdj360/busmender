@@ -200,7 +200,7 @@ test "a purge ends even when dead letters keep coming" {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 620 })
         defer b.stop()
         provide { std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
-            let out = purge_all("orders", false, 1)
+            let out = purge_all("orders", .DeadLetter, PurgeLimit { count: 500, more: true }, false)
             assert out.failed && out.text == "Deleted 500 dead letters from orders."
             assert out.note.contains("Run it again")
             assert b.dlq_remaining() == 120
@@ -223,5 +223,52 @@ test "input that is too long for a message is refused" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("naïve")
         assert read_input(6)? == "naïve"
+    }
+}
+
+/// `orders` with `count` active messages and one scheduled message.
+priv fn store_waiting(count: u64) -> sb_core.MemStore {
+    let store = store_with(4, .Off)
+    for b in mut store.buckets {
+        if b.entity.path != "orders" { continue }
+        b.active.clear()
+        for i in 1..count + 1 { b.active.push(sb_core.ServiceBusMessage { sequence_number: i, message_id: "msg-$i" }) }
+        b.active.push(sb_core.ServiceBusMessage { sequence_number: count + 1, scheduled_for_utc: "2030-01-01T00:00:00Z" })
+    }
+    store
+}
+
+test "purge --active first says how many messages it would delete" {
+    provide { sb_core.MemRead(store_waiting(7)) } {
+        let out = run_command(parse_args(["purge", "orders", "--active"])?, true)?
+        assert out.text.starts_with("Would permanently delete 7 active messages from orders, oldest first.")
+        assert out.note.contains("Nothing was changed") && !out.failed
+        assert run_command(parse_args(["purge", "orders", "--active", "--json"])?, true)?.text.contains("\"wouldDelete\": 7")
+    }
+    provide { sb_core.MemRead(store_waiting(0)) } {
+        let out = run_command(parse_args(["purge", "orders", "--active"])?, true)?
+        assert out.text == "orders has no active messages to delete." && out.note == ""
+    }
+}
+
+test "purge --active deletes at most the messages that were there" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 4, active_messages: 700 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_waiting(620)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let out = change("purge orders --active --yes")?
+            assert out.text == "Deleted 620 active messages from orders." && !out.failed && out.note == ""
+            assert b.waiting() == 80 && b.dlq_remaining() == 4
+        }
+    }
+}
+
+test "purge --active refuses a queue with sessions" {
+    let store = store_waiting(3)
+    for b in mut store.buckets { if b.entity.path == "orders" { b.entity.requires_session = true } }
+    provide { sb_core.MemRead(store) } {
+        let r = try run_command(parse_args(["purge", "orders", "--active"])?, true)
+        assert r is .Err(_)
+        assert run_command(parse_args(["purge", "orders"])?, true)?.text.contains("4 dead letters")
     }
 }

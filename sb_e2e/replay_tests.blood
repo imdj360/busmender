@@ -142,7 +142,7 @@ test "a purge empties a large dead-letter queue" {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 510 })
         defer b.stop()
         let s = live_state(b.port, "orders")
-        send_msg(mut s, .PurgeDlq)
+        send_msg(mut s, .AskPurge)
         send_msg(mut s, .SetPurgeName { text: "orders" })
         send_msg(mut s, .ConfirmPurge)
         run_pending(mut s)
@@ -152,5 +152,25 @@ test "a purge empties a large dead-letter queue" {
         assert b.dlq_remaining() == 0 && b.copies() == 0
         run_pending(mut s)
         assert s.messages.is_empty()
+    }
+}
+
+test "emptying a live queue leaves the scheduled message and the dead letters" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, active_messages: 6, second_scheduled: true })
+        defer b.stop()
+        let s = live_state(b.port, "orders")
+        s.sub_queue = .Active
+        s.pending_read = .Peek
+        run_pending(mut s)
+        assert s.messages.len() == 6
+        send_msg(mut s, .AskPurge)
+        send_msg(mut s, .SetPurgeName { text: "orders" })
+        send_msg(mut s, .ConfirmPurge)
+        run_pending(mut s)
+        assert s.status_text == "Deleted 5 waiting messages from orders"
+        assert b.waiting() == 1 && b.dlq_remaining() == 3 && b.copies() == 0
+        run_pending(mut s)
+        assert s.messages.len() == 1
     }
 }

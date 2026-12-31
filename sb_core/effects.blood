@@ -27,9 +27,9 @@ pub service ServiceBusWrite {
     fn replay_dlq(entity_path: str, target_path: str, seq: u64, change: Option<MessageDraft>) fails { SbError }
     /// Replays several dead letters in the order of the queue, each confirmed before the next.
     fn replay_many(entity_path: str, target_path: str, items: Vec<ReplayItem>) -> ReplayReport fails { SbError }
-    /// Permanently deletes up to `max_count` dead letters. Fewer without a reason in the report
-    /// means that no more were available.
-    fn purge_dlq(entity_path: str, max_count: u32) -> PurgeReport fails { SbError }
+    /// Permanently deletes up to `max_count` messages, oldest first, but none that is scheduled.
+    /// Fewer without a reason in the report means that no more were available.
+    fn purge(entity_path: str, sub_queue: SubQueue, max_count: u32) -> PurgeReport fails { SbError }
 }
 
 /// Creates, changes and deletes entities. Separate from `ServiceBusWrite`, so code that may send messages
@@ -547,16 +547,26 @@ priv fn MemStore.stored(s: MemStore, entity_path: str, sub_queue: SubQueue, seq:
     fail SbError.EntityNotFound { path: entity_path.clone() }
 }
 
-pub fn MemStore.purge_dlq(mut s: MemStore, entity_path: str, max_count: u32) -> u32 fails { SbError } {
+/// Deletes the oldest messages, or all of them when `max_count` is 0. Scheduled ones stay.
+pub fn MemStore.purge(mut s: MemStore, entity_path: str, sub_queue: SubQueue, max_count: u32) -> u32 fails { SbError } {
     for b in mut s.buckets {
         if b.entity.path == entity_path {
-            let limit = if max_count == 0 { b.dlq.len() } else { max_count.to_u64() }
+            let kept: Vec<ServiceBusMessage> = []
             let removed: u32 = 0
-            while b.dlq.len() > 0 && removed.to_u64() < limit {
-                let _ = b.dlq.pop() catch { NotFound => break }
-                removed += 1
+            for m in if sub_queue.is_dlq() { b.dlq.clone() } else { b.active.clone() } {
+                if !m.scheduled_for_utc.is_empty() || (max_count > 0 && removed == max_count) {
+                    kept.push(m.clone())
+                } else {
+                    removed += 1
+                }
             }
-            b.entity.dlq_count = b.dlq.len()
+            if sub_queue.is_dlq() {
+                b.entity.dlq_count = kept.len()
+                b.dlq = kept
+            } else {
+                b.entity.active_count = kept.len()
+                b.active = kept
+            }
             return removed
         }
     }

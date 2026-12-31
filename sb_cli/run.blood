@@ -20,7 +20,8 @@ pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_co
     match call.command {
         .Help | .Saved | .Mcp { .. } | .Send { .. } | .AddFilter { .. } | .ChangeFilter { .. } => Output { text: "" }
         .Replay { entity, pick, .. } => preview_replay(plan_replay(entity, pick)?, json)
-        .Purge { entity, .. } => preview_purge(entity, json)?
+        .Purge { entity, sub_queue: .DeadLetter, .. } => preview_purge(entity, json)?
+        .Purge { entity, .. } => preview_empty(entity, json)?
         .Cancel { entity, seqs, .. } => preview_cancel(entity, seqs, json)
         .Filters { entity } => list_filters(entity, json)?
         .DeleteFilter { entity, name, .. } => preview_delete_filter(entity, name, json)?

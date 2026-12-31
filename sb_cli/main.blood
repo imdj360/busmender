@@ -11,7 +11,7 @@ const HELP: str = """
       peek [entity]        Messages, without locking them
       reasons [entity]     Dead letters, counted by reason
       replay [entity]      Put dead letters back on their queue or topic
-      purge [entity]       Permanently delete all dead letters
+      purge [entity]       Permanently delete all dead letters, or with --active the active messages
       send [entity]        Send a message, now or later
       cancel [entity]      Cancel scheduled messages
       filters [entity]     Filters of a subscription, which choose the messages it receives
@@ -41,6 +41,7 @@ const HELP: str = """
       --seq <n,n,...>      replay: the dead letters with these sequence numbers
       --reason <text>      replay: those that failed for this reason, as 'reasons' prints it
       --all                replay: all of them, up to the first 500
+      --active             purge: the active messages instead, but none that arrives later
       --seq <n,n,...>      cancel: the scheduled messages with these sequence numbers
       --yes                do it
 

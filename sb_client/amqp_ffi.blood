@@ -124,18 +124,19 @@ shareable extern service AmqpNative {
         mut err_buf: [u8],
         mut err_len: u32,
     ) -> i32 = "sb_amqp_replay_many"
-    fn purge_dlq(
+    fn purge(
         host: std.ffi.CStr,
         port: u16,
         use_tls: i32,
         sas_token: std.ffi.CStr,
         entity_path: std.ffi.CStr,
+        dead_letters: i32,
         max_count: u32,
         timeout_ms: u32,
         mut removed: u32,
         mut err_buf: [u8],
         mut err_len: u32,
-    ) -> i32 = "sb_amqp_purge_dlq"
+    ) -> i32 = "sb_amqp_purge"
 }
 
 pub fn probe_proton() -> str needs { AmqpNative } {
@@ -462,10 +463,11 @@ pub fn amqp_replay_many(
     report
 }
 
-/// Permanently deletes up to `max_count` dead letters of `entity_path`.
-pub fn amqp_purge_dlq(
+/// Permanently deletes up to `max_count` messages from `sub_queue` of `entity_path`.
+pub fn amqp_purge(
     cfg: sb_core.ConnectionConfig,
     entity_path: str,
+    sub_queue: sb_core.SubQueue,
     max_count: u32,
     sas_token: str,
     timeout_ms: u32,
@@ -478,8 +480,8 @@ pub fn amqp_purge_dlq(
         let c_host = cstr(cfg.endpoint_host)?
         let c_sas = cstr(sas_token)?
         let c_ent = cstr(entity_path)?
-        AmqpNative.purge_dlq(
-            c_host, cfg.port, use_tls, c_sas, c_ent, max_count, timeout_ms, mut removed,
+        AmqpNative.purge(
+            c_host, cfg.port, use_tls, c_sas, c_ent, if sub_queue.is_dlq() { 1 } else { 0 }, max_count, timeout_ms, mut removed,
             mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
         )
     }

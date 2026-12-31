@@ -8,6 +8,7 @@ This guide starts with a five-minute tour on sample data, so you need no Azure a
 - [Find out why messages failed](#find-out-why-messages-failed)
 - [Send failed messages again](#send-failed-messages-again)
 - [Delete failed messages](#delete-failed-messages)
+- [Empty a live queue](#empty-a-live-queue)
 - [Send and schedule messages](#send-and-schedule-messages)
 - [Save messages to a file](#save-messages-to-a-file)
 - [Create and change queues, topics and subscriptions](#create-and-change-queues-topics-and-subscriptions)
@@ -101,6 +102,18 @@ BusMender removes a failed message only after Azure has accepted the new copy.
 ## Delete failed messages
 
 Click **Delete All Failed…**, type the name of the queue, and click **Delete All**. This removes *all* failed messages of that queue, also those that are not loaded or are hidden by a search. It cannot be undone, so [save them to a file](#save-messages-to-a-file) first if you may need them.
+
+## Empty a live queue
+
+These are messages that your apps have not processed yet, so be sure that nobody needs them. This works for a subscription too.
+
+1. Open the **Waiting** tab and click a message.
+2. Click **Delete All Waiting…**. The dialog says how many messages it will delete.
+3. Type the name of the queue and click **Delete All**.
+
+BusMender deletes that many messages, the oldest first. Messages that arrive later are normally kept, but if another app is receiving at the same time, some of them can be deleted in place of the ones it took. Scheduled messages stay. It cannot be undone, so [save the messages to a file](#save-messages-to-a-file) first if you may need them.
+
+This does not work yet for queues and subscriptions that require sessions.
 
 ## Send and schedule messages
 

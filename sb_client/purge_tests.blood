@@ -1,7 +1,7 @@
 namespace sb_client
 
 fn purge(b: sb_testbroker.Broker, max: u32) -> sb_core.PurgeReport needs { AmqpNative, sb_testbroker.MockBrokerNative } fails { sb_core.SbError } {
-    let report = amqp_purge_dlq(broker_config(b), "orders", max, "", 1_000u32)?
+    let report = amqp_purge(broker_config(b), "orders", .DeadLetter, max, "", 1_000u32)?
     b.wait_idle()
     report
 }
@@ -59,7 +59,7 @@ test "a purge authorises the entity" {
         let cfg = broker_config(b)
         cfg.shared_access_key_name = "Root"
         cfg.shared_access_key = "secret"
-        let allowed = live_purge_dlq(cfg, "/orders/", 100)?
+        let allowed = live_purge(cfg, "/orders/", .DeadLetter, 100)?
         assert allowed.removed == 2 && allowed.stopped == ""
     }
 }
@@ -67,7 +67,7 @@ test "a purge authorises the entity" {
 test "a purge that cannot connect deletes nothing" {
     provide { AmqpNative } {
         let cfg = sb_core.ConnectionConfig { mode: .Emulator, endpoint_host: "127.0.0.1", port: 1u16, use_tls: false }
-        let r = amqp_purge_dlq(cfg, "orders", 100, "", 1_000u32)?
+        let r = amqp_purge(cfg, "orders", .DeadLetter, 100, "", 1_000u32)?
         assert r.removed == 0 && r.stopped != ""
     }
 }
@@ -78,7 +78,7 @@ test "a purge does not linger once the queue is empty" {
             let b = sb_testbroker.Broker.start(.{ dlq_messages: count })
             defer b.stop()
             let started = std.perf.now_ns()
-            let r = amqp_purge_dlq(broker_config(b), "orders", 100, "", 10_000u32)?
+            let r = amqp_purge(broker_config(b), "orders", .DeadLetter, 100, "", 10_000u32)?
             assert std.perf.now_ns() - started < 1_000_000_000
             assert r.removed == count.to_u64() && r.stopped == ""
         }
@@ -89,7 +89,7 @@ test "a purge waits for messages that are slow to come" {
     provide { AmqpNative, sb_testbroker.MockBrokerNative } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 250, pausing: true })
         defer b.stop()
-        let r = amqp_purge_dlq(broker_config(b), "orders", 1000, "", 4_000u32)?
+        let r = amqp_purge(broker_config(b), "orders", .DeadLetter, 1000, "", 4_000u32)?
         assert r.removed == 250 && r.stopped == ""
         assert b.dlq_remaining() == 0
     }
@@ -99,7 +99,31 @@ test "a purge does not take a busy answer for an empty queue" {
     provide { AmqpNative, sb_testbroker.MockBrokerNative } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 250, pausing: true, busy_peeks: 9 })
         defer b.stop()
-        let r = amqp_purge_dlq(broker_config(b), "orders", 1000, "", 4_000u32)?
+        let r = amqp_purge(broker_config(b), "orders", .DeadLetter, 1000, "", 4_000u32)?
         assert r.removed == 250 && r.stopped == ""
+    }
+}
+
+test "a purge of the waiting messages stops at its limit and spares the dead letters" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 4, active_messages: 300 })
+        defer b.stop()
+        let r = amqp_purge(broker_config(b), "orders", .Active, 120, "", 1_000u32)?
+        b.wait_idle()
+        assert r.removed == 120 && r.stopped == ""
+        assert b.waiting() == 180
+        assert b.dlq_remaining() == 4
+        assert amqp_peek(broker_config(b), "orders", .Active, 0, 1, "", 1_000u32)?[0].sequence_number == 121
+    }
+}
+
+test "a purge of the waiting messages leaves a scheduled one" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 5, second_scheduled: true })
+        defer b.stop()
+        let r = amqp_purge(broker_config(b), "orders", .Active, 100, "", 1_000u32)?
+        b.wait_idle()
+        assert r.removed == 4 && r.stopped == ""
+        assert b.waiting() == 1
     }
 }

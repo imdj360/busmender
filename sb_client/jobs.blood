@@ -59,11 +59,12 @@ pub struct ReadResult {
     error: str = ""
 }
 
-/// Deletes up to `max` dead letters of `entity`.
+/// Deletes up to `max` messages from `sub_queue` of `entity`.
 @derive(Eq)
 pub struct PurgeBatch {
     config: sb_core.ConnectionConfig
     entity: str
+    sub_queue: sb_core.SubQueue
     max: u32
 }
 
@@ -147,7 +148,7 @@ pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client,
         }
         .Purge { batch } => {
             provide { BrokerWrite(batch.config.clone()) } {
-                let report = sb_core.ServiceBusWrite.purge_dlq(batch.entity, batch.max) catch {
+                let report = sb_core.ServiceBusWrite.purge(batch.entity, batch.sub_queue, batch.max) catch {
                     e => sb_core.PurgeReport { stopped: sb_core.error_text(e) }
                 }
                 .Purge { batch: batch.clone(), report }

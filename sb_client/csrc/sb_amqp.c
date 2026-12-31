@@ -2166,6 +2166,7 @@ enum { SB_PURGE_CREDIT = 100, SB_PURGE_CHECK_MS = 200 };
 
 typedef struct {
     pn_link_t *rx;
+    bool dead_letters;
     uint32_t max;
     uint32_t granted;  // Messages the broker may send in all. Never above `max`, so none is locked in vain.
     uint32_t accepted;
@@ -2228,7 +2229,7 @@ static bool sb_purge_is_empty(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *e
     uint32_t left = 0;
     p->checked = true;
     ctx->deadline_ms = now_ms() + p->item_ms / 4;
-    bool answered = sb_peek_messages(ctx, ssn, entity_path, true, 1, 1, 0, sb_count_message, &left) == 0;
+    bool answered = sb_peek_messages(ctx, ssn, entity_path, p->dead_letters, 1, 1, 0, sb_count_message, &left) == 0;
     if (!answered && (!ctx->failed || now_ms() >= ctx->deadline_ms)) {
         ctx->failed = false;
         ctx->err[0] = '\0';
@@ -2255,13 +2256,13 @@ static bool sb_purge_step(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entit
     return true;
 }
 
-int32_t sb_amqp_purge_dlq(
-    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path,
+int32_t sb_amqp_purge(
+    const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path, int32_t dead_letters,
     uint32_t max_count, uint32_t timeout_ms, uint32_t *removed,
     uint8_t *err_buf, size_t err_cap, uint32_t *err_len
 ) {
     if (!host || !entity_path || max_count == 0 || !removed || !err_buf || !err_len) {
-        return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_purge_dlq");
+        return write_err(err_buf, err_cap, err_len, "invalid arguments to sb_amqp_purge");
     }
     *removed = 0;
     sb_amqp_ctx ctx;
@@ -2277,12 +2278,12 @@ int32_t sb_amqp_purge_dlq(
         return rc;
     }
 
-    sb_purge p = { .max = max_count, .item_ms = timeout_ms > 0 ? timeout_ms : 10000 };
+    sb_purge p = { .dead_letters = dead_letters != 0, .max = max_count, .item_ms = timeout_ms > 0 ? timeout_ms : 10000 };
     p.granted = max_count < SB_PURGE_CREDIT ? max_count : SB_PURGE_CREDIT;
-    char dlq_addr[512];
-    snprintf(dlq_addr, sizeof(dlq_addr), "%s/$DeadLetterQueue", entity_path);
+    char address[512];
+    snprintf(address, sizeof(address), "%s%s", entity_path, dead_letters ? "/$DeadLetterQueue" : "");
     p.rx = pn_receiver(ssn, "purge-rx");
-    pn_terminus_set_address(pn_link_source(p.rx), dlq_addr);
+    pn_terminus_set_address(pn_link_source(p.rx), address);
     // With settle-mode "second" the broker confirms each deletion.
     pn_link_set_rcv_settle_mode(p.rx, PN_RCV_SECOND);
     pn_link_flow(p.rx, (int)p.granted);

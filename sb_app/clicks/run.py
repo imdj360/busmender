@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from azure.identity import AzureCliCredential
 from azure.servicebus import ServiceBusClient, ServiceBusMessage, ServiceBusSubQueue
@@ -257,6 +257,18 @@ class Checks:
     def purged(self):
         got = len(self.a.waiting(NEW)), len(self.a.dead(NEW))
         self.a.check(got == (1, 0), "the failed messages are gone and the waiting one is not", got)
+
+    def fill_new(self):
+        self.a.send(self.a.client.get_queue_sender(NEW), [message(f"w{n}", n) for n in range(600)])
+        with self.a.client.get_queue_sender(NEW) as sender:
+            sender.schedule_messages(message("later", 0), datetime.now(timezone.utc) + timedelta(hours=3))
+
+    def one_more(self):
+        self.a.send(self.a.client.get_queue_sender(NEW), [message("after", 1)])
+
+    def emptied(self):
+        got = ids(self.a.waiting(NEW))
+        self.a.check(got == ["after", "later"], "the 601 are gone; the scheduled one and the one that came after the question are not", got)
 
 
 def seconds(d):

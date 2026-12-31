@@ -106,7 +106,7 @@ test "Cmd+R refreshes" {
 
 test "a click on a greyed button says how to turn Read-Only off" {
     let s = demo_window()
-    for msg in [Msg.OpenSendModal, .OpenEditResend, .ReplaySelected, .PurgeDlq, .NewEntity] {
+    for msg in [Msg.OpenSendModal, .OpenEditResend, .ReplaySelected, .AskPurge, .NewEntity] {
         s.status_text = ""
         send_msg(mut s, msg.clone())
         assert s.modal == .None

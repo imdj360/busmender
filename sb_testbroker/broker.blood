@@ -117,6 +117,11 @@ pub fn Broker.scheduled(b: Broker) -> u32 needs { MockBrokerNative } {
     MockBrokerNative.stat(b.handle, 6)
 }
 
+/// Active messages still stored, scheduled ones included.
+pub fn Broker.waiting(b: Broker) -> u32 needs { MockBrokerNative } {
+    MockBrokerNative.stat(b.handle, 7)
+}
+
 /// `key=value` lines describing the last message the client sent.
 pub fn Broker.copied_message(b: Broker) -> str needs { MockBrokerNative } {
     let buf: Vec<u8> = Vec.filled(8192, 0u8)

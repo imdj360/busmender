@@ -492,6 +492,17 @@ fn send_and_purge(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppSta
     d.click(mut s, turn, "$dialog/prg_btns/prg_go")
     d.check(!s.status_is_error, "deletes all failed messages: ${s.status_text}", s)
     ask("purged")
+
+    ask("fill-new")
+    d.click(mut s, turn, "$BAR/btn_refresh")
+    d.click(mut s, turn, "$PANE/subq_tabs/tab_active")
+    d.press(mut s, "$INSPECTOR/insp_actions/btn_purge")
+    d.check(s.modal == .Purge && s.purge.limit == .Some(601), "says how many waiting messages it would delete: ${s.purge.question()}", s)
+    ask("one-more")
+    d.type_in(mut s, "$dialog/prg_name", NEW)
+    d.click(mut s, turn, "$dialog/prg_btns/prg_go")
+    d.check(!s.status_is_error && s.status_text == "Deleted 601 waiting messages from $NEW", "deletes them: ${s.status_text}", s)
+    ask("emptied")
 }
 
 fn delete(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()) needs { std.sys.Stdio, std.sys.Clock } {

@@ -7,7 +7,7 @@ fn purge_state() -> AppState {
 }
 
 fn AppState.confirm_purge(mut s: AppState, typed: str) {
-    send_msg(mut s, .PurgeDlq)
+    send_msg(mut s, .AskPurge)
     assert s.modal == .Purge
     send_msg(mut s, .SetPurgeName { text: typed.clone() })
     send_msg(mut s, .ConfirmPurge)
@@ -16,7 +16,7 @@ fn AppState.confirm_purge(mut s: AppState, typed: str) {
 fn AppState.take_batch(mut s: AppState) -> sb_client.PurgeBatch {
     if s.take_live_job() is .Some(.Purge { batch }) { return batch.clone() }
     assert false
-    sb_client.PurgeBatch { config: s.config.clone(), entity: "", max: 0 }
+    sb_client.PurgeBatch { config: s.config.clone(), entity: "", sub_queue: .DeadLetter, max: 0 }
 }
 
 fn AppState.finish_purge(mut s: AppState, batch: sb_client.PurgeBatch, removed: u32, stopped: str) {
@@ -40,16 +40,16 @@ test "a purge starts only once the name is typed" {
 
 test "a typed name does not carry over to the next purge" {
     let s = purge_state()
-    send_msg(mut s, .PurgeDlq)
+    send_msg(mut s, .AskPurge)
     send_msg(mut s, .SetPurgeName { text: "orders" })
     send_msg(mut s, .CloseModal)
-    send_msg(mut s, .PurgeDlq)
+    send_msg(mut s, .AskPurge)
     assert !s.purge.is_confirmed()
 }
 
 test "a purge deletes from the entity in the dialog" {
     let s = purge_state()
-    send_msg(mut s, .PurgeDlq)
+    send_msg(mut s, .AskPurge)
     s.selected_entity = "payments"
     send_msg(mut s, .SetPurgeName { text: "orders" })
     send_msg(mut s, .ConfirmPurge)
@@ -59,10 +59,10 @@ test "a purge deletes from the entity in the dialog" {
 test "read-only mode blocks a purge" {
     let s = purge_state()
     s.read_only = true
-    send_msg(mut s, .PurgeDlq)
+    send_msg(mut s, .AskPurge)
     assert s.modal == .None && s.status_is_error
     s.read_only = false
-    send_msg(mut s, .PurgeDlq)
+    send_msg(mut s, .AskPurge)
     send_msg(mut s, .SetPurgeName { text: "orders" })
     s.read_only = true
     send_msg(mut s, .ConfirmPurge)
@@ -70,16 +70,75 @@ test "read-only mode blocks a purge" {
     assert s.take_live_job() is .None
 }
 
-test "a topic and a list of active messages cannot be purged" {
+test "a topic cannot be purged" {
     let s = purge_state()
     s.entities.push(sb_core.EntityInfo { kind: .Topic, name: "events", path: "events" })
     s.selected_entity = "events"
-    send_msg(mut s, .PurgeDlq)
+    send_msg(mut s, .AskPurge)
     assert s.modal == .None && s.status_is_error
-    let active = purge_state()
-    active.sub_queue = .Active
-    send_msg(mut active, .PurgeDlq)
-    assert active.modal == .None
+}
+
+fn waiting_state(count: u64) -> AppState {
+    let s = live_state(1u16, "orders")
+    s.sub_queue = .Active
+    for e in mut s.entities { if e.path == "orders" { e.active_count = count } }
+    s
+}
+
+test "emptying a live queue deletes no more messages than the dialog said" {
+    let s = waiting_state(620)
+    s.confirm_purge("orders")
+    let first = s.take_batch()
+    assert first.sub_queue == .Active && first.max == 500
+    s.finish_purge(first, 500, "")
+    let second = s.take_batch()
+    assert second.max == 120
+    s.finish_purge(second, 120, "")
+    assert !s.purge.running && s.pending_purge is .None
+    assert s.status_text == "Deleted 620 waiting messages from orders" && !s.status_is_error
+}
+
+test "emptying a live queue ends early when something else took the messages" {
+    let s = waiting_state(620)
+    s.confirm_purge("orders")
+    let batch = s.take_batch()
+    s.finish_purge(batch, 1, "")
+    assert !s.purge.running
+    assert s.status_text == "Deleted 1 waiting message from orders"
+}
+
+test "an outdated count does not keep messages that are shown" {
+    let s = waiting_state(1)
+    s.messages = [
+        sb_core.ServiceBusMessage { sequence_number: 1 }
+        sb_core.ServiceBusMessage { sequence_number: 2 }
+        sb_core.ServiceBusMessage { sequence_number: 3, scheduled_for_utc: "2030-01-01T00:00:00Z" }
+    ]
+    send_msg(mut s, .AskPurge)
+    assert s.purge.limit == .Some(2)
+}
+
+test "a live queue that is empty or has sessions is not emptied" {
+    let s = waiting_state(0)
+    s.messages = []
+    send_msg(mut s, .AskPurge)
+    assert s.modal == .None && s.status_text == "orders has no waiting messages to delete"
+    let sessions = waiting_state(5)
+    for e in mut sessions.entities { if e.path == "orders" { e.requires_session = true } }
+    send_msg(mut sessions, .AskPurge)
+    assert sessions.modal == .None && sessions.status_is_error && sessions.status_text.contains("sessions")
+    sessions.sub_queue = .DeadLetter
+    send_msg(mut sessions, .AskPurge)
+    assert sessions.modal == .Purge
+}
+
+test "switching tabs behind the dialog does not change what is deleted" {
+    let s = waiting_state(5)
+    send_msg(mut s, .AskPurge)
+    s.sub_queue = .DeadLetter
+    send_msg(mut s, .SetPurgeName { text: "orders" })
+    send_msg(mut s, .ConfirmPurge)
+    assert s.take_batch().sub_queue == .Active
 }
 
 test "a purge goes on until nothing is left" {
@@ -101,7 +160,7 @@ test "a purge goes on until nothing is left" {
 test "nothing else is sent while a purge runs" {
     let s = purge_state()
     s.confirm_purge("orders")
-    send_msg(mut s, .PurgeDlq)
+    send_msg(mut s, .AskPurge)
     assert s.modal == .None && s.status_text.contains("not finished")
     let _ = s.take_batch()
     s.selected_seq = 1
@@ -157,4 +216,12 @@ test "demo mode asks as well" {
     assert s.status_text == "Deleted 3 dead letters from orders"
     s.confirm_purge("orders")
     assert s.status_text == "orders has no dead letters to delete"
+}
+
+test "demo mode empties a live queue but keeps what is scheduled" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), false, "test")
+    send_msg(mut s, .SelectSubQueue { sq: .Active })
+    s.confirm_purge("orders")
+    assert s.status_text == "Deleted 3 waiting messages from orders"
+    assert s.messages.len() == 1 && !s.messages[0].scheduled_for_utc.is_empty()
 }

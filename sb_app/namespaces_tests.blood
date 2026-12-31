@@ -229,7 +229,7 @@ test "a purge goes on in its own namespace after switching to another" {
     s.read_only = false
     s.selected_entity = "orders"
     s.sub_queue = .DeadLetter
-    send_msg(mut s, .PurgeDlq)
+    send_msg(mut s, .AskPurge)
     send_msg(mut s, .SetPurgeName { text: "orders" })
     send_msg(mut s, .ConfirmPurge)
     let batch = s.take_batch()

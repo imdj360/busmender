@@ -454,10 +454,11 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>) {
                 v.button_styled("btn_replay", replay_label, btn_primary_style(mut v, unlocked), .ReplaySelected)
                 v.button_styled("btn_edit_resend", "Edit & Resend", edit_st, .OpenEditResend)
                 v.spacer("ia_sp", .Fill, .Hug)
-                v.button_styled("btn_purge", "Delete All Failed…", btn_danger_style(mut v, unlocked), .PurgeDlq)
+                v.button_styled("btn_purge", "Delete All Failed…", btn_danger_style(mut v, unlocked), .AskPurge)
             } else {
                 v.button_styled("btn_clone_send", "Edit & Resend", btn_primary_style(mut v, unlocked), .OpenEditResend)
                 v.spacer("ia_sp2", .Fill, .Hug)
+                v.button_styled("btn_purge", "Delete All Waiting…", btn_danger_style(mut v, unlocked), .AskPurge)
             }
         }
         if s.read_only { v.text("ro_hint", READ_ONLY_NOTE, text_style(mut v, col_text_muted(), font_regular(11.5))) }
@@ -774,10 +775,10 @@ priv fn draw_purge_modal(s: AppState, mut v: ui.View<Msg>) {
     v.col("prg_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
         close_on_escape(mut v)
         v.col("prg_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
-            v.text("prg_title", "Permanently delete all dead letters of ${s.purge.entity}?", title_st)
+            v.text("prg_title", s.purge.question(), title_st)
             draw_where(s, mut v)
             v.col("prg_warn", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warning_box_style(mut v) }) { mut v =>
-                v.text("prg_warn_all", "This includes messages that are not loaded or are hidden by the filter, and any that arrive meanwhile.", warn_st)
+                v.text("prg_warn_all", s.purge.warning(), warn_st)
                 v.text("prg_warn_undo", "It cannot be undone. Export the messages first if you may need them.", warn_st)
             }
             v.text("prg_ask", "Type ${s.purge.entity} to confirm:", sub_st)

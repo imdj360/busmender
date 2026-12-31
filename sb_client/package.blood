@@ -18,7 +18,7 @@ Package {
             "sb_amqp_resend",
             "sb_amqp_replay_dlq",
             "sb_amqp_replay_many",
-            "sb_amqp_purge_dlq",
+            "sb_amqp_purge",
             "sb_amqp_probe",
         ]
         common: Link {

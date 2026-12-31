@@ -32,7 +32,7 @@ pub enum Command {
     /// Without `confirmed`, only tells what it would do.
     Replay { entity: str, pick: Pick, confirmed: bool }
     /// Without `confirmed`, only tells what it would do.
-    Purge { entity: str, confirmed: bool }
+    Purge { entity: str, sub_queue: sb_core.SubQueue, confirmed: bool }
     /// A `body` of `-` stands for standard input.
     /// `at` is when to deliver it, as the user wrote it.
     Send { entity: str, draft: sb_core.MessageDraft, at: Option<str> }
@@ -67,7 +67,7 @@ pub struct UsageError {
 }
 
 const MAX_MESSAGES: u64 = 5000
-const FLAGS: [str; 8] = ["--help", "--json", "--demo", "--emulator", "--dlq", "--all", "--yes", "--allow-changes"]
+const FLAGS: [str; 9] = ["--help", "--json", "--demo", "--emulator", "--dlq", "--active", "--all", "--yes", "--allow-changes"]
 
 /// Whether running `c` changes entities or filters.
 pub fn Command.manages(c: Command) -> bool {
@@ -97,6 +97,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let max: Option<u64> = .None
     let filter = ""
     let picks: Vec<Pick> = []
+    let purge_active = false
     let confirmed = false
     let allow_changes = false
     let draft = sb_core.MessageDraft {}
@@ -140,6 +141,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
                 sources += 1
             }
             "--dlq" => { sub_queue = .DeadLetter }
+            "--active" => { purge_active = true }
             "--from" => {
                 let value = value_of(args, a, inline, mut i)?
                 from_seq = std.num.parse_u64(value) catch {
@@ -219,8 +221,8 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
         }
         "purge" => {
             max_words = 2
-            options.push("--yes")
-            Command.Purge { entity, confirmed }
+            for o in ["--active", "--yes"] { options.push(o.clone()) }
+            Command.Purge { entity, sub_queue: if purge_active { .Active } else { .DeadLetter }, confirmed }
         }
         "send" => {
             max_words = 2
@@ -328,7 +330,7 @@ pub fn with_entity(command: Command, fallback: str) -> Command fails { UsageErro
             .Peek { entity: entity_or(entity, fallback)?, sub_queue, from_seq, max, filter: filter.clone() }
         }
         .Replay { entity, pick, confirmed } => .Replay { entity: entity_or(entity, fallback)?, pick: pick.clone(), confirmed }
-        .Purge { entity, confirmed } => .Purge { entity: entity_or(entity, fallback)?, confirmed }
+        .Purge { entity, sub_queue, confirmed } => .Purge { entity: entity_or(entity, fallback)?, sub_queue, confirmed }
         .Send { entity, draft, at } => .Send { entity: entity_or(entity, fallback)?, draft: draft.clone(), at: at.clone() }
         .Cancel { entity, seqs, confirmed } => .Cancel { entity: entity_or(entity, fallback)?, seqs: seqs.clone(), confirmed }
         .Filters { entity } => .Filters { entity: entity_or(entity, fallback)? }

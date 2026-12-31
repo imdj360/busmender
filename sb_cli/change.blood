@@ -2,7 +2,7 @@ namespace sb_cli
 
 /// Dead letters replayed over one connection.
 const REPLAY_BATCH: u64 = 20
-/// Dead letters deleted over one connection.
+/// Messages deleted over one connection.
 const PURGE_BATCH: u32 = 500
 /// Ends a purge of a queue whose consumer keeps adding dead letters.
 const PURGE_MAX_BATCHES: u64 = 1000
@@ -57,7 +57,7 @@ fn preview_replay(p: ReplayPlan, json: bool) -> Output {
     let note = if p.items.is_empty() { "" } else { ASK_CONFIRMATION.clone() }
     if json { return Output { text: result_json("wouldReplay", p.items.len(), p.missing, [], p.more, ""), note } }
     if p.items.is_empty() { return Output { text: no_match(p) } }
-    let text = "Would replay ${count_of(p.items.len())} from ${printable(p.source)} to ${printable(p.target)}."
+    let text = "Would replay ${count_of(p.items.len(), .DeadLetter)} from ${printable(p.source)} to ${printable(p.target)}."
     if p.new_ids { text = "$text\nEvery copy would get a new message ID, as ${printable(p.target)} may discard repeated ones." }
     if p.source != p.target { text = "$text\nEvery subscription of ${printable(p.target)} would receive the copies." }
     if !p.missing.is_empty() { text = "$text\n${missing_text(p)}" }
@@ -71,8 +71,42 @@ fn preview_purge(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRe
     let note = if found == 0 { "" } else { ASK_CONFIRMATION.clone() }
     if json { return Output { text: result_json("wouldDelete", found, [], [], more, ""), note } }
     if found == 0 { return Output { text: "${printable(entity)} has no dead letters to delete." } }
-    let how_many = if more { "at least $found dead letters" } else { count_of(found) }
+    let how_many = if more { "at least $found dead letters" } else { count_of(found, .DeadLetter) }
     Output { text: "Would permanently delete $how_many from ${printable(entity)}. This cannot be undone.", note }
+}
+
+/// How many messages a purge may delete.
+@derive(Copy)
+struct PurgeLimit {
+    count: u64
+    /// Whether others may be left after that.
+    more: bool
+}
+
+/// Counts the active messages of `entity`. Scheduled ones do not count, as they are not deleted.
+fn count_waiting(entity: str) -> PurgeLimit needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    if (try sb_core.ServiceBusRead.entity_settings(entity)) is .Ok(settings) {
+        for set in settings {
+            if set.name == "RequiresSession" && std.text.eq_ignore_ascii_case(set.value, "true") {
+                fail sb_core.SbError.Unsupported { detail: "$entity has sessions, and emptying those is not possible yet" }
+            }
+        }
+    }
+    if (try sb_core.ServiceBusRead.entity_counts(entity)) is .Ok(c) { return PurgeLimit { count: c.active, more: false } }
+    let msgs = peek_up_to(entity, .Active, 0, REPLAY_REACH)?
+    let count: u64 = 0
+    for m in msgs { if m.scheduled_for_utc.is_empty() { count += 1 } }
+    PurgeLimit { count, more: msgs.len() == REPLAY_REACH.to_u64() }
+}
+
+fn preview_empty(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let w = count_waiting(entity)?
+    let note = if w.count == 0 { "" } else { ASK_CONFIRMATION.clone() }
+    if json { return Output { text: result_json("wouldDelete", w.count, [], [], w.more, ""), note } }
+    if w.count == 0 { return Output { text: "${printable(entity)} has no active messages to delete." } }
+    let text = "Would permanently delete ${count_of(w.count, .Active)} from ${printable(entity)}, oldest first. Scheduled messages stay. This cannot be undone."
+    if w.more { text = "$text\nThere may be more; only the first $REPLAY_REACH messages were counted." }
+    Output { text, note }
 }
 
 /// Cannot look the messages up, as a topic does not show them.
@@ -129,7 +163,10 @@ pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
             Output { text: if call.json { result_json("sent", 1, [], [], false, "") } else { "Sent 1 message to ${printable(entity)}." } }
         }
         .Replay { entity, pick, confirmed: true } => replay_all(plan_replay(entity, pick)?, call.json)
-        .Purge { entity, confirmed: true } => purge_all(entity, call.json, PURGE_MAX_BATCHES)
+        .Purge { entity, sub_queue: .DeadLetter, confirmed: true } => {
+            purge_all(entity, .DeadLetter, PurgeLimit { count: PURGE_MAX_BATCHES * PURGE_BATCH.to_u64(), more: true }, call.json)
+        }
+        .Purge { entity, confirmed: true, .. } => purge_all(entity, .Active, count_waiting(entity)?, call.json)
         _ => Output { text: "" }
     }
 }
@@ -174,18 +211,20 @@ priv fn replay_all(p: ReplayPlan, json: bool) -> Output needs { sb_core.ServiceB
     if !skipped.is_empty() { notes.push("Skipped ${numbers(skipped)}: ${printable(refusal)}") }
     if !stopped.is_empty() { notes.push("Stopped early: ${printable(stopped)}") }
     if p.more && !failed { notes.push("Only the first $REPLAY_REACH dead letters were looked at. Run it again for the rest.") }
-    Output { text: "Replayed $replayed of ${count_of(wanted)} to ${printable(p.target)}.", note: lines(notes), failed }
+    Output { text: "Replayed $replayed of ${count_of(wanted, .DeadLetter)} to ${printable(p.target)}.", note: lines(notes), failed }
 }
 
-fn purge_all(entity: str, json: bool, max_batches: u64) -> Output needs { sb_core.ServiceBusWrite } {
+fn purge_all(entity: str, sub_queue: sb_core.SubQueue, limit: PurgeLimit, json: bool) -> Output needs { sb_core.ServiceBusWrite } {
     let removed: u64 = 0
-    let stopped = "there may be more. Run it again for the rest"
-    for _ in 0..max_batches {
-        let r = sb_core.ServiceBusWrite.purge_dlq(entity, PURGE_BATCH) catch {
+    let stopped = if limit.more { "there may be more. Run it again for the rest" } else { "" }
+    while removed < limit.count {
+        let left = limit.count - removed
+        let batch = if left < PURGE_BATCH.to_u64() { left.to_u32() } else { PURGE_BATCH }
+        let r = sb_core.ServiceBusWrite.purge(entity, sub_queue, batch) catch {
             e => sb_core.PurgeReport { stopped: sb_core.error_text(e) }
         }
         removed += r.removed.to_u64()
-        if !r.stopped.is_empty() || r.removed < PURGE_BATCH {
+        if !r.stopped.is_empty() || r.removed < batch {
             stopped = r.stopped.clone()
             break
         }
@@ -193,7 +232,7 @@ fn purge_all(entity: str, json: bool, max_batches: u64) -> Output needs { sb_cor
     let failed = !stopped.is_empty()
     if json { return Output { text: result_json("deleted", removed, [], [], failed, stopped), failed } }
     Output {
-        text: "Deleted ${count_of(removed)} from ${printable(entity)}."
+        text: "Deleted ${count_of(removed, sub_queue)} from ${printable(entity)}."
         note: if failed { "Stopped early: ${printable(stopped)}" } else { "" }
         failed
     }
@@ -211,7 +250,10 @@ priv fn no_match(p: ReplayPlan) -> str {
 
 priv fn missing_text(p: ReplayPlan) -> str { "Not among the first $REPLAY_REACH dead letters: ${numbers(p.missing)}" }
 
-priv fn count_of(n: u64) -> str { if n == 1 { "1 dead letter" } else { "$n dead letters" } }
+priv fn count_of(n: u64, sub_queue: sb_core.SubQueue) -> str {
+    let one = if sub_queue.is_dlq() { "dead letter" } else { "active message" }
+    if n == 1 { "1 $one" } else { "$n ${one}s" }
+}
 
 priv fn numbers(list: Vec<u64>) -> str {
     let out = ""

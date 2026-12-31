@@ -80,6 +80,7 @@ It can also replay, purge, send, manage filters and delete entities. Whatever re
 ./target/busmender replay orders --reason BadJson          # says how many, and changes nothing
 ./target/busmender replay orders --reason BadJson --yes    # or --seq 12,15, or --all
 ./target/busmender purge orders --yes                      # permanently deletes every dead letter
+./target/busmender purge orders --active --yes             # permanently deletes the messages that are waiting
 echo '{"id": 1}' | ./target/busmender send orders --body -
 ./target/busmender send orders --body hi --property tenant=acme --property amount:number=500
 
@@ -124,6 +125,7 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 - **Replay** a dead letter, edited or unchanged. The original is removed only after the broker has accepted the copy.
 - **Replay a group**: all loaded dead letters with the same reason, in batches of 20. You can stop between batches. Refused messages are skipped and listed, and the replay stops if it is unclear whether a copy arrived.
 - **Purge** a dead-letter queue. You type its name to confirm, and it cannot be undone. Messages are deleted in batches of 500 and counted once the broker confirms them, and you can stop between batches.
+- **Empty a live queue or subscription.** The dialog says how many messages are waiting, and no more than that are deleted, oldest first, so those that arrive later are normally kept. If another app receives at the same time, some of them can be deleted in place of the ones it took. Scheduled messages stay.
 - **Create and edit** queues, topics and subscriptions: lock duration, expiry, maximum deliveries, sessions and duplicate detection. An edit changes only what you changed and keeps every other setting.
 - **Filter** what a subscription receives, with SQL or with exact values, and change matching messages with an SQL action. It warns you when a filter such as `$Default` still lets everything through. Filters that it could not write back completely, such as those with numbers as property values, are only shown.
 - **Delete** a queue, topic or subscription with everything in it. You type its name to confirm, and it cannot be undone.
@@ -134,6 +136,7 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 
 - Opening the namespaces of last time again when the app starts
 - Editing forwarding or access rules
+- Emptying a live queue or subscription that requires sessions
 - Removing a custom property or the subject from a copy
 - Creating or editing entities from the command line
 - Replaying a message that is not among the first 500 dead letters
