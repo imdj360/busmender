@@ -1,0 +1,73 @@
+namespace sb_app
+
+const SIGN_IN_CARD_W: f32 = 600.0
+/// What the card's padding and the Copy button leave over.
+const COMMAND_W: f32 = 440.0
+const INSTALL_CLI: str = "brew install azure-cli"
+
+/// Explains what to do about `help`, unless the user is busy in another dialog.
+fn AppState.offer_sign_in(mut s: AppState, help: sb_core.SignInHelp) {
+    if s.modal != .None { return }
+    s.sign_in = help.clone()
+    s.copied_command = ""
+    s.modal = .SignIn
+}
+
+/// What to run in a terminal, in this order.
+fn AppState.sign_in_commands(s: AppState) -> Vec<str> {
+    let command = s.sign_in.command.clone()
+    if s.sign_in.has_cli { [command] } else { [INSTALL_CLI.clone(), command] }
+}
+
+fn AppState.copy_command(mut s: AppState, text: str) {
+    s.copied_command = text.clone()
+    s.clip = .Copy { text: text.clone() }
+}
+
+fn AppState.sign_in_again(mut s: AppState) {
+    s.modal = .None
+    s.copied_command = ""
+    s.request_read(.Refresh)
+    s.status_text = "Connecting to ${s.config.display_target()}..."
+    s.status_is_error = false
+}
+
+fn draw_sign_in_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.5))
+    let note_st = text_style(mut v, col_text_muted(), font_regular(12.0))
+    let code_font = font_mono(12.0)
+    let code_st = v.style(ui.Style { bg: .Some(col_code_bg()), border: .Some(col_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 7.0) })
+    let commands = s.sign_in_commands()
+
+    v.col("si_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
+        v.col("si_card", ui.Box { w: ui.Sizing.fixed(SIGN_IN_CARD_W), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("si_title", if s.sign_in.has_cli { "Sign in to Azure first" } else { "Install the Azure CLI first" }, text_style(mut v, col_text(), font_bold(15.0)))
+            draw_where(s, mut v)
+            v.text("si_why", if s.sign_in.has_cli {
+                "BusMender uses the account of the Azure CLI. Open Terminal and run this command. Your browser opens for the sign-in."
+            } else {
+                "BusMender signs in through the Azure CLI, which is not on this Mac. Open Terminal and run these commands, one after the other. The first one needs Homebrew."
+            }, sub_st)
+            v.col("si_steps", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                for i in 0..commands.len() {
+                    let text = commands[i].clone()
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.row("box", ui.Box { w: .Fill, h: .Hug, style: code_st }) { mut v =>
+                            v.text("command", fit_text(mut v, text, code_font, COMMAND_W), text_style(mut v, col_text(), code_font))
+                        }
+                        v.button_styled("copy", if s.copied_command == text { "Copied" } else { "Copy" }, btn_secondary_style(mut v), .CopyCommand { text })
+                    }
+                }
+            }
+            if !s.sign_in.detail.is_empty() { v.text("si_detail", "The Azure CLI said: ${s.sign_in.detail}", note_st) }
+            v.text("si_other", "You can also connect with a connection string, which needs no sign-in.", note_st)
+            v.row("si_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("si_sp", .Fill, .Hug)
+                v.button_styled("si_close", "Close", btn_secondary_style(mut v), .CloseModal)
+                v.button_styled("si_again", "Try Again", btn_primary_style(mut v, true), .SignInAgain)
+            }
+        }
+    }
+}

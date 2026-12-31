@@ -272,6 +272,17 @@ pub struct MoveReport {
     stopped: str = ""
 }
 
+/// What the user has to do before an Azure account can be used.
+@derive(Eq, Show, std.Default)
+pub struct SignInHelp {
+    /// False when the Azure CLI is not on this computer.
+    has_cli: bool = true
+    /// Signs in when it is run in a terminal.
+    command: str = "az login"
+    /// What the Azure CLI said.
+    detail: str = ""
+}
+
 /// Structured errors returned by Service Bus operations and parsers.
 @derive(Eq, Show)
 pub enum SbError {
@@ -280,6 +291,7 @@ pub enum SbError {
     MessageNotFound { seq: u64 }
     ReadOnlyViolation { action: str }
     AuthFailed { detail: str }
+    SignInNeeded { help: SignInHelp }
     /// Service Bus understood the request and said no.
     Refused { detail: str }
     /// BusMender itself cannot do this yet.
@@ -302,6 +314,11 @@ pub fn error_text(e: sb_core.SbError) -> str {
         .MessageNotFound { seq } => "there is no message $seq"
         .ReadOnlyViolation { action } => "not allowed while read-only: $action"
         .AuthFailed { detail } => "access denied: $detail"
+        .SignInNeeded { help } => if help.has_cli {
+            "not signed in to Azure. Run '${help.command}' in a terminal, then try again."
+        } else {
+            "signing in with Azure needs the Azure CLI. Install it, run '${help.command}', then try again."
+        }
         .InvalidTime { reason } => "cannot schedule the message: $reason"
         .InvalidRule { reason } => "invalid filter: $reason"
         .InvalidProperty { reason } => "invalid property: $reason"

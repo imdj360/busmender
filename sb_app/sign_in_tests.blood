@@ -1,0 +1,69 @@
+namespace sb_app
+
+fn sign_in_card() -> ui.Id { ui.Id.root().child("root").child("si_backdrop").child("si_card") }
+
+/// Fails the read that is on its way because the user is not signed in.
+fn AppState.needs_sign_in(mut s: AppState, help: sb_core.SignInHelp) {
+    let r = s.take_read()
+    s.apply_live_result(.Read { result: sb_client.ReadResult { request: r, error: "not signed in", sign_in: .Some(help.clone()) } })
+}
+
+fn connecting() -> AppState {
+    let s = live_state(1u16, "orders")
+    s.request_read(.Refresh)
+    s
+}
+
+test "someone who is not signed in sees the command, and can copy it" {
+    let s = connecting()
+    s.needs_sign_in(.{ command: "az login --tenant contoso.com", detail: "The refresh token has expired." })
+    assert s.modal == .SignIn && s.sign_in_commands() == ["az login --tenant contoso.com"]
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, sign_in_card().child("si_steps").index(0).child("copy"))
+    assert s.clip is .Copy { text: "az login --tenant contoso.com" }
+    assert s.copied_command == "az login --tenant contoso.com" && s.modal == .SignIn
+}
+
+test "without the Azure CLI, installing it comes first" {
+    let s = connecting()
+    s.needs_sign_in(.{ has_cli: false })
+    assert s.sign_in_commands() == ["brew install azure-cli", "az login"]
+}
+
+test "Try Again connects again" {
+    let s = connecting()
+    s.needs_sign_in(.{})
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, sign_in_card().child("si_btns").child("si_again"))
+    assert s.modal == .None && !s.status_is_error
+    assert s.take_read().list_entities
+    assert s.copied_command == ""
+}
+
+test "the sign-in help does not replace a dialog that is open" {
+    let s = connecting()
+    let r = s.take_read()
+    send_msg(mut s, .OpenConnectModal)
+    s.apply_live_result(.Read { result: sb_client.ReadResult { request: r, error: "not signed in", sign_in: .Some(.{}) } })
+    assert s.modal == .Connect && s.status_text == "not signed in" && s.status_is_error
+}
+
+test "another failure shows no sign-in help" {
+    let s = connecting()
+    let r = s.take_read()
+    s.apply_live_result(.Read { result: sb_client.ReadResult { request: r, error: "no network" } })
+    assert s.modal == .None && s.status_text == "no network"
+}
+
+test "the sign-in help fits in the smallest window" {
+    let s = connecting()
+    let long = "AADSTS700082: The refresh token has expired due to inactivity. The token was issued on 2026-01-01 and was inactive for 90 days. ".repeat(3)
+    s.needs_sign_in(.{ has_cli: false, command: "az login --tenant \"00000000-0000-0000-0000-000000000000\" --scope \"https://servicebus.azure.net/.default\"", detail: long })
+    let scene = ui.Scene.open<Msg>(8192, 960.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let .Some(card) = scene.rect_of(sign_in_card()) else { assert false; return }
+    assert card.y >= 0.0 && card.bottom() <= 600.0
+    let .Some(copy) = scene.rect_of(sign_in_card().child("si_steps").index(1).child("copy")) else { assert false; return }
+    assert copy.right() <= card.right()
+}

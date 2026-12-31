@@ -8,6 +8,7 @@ const TOKEN_MARGIN_SECS: u64 = 120
 const AZ_PROGRAMS: [str; 3] = ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az"]
 const AZ_TIMEOUT_NS: u64 = 30_000_000_000
 const MAX_AZ_MESSAGE: u64 = 300
+const MAX_AZ_COMMAND: u64 = 200
 
 /// Tokens of the Azure account that the user is signed in with.
 pub shareable service AccessTokens {
@@ -17,18 +18,25 @@ pub shareable service AccessTokens {
 struct CachedToken {
     value: str = ""
     expires_unix_sec: u64 = 0
+    /// What `signed_in_accounts` was when the token was asked for.
+    accounts: str = ""
 }
 
-/// Asks the Azure CLI, and keeps the token in memory until shortly before it expires.
-pub layer AzureCli: AccessTokens needs { std.sys.Process, std.sys.Clock } {
+/// Asks the Azure CLI, and keeps the token in memory until shortly before it expires, or until the
+/// user signs in with another account. `folder` is where the Azure CLI keeps its files.
+pub layer AzureCli(folder: str): AccessTokens needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let cache: std.sync.Shared<std.sync.Mutex<CachedToken>> = std.sync.Shared.new_mutex<CachedToken>(CachedToken {})
 
     fn token() -> str fails { sb_core.SbError } {
         // The lock is held while `az` runs, so that reads that start together ask for one token.
         let answer = std.sync.Shared.with_mutex<CachedToken, Result<str, sb_core.SbError>>(cache, |mut c: CachedToken| {
-            if c.expires_unix_sec <= unix_now_secs() + TOKEN_MARGIN_SECS {
+            let accounts = signed_in_accounts(folder)
+            if c.expires_unix_sec <= unix_now_secs() + TOKEN_MARGIN_SECS || c.accounts != accounts {
                 match try ask_azure_cli() {
-                    .Ok(fresh) => { c = fresh }
+                    .Ok(fresh) => {
+                        c = fresh
+                        c.accounts = accounts
+                    }
                     .Err(e) => return .Err(e)
                 }
             }
@@ -46,6 +54,18 @@ pub layer FixedToken(value: str): AccessTokens {
     fn token() -> str fails { sb_core.SbError } { value.clone() }
 }
 
+/// Where the Azure CLI keeps its files.
+pub fn azure_folder() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("AZURE_CONFIG_DIR") ?? "${std.sys.Env.var("HOME") ?? ""}/.azure"
+}
+
+/// The file that the Azure CLI rewrites when the user signs in or out or chooses another
+/// subscription, and not when it hands out a token. Empty when there is none.
+priv fn signed_in_accounts(folder: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("$folder/azureProfile.json")
+    text ?? ""
+}
+
 priv fn ask_azure_cli() -> CachedToken needs { std.sys.Process } fails { sb_core.SbError } {
     for program in AZ_PROGRAMS {
         let out = std.sys.Process.run_status(std.sys.Command {
@@ -60,11 +80,36 @@ priv fn ask_azure_cli() -> CachedToken needs { std.sys.Process } fails { sb_core
             std.sys.IoError { kind, .. } => fail sb_core.SbError.AuthFailed { detail: "could not run the Azure CLI: $kind" }
         }
         if out.status != (.Code { code: 0 }) {
+            if out.stderr.contains("az login") {
+                fail sb_core.SbError.SignInNeeded { help: sb_core.SignInHelp { command: login_command(out.stderr), detail: first_line(out.stderr) } }
+            }
             fail sb_core.SbError.AuthFailed { detail: "the Azure CLI gave no token: ${first_line(out.stderr)}" }
         }
         return read_token(out.stdout)?
     }
-    fail sb_core.SbError.AuthFailed { detail: "signing in with Azure needs the Azure CLI. Install it, run 'az login', then try again." }
+    fail sb_core.SbError.SignInNeeded { help: sb_core.SignInHelp { has_cli: false } }
+}
+
+/// The command that the Azure CLI suggests, as it can name the tenant to sign in to. Users paste it
+/// in a terminal, so anything unusual in it makes this the plain command.
+fn login_command(text: str) -> str {
+    for l in text.lines() {
+        let line = l.trim()
+        if line.starts_with("az login ") && line.len() <= MAX_AZ_COMMAND && is_plain_command(line) { return line }
+    }
+    "az login"
+}
+
+priv fn is_plain_command(line: str) -> bool {
+    let allowed = std.bytes.of_str(" -_./:\"")
+    let bytes = std.bytes.of_str(line)
+    for i in 0..line.len() {
+        let c = bytes[i]
+        let plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        for j in 0..allowed.len() { if allowed[j] == c { plain = true } }
+        if !plain { return false }
+    }
+    true
 }
 
 /// Never repeats the answer in an error, as it holds the token.

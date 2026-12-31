@@ -6,7 +6,8 @@ const KEYCHAIN_SERVICE: str = "BusMender click-through"
 /// Clicks through the window without showing it, against a real namespace. `run.py` starts it,
 /// as it prepares the namespace and checks the results.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(sb_client.http_policy()), tls.Unaudited, sb_client.AmqpNative, sb_client.AzureCli, sb_vault.KeychainNative } {
+    let azure_folder = provide { std.sys.Host } { sb_client.azure_folder() }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(sb_client.http_policy()), tls.Unaudited, sb_client.AmqpNative, sb_client.AzureCli(azure_folder), sb_vault.KeychainNative } {
         let args = std.os.args()
         if args.len() != 3 {
             say("Start this with sb_app/clicks/run.py")

@@ -153,6 +153,7 @@ priv fn AppState.apply_read(mut s: AppState, r: sb_client.ReadResult) {
     if !r.error.is_empty() {
         s.status_text = r.error.clone()
         s.status_is_error = true
+        if r.sign_in is .Some(help) { s.offer_sign_in(help) }
         return
     }
     let count = r.messages.len()

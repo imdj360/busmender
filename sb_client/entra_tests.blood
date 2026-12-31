@@ -52,7 +52,7 @@ fn entra_config() -> sb_core.ConnectionConfig {
 }
 
 test "a token is asked for once while it is valid" {
-    provide { FakeAz(az_token(3600), []), std.sys.Clock.Fixed, AzureCli } {
+    provide { FakeAz(az_token(3600), []), std.sys.Clock.Fixed, std.sys.MemFs, AzureCli("/az") } {
         assert AccessTokens.token()? == "eyJ.secret.end"
         assert AccessTokens.token()? == "eyJ.secret.end"
         assert AzRuns.programs() == ["az"]
@@ -60,15 +60,43 @@ test "a token is asked for once while it is valid" {
 }
 
 test "a token that is about to expire is replaced" {
-    provide { FakeAz(az_token(60), []), std.sys.Clock.Fixed, AzureCli } {
+    provide { FakeAz(az_token(60), []), std.sys.Clock.Fixed, std.sys.MemFs, AzureCli("/az") } {
         let _ = AccessTokens.token()?
         let _ = AccessTokens.token()?
         assert AzRuns.programs().len() == 2
     }
 }
 
+/// As `az login` and `az account set` leave it.
+fn sign_in_as(name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("/az/azureProfile.json", "{\"subscriptions\":[{\"user\":{\"name\":\"$name\"}}]}")?
+}
+
+test "another account is noticed without a restart" {
+    provide { FakeAz(az_token(3600), []), std.sys.Clock.Fixed, std.sys.MemFs, AzureCli("/az") } {
+        std.sys.Fs.create_dir("/az")?
+        sign_in_as("first")?
+        let _ = AccessTokens.token()?
+        let _ = AccessTokens.token()?
+        assert AzRuns.programs().len() == 1
+        sign_in_as("second")?
+        let _ = AccessTokens.token()?
+        let _ = AccessTokens.token()?
+        assert AzRuns.programs().len() == 2
+    }
+}
+
+test "the account is looked up where the Azure CLI keeps it" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/me")
+        assert azure_folder() == "/me/.azure"
+        std.sys.Env.Test.set("AZURE_CONFIG_DIR", "/other")
+        assert azure_folder() == "/other"
+    }
+}
+
 test "reads that start together ask for one token" {
-    provide { std.tasks.PoolTasks, SlowAz, std.sys.Clock.Fixed, AzureCli } {
+    provide { std.tasks.PoolTasks, SlowAz, std.sys.Clock.Fixed, std.sys.MemFs, AzureCli("/az") } {
         scope {
             let first = fork { AccessTokens.token()? }
             let second = fork { AccessTokens.token()? }
@@ -80,29 +108,40 @@ test "reads that start together ask for one token" {
 }
 
 test "az is found when the app has no Homebrew path" {
-    provide { FakeAz(az_token(3600), ["az"]), std.sys.Clock.Fixed, AzureCli } {
+    provide { FakeAz(az_token(3600), ["az"]), std.sys.Clock.Fixed, std.sys.MemFs, AzureCli("/az") } {
         assert AccessTokens.token()? == "eyJ.secret.end"
         assert AzRuns.programs() == ["az", "/opt/homebrew/bin/az"]
     }
 }
 
 test "a missing az is explained" {
-    provide { FakeAz(az_token(3600), ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az"]), std.sys.Clock.Fixed, AzureCli } {
-        let r = try AccessTokens.token()
-        assert "$r".contains("Azure CLI")
+    provide { FakeAz(az_token(3600), ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az"]), std.sys.Clock.Fixed, std.sys.MemFs, AzureCli("/az") } {
+        assert (try AccessTokens.token()) == .Err(sb_core.SbError.SignInNeeded { help: .{ has_cli: false } })
     }
 }
 
 test "a failed sign-in says what az said" {
-    provide { FakeAz(az_answer(1, "", "ERROR: Please run 'az login' to setup account.\nmore\n"), []), std.sys.Clock.Fixed, AzureCli } {
-        let r = try AccessTokens.token()
-        assert "$r".contains("Please run 'az login' to setup account.")
-        assert !"$r".contains("more") && !"$r".contains("ERROR")
+    provide { FakeAz(az_answer(1, "", "ERROR: Please run 'az login' to setup account.\nmore\n"), []), std.sys.Clock.Fixed, std.sys.MemFs, AzureCli("/az") } {
+        assert (try AccessTokens.token()) == .Err(sb_core.SbError.SignInNeeded { help: .{ detail: "Please run 'az login' to setup account." } })
+    }
+}
+
+test "the command that az suggests is kept, unless it is unusual" {
+    let named = "az login --tenant \"contoso.com\" --scope \"https://servicebus.azure.net/.default\""
+    assert login_command("AADSTS700082: The refresh token has expired.\nTo re-authenticate, please run:\n$named\n") == named
+    assert login_command("Please run:\naz login --tenant x; echo y\n") == "az login"
+    assert login_command("Please run:\naz login --tenant $$(x)\n") == "az login"
+    assert login_command("Please run 'az login' to setup account.") == "az login"
+}
+
+test "a failure that signing in would not fix is told as it is" {
+    provide { FakeAz(az_answer(1, "", "ERROR: Connection reset by peer\n"), []), std.sys.Clock.Fixed, std.sys.MemFs, AzureCli("/az") } {
+        assert (try AccessTokens.token()) == .Err(sb_core.SbError.AuthFailed { detail: "the Azure CLI gave no token: Connection reset by peer" })
     }
 }
 
 test "an answer that cannot be read does not reveal the token" {
-    provide { FakeAz(az_answer(0, r#"{"accessToken":"eyJ.secret.end","expires_on":"soon""#, ""), []), std.sys.Clock.Fixed, AzureCli } {
+    provide { FakeAz(az_answer(0, r#"{"accessToken":"eyJ.secret.end","expires_on":"soon""#, ""), []), std.sys.Clock.Fixed, std.sys.MemFs, AzureCli("/az") } {
         let r = try AccessTokens.token()
         assert r.is_err()
         assert !"$r".contains("secret")

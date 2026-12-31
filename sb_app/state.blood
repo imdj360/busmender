@@ -16,6 +16,8 @@ pub enum ModalKind {
     /// Greets a user who started without a connection.
     Welcome
     Connect
+    /// Tells how to sign in to Azure.
+    SignIn
     Send
     ReplayNewId
     ReplayGroup
@@ -57,6 +59,8 @@ pub enum Msg {
     /// Selects the next or the previous message of the list.
     MoveSelection { down: bool }
     FocusSearch
+    CopyCommand { text: str }
+    SignInAgain
     ToggleReason { reason: str }
     SetEntityFilter { text: str }
     SetMessageFilter { text: str }
@@ -204,6 +208,9 @@ pub struct AppState {
     /// Saves the connection in the Keychain when it is not empty.
     conn_name: str = ""
     conn_error: str = ""
+    sign_in: sb_core.SignInHelp = .{}
+    /// The command that was copied last, for its button.
+    copied_command: str = ""
     saved_names: Vec<str> = []
     /// The saved connection the user asked to delete, until they confirm.
     forgetting: str = ""
@@ -774,6 +781,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.conn_input = text
         }
         .SetConnName { text } => { s.conn_name = text }
+        .CopyCommand { text } => { s.copy_command(text) }
+        .SignInAgain => { s.sign_in_again() }
         .OpenSaved { name } => { s.open_saved(name) }
         .AskForget { name } => { s.forgetting = name }
         .ForgetSaved => { s.forget_saved() }

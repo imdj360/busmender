@@ -45,7 +45,7 @@ To give a column more room, drag the line next to it. Click ◐ at the top right
 
 Click **Connect** at the top right. There are two ways:
 
-- **With your Azure account.** Install the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) and run `az login`. Then type the address of your namespace, such as `myns.servicebus.windows.net`. Your account needs the role **Azure Service Bus Data Owner**. Being Owner of the subscription is not enough.
+- **With your Azure account.** Install the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) and run `az login`. Then type the address of your namespace, such as `myns.servicebus.windows.net`. When you sign in with another account later, BusMender uses that one from then on. Your account needs the role **Azure Service Bus Data Owner**. Being Owner of the subscription is not enough.
 - **With a connection string.** In the Azure portal, open your namespace, then **Shared access policies**, choose a policy and copy its primary connection string. Paste it into BusMender. It contains a key, so treat it like a password.
 
 ![The Connect dialog with three saved connections](guide-connect.png)
@@ -214,7 +214,7 @@ Names such as `amount` are properties of the message, not fields in its body. `s
 
 **The list is empty, but the queue has messages.** Look at the other tab, **Waiting** or **Failed**. Also clear the search box: it stays filled in when you open another queue.
 
-**Signing in fails.** Run `az login` again. After you sign in with another account, restart BusMender, or it may use the old one for a while. Check the role with your administrator: it has to be **Azure Service Bus Data Owner**, and it can take a few minutes before a new role works.
+**Signing in fails.** When you are not signed in, BusMender shows the command to run. Copy it, run it in Terminal, and click **Try Again**. If that does not help, check the role with your administrator: it has to be **Azure Service Bus Data Owner**, and it can take a few minutes before a new role works.
 
 **You may only read one queue.** Type its full address, such as `myns.servicebus.windows.net/orders`. That works with the smaller role **Azure Service Bus Data Receiver**.
 

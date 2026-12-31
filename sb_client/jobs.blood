@@ -57,6 +57,8 @@ pub struct ReadResult {
     messages: Vec<sb_core.ServiceBusMessage> = []
     counts: Vec<EntityRecount> = []
     error: str = ""
+    /// Set when the user has to sign in first.
+    sign_in: Option<sb_core.SignInHelp> = .None
 }
 
 /// Deletes up to `max` messages from `sub_queue` of `entity`.
@@ -249,6 +251,7 @@ fn run_read(request: ReadRequest) -> ReadResult needs { sb_core.ServiceBusRead }
         let listed = sb_core.ServiceBusRead.list_entities() catch {
             e => {
                 out.error = "Failed to list entities: ${sb_core.error_text(e)}"
+                out.sign_in = help_in(e)
                 return out
             }
         }
@@ -259,10 +262,18 @@ fn run_read(request: ReadRequest) -> ReadResult needs { sb_core.ServiceBusRead }
     out.messages = sb_core.peek_up_to(out.entity, request.sub_queue, request.from_seq, request.wanted) catch {
         e => {
             out.error = "Could not peek ${out.entity}: ${sb_core.error_text(e)}"
+            out.sign_in = help_in(e)
             return out
         }
     }
     out
+}
+
+priv fn help_in(e: sb_core.SbError) -> Option<sb_core.SignInHelp> {
+    match e {
+        .SignInNeeded { help } => .Some(help.clone())
+        _ => .None
+    }
 }
 
 /// Topics hold no messages themselves, so there is nothing to peek on them.

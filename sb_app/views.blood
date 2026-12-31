@@ -43,6 +43,7 @@ priv fn draw_window(s: AppState, mut v: ui.View<Msg>) needs { Look } {
         match s.modal {
             .Menu => draw_menu(s, mut v)
             .Welcome => draw_welcome_modal(mut v)
+            .SignIn => draw_sign_in_modal(s, mut v)
             .Connect => draw_connect_modal(s, mut v)
             .Send => draw_send_modal(s, mut v)
             .ReplayNewId => draw_replay_id_modal(s, mut v)
