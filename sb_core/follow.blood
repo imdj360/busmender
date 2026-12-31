@@ -48,7 +48,7 @@ pub fn follow_copies(entity: str, trail: CopyTrail) -> CopyReport needs { Servic
     let failed: Vec<str> = []
     for m in dead {
         if !trail.ids.contains(m.message_id) || trail.seen.contains(m.sequence_number) { continue }
-        if failed.is_empty() { r.reason = m.dead_letter_reason.clone() }
+        if failed.is_empty() { r.reason = m.failure_reason() }
         failed.push(m.message_id.clone())
     }
     for m in waiting {

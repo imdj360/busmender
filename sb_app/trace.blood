@@ -258,7 +258,7 @@ priv fn draw_hit(h: sb_core.TraceHit, mut v: ui.View<Msg>, ix: u64) needs { Look
     let failed = h.place.sub_queue.is_dlq()
     let scheduled = !m.scheduled_for_utc.is_empty()
     let (state, color) = if failed { ("Failed", col_red()) } else if scheduled { ("Scheduled", col_alert()) } else { ("Waiting", col_accent()) }
-    let about = if failed { if m.dead_letter_reason.is_empty() { sb_core.NO_REASON.clone() } else { m.dead_letter_reason.clone() } } else if m.subject.is_empty() { m.body.clone() } else { m.subject.clone() }
+    let about = if failed { if m.failure_reason().is_empty() { sb_core.NO_REASON.clone() } else { m.failure_reason() } } else if m.subject.is_empty() { m.body.clone() } else { m.subject.clone() }
     let st = v.style(ui.Style { bg: .Some(col_clear()), hover_bg: .Some(col_card_hover()), radius: 5.0, pad: ui.Insets.xy(ROW_PAD, 0.0) })
     let (time_font, name_font, text_font) = (font_tabular(11.5), font_medium(12.5), font_regular(12.0))
     v.row_ix(ix, ui.Box { w: .Fill, h: ui.Sizing.fixed(TRACE_ROW_H), gap: COLUMN_GAP, align: .Center, style: st }) { mut v =>

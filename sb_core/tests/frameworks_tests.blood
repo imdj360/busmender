@@ -30,7 +30,7 @@ test "MassTransit fault headers give the exception and the queue" {
     let .Some(f) = m.framework_facts() else { assert false; return }
     assert f.name == "MassTransit" && f.failed
     assert f.message_type == "Acme.Sales.OrderPlaced"
-    assert f.source == "sb://ns.servicebus.windows.net/web?autodelete=true"
+    assert f.source == "sb://ns.servicebus.windows.net/web"
     assert f.failed_queue == "orders"
     assert f.time == "2026-12-30T14:12:33.1234567Z"
     assert f.exception_type == "System.InvalidOperationException" && f.exception_message == "No stock"
@@ -151,4 +151,39 @@ test "a saved file with the facts can be read back" {
     let m = with_props(MT_JSON, "{}", [("MT-Fault-Message", "no")])
     let plan = messages_from_json(messages_to_json([m]))?
     assert plan.drafts.len() == 1 && plan.drafts[0].body == "{}"
+}
+
+/// Dead letters as MassTransit 8.5 and NServiceBus 10.2 leave them.
+fn dead_of(seq: u64, reason: str, error: str, props: Vec<(str, str)>) -> ServiceBusMessage {
+    let m = with_props("application/json", "{}", props)
+    m.sequence_number = seq
+    m.dead_letter_reason = reason.clone()
+    m.dead_letter_error_description = error.clone()
+    m
+}
+
+fn failures() -> Vec<ServiceBusMessage> {
+    [
+        dead_of(1, "NServiceBus", "See application properties", [("NServiceBus.ExceptionInfo.ExceptionType", "System.TimeoutException")])
+        dead_of(2, "NServiceBus", "See application properties", [("NServiceBus.ExceptionInfo.ExceptionType", "System.FormatException")])
+        dead_of(3, "", "", [("MT-Reason", "fault"), ("MT-Fault-ExceptionType", "System.TimeoutException")])
+        dead_of(4, "MaxDeliveryCountExceeded", "", [("MT-Fault-ExceptionType", "System.TimeoutException")])
+        dead_of(5, "", "", [])
+        dead_of(6, "NServiceBus", "", [])
+    ]
+}
+
+test "failures of a framework are grouped by their exception" {
+    let list = failures()
+    assert list.map({ m => m.failure_reason() }) == ["System.TimeoutException", "System.FormatException", "System.TimeoutException", "MaxDeliveryCountExceeded", "", "NServiceBus"]
+    let groups = group_by_reason(list)
+    assert groups.len() == 5 && groups[0].label() == "System.TimeoutException" && groups[0].messages.len() == 2
+    assert filter_messages(list, "reason=System.TimeoutException").len() == 2
+}
+
+test "the address of a MassTransit sender is shown without its options" {
+    let m = with_props(MT_JSON, r#"{"sourceAddress":"sb://localhost/web_bus_x?autodelete=300"}"#, [])
+    assert m.framework_facts() is .Some(f) && f.source == "sb://localhost/web_bus_x"
+    let from_header = with_props("application/json", "{}", [("MT-MessageType", "A"), ("MT-Source-Address", "sb://ns/web?temporary=true")])
+    assert from_header.framework_facts() is .Some(g) && g.source == "sb://ns/web"
 }

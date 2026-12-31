@@ -208,3 +208,22 @@ test "trace says what it may have missed" {
         assert out.note.starts_with("No message with this ID was found, but not everything could be searched.")
     }
 }
+
+test "failures of NServiceBus are counted and replayed by their exception" {
+    let store = demo_store()
+    for b in mut store.buckets {
+        if b.entity.path != "orders" { continue }
+        for m in mut b.dlq {
+            m.dead_letter_reason = "NServiceBus"
+            let kind = if m.sequence_number == 981 { "System.TimeoutException" } else { "System.FormatException" }
+            m.props.push(sb_core.MessageProp { key: "NServiceBus.ExceptionInfo.ExceptionType", value: kind })
+        }
+    }
+    let wanted = store.peek("orders", .DeadLetter, 0, 50)?.len()
+    provide { sb_core.MemRead(store) } {
+        let reasons = run_command(parse_args(["reasons", "orders"])?, true)?.text.clone()
+        assert reasons.contains("System.TimeoutException") && reasons.contains("System.FormatException") && !reasons.contains("NServiceBus")
+        assert run_command(parse_args(["replay", "orders", "--reason", "System.TimeoutException"])?, true)?.text.contains("Would replay 1 dead letter from")
+        assert run_command(parse_args(["replay", "orders", "--reason", "NServiceBus"])?, true)?.text.contains("Would replay $wanted dead letters from")
+    }
+}

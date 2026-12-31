@@ -68,16 +68,17 @@ pub fn ReasonGroup.label(g: ReasonGroup) -> str {
     if g.reason.is_empty() { NO_REASON.clone() } else { g.reason.clone() }
 }
 
-/// Groups `msgs` by dead-letter reason, largest group first. Messages keep their order.
+/// Groups `msgs` by why they failed, largest group first. Messages keep their order.
 pub fn group_by_reason(msgs: Vec<ServiceBusMessage>) -> Vec<ReasonGroup> {
     let groups: Vec<ReasonGroup> = []
     for m in msgs {
+        let reason = m.failure_reason()
         let known = for g in mut groups {
-            if g.reason != m.dead_letter_reason { continue }
+            if g.reason != reason { continue }
             g.messages.push(m.clone())
             break true
         } else { false }
-        if !known { groups.push(ReasonGroup { reason: m.dead_letter_reason.clone(), messages: [m.clone()] }) }
+        if !known { groups.push(ReasonGroup { reason, messages: [m.clone()] }) }
     }
     // Equal groups need a fixed order, or they would swap places between refreshes.
     groups.sort_by { a, b =>

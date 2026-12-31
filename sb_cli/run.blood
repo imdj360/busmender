@@ -93,7 +93,7 @@ priv fn trace_table(hits: Vec<sb_core.TraceHit>) -> str {
         let m = h.message
         let failed = h.place.sub_queue.is_dlq()
         let state = if failed { "dead letter" } else if m.scheduled_for_utc.is_empty() { "active" } else { "scheduled" }
-        rows.push([printable(sb_core.precise_time(m)), printable(h.place.entity), state, "${m.sequence_number}", printable(m.message_id), printable(if failed { m.dead_letter_reason } else { m.subject })])
+        rows.push([printable(sb_core.precise_time(m)), printable(h.place.entity), state, "${m.sequence_number}", printable(m.message_id), printable(if failed { m.failure_reason() } else { m.subject })])
     }
     table(rows)
 }
@@ -135,7 +135,7 @@ priv fn message_table(msgs: Vec<sb_core.ServiceBusMessage>, sub_queue: sb_core.S
         if scheduled { row.push(if m.scheduled_for_utc.is_empty() { "-" } else { m.scheduled_for_utc.clone() }) }
         if set_aside { row.push(if m.deferred { "set aside" } else { "-" }) }
         row.push(printable(m.message_id))
-        row.push(printable(if sub_queue.is_dlq() { m.dead_letter_reason } else { m.subject }))
+        row.push(printable(if sub_queue.is_dlq() { m.failure_reason() } else { m.subject }))
         row.push(printable(if m.body_format == .Text { sb_core.message_preview(m.body, 60) } else { m.body_note() }))
         rows.push(row)
     }

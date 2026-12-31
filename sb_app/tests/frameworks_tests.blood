@@ -26,7 +26,9 @@ fn window_with(move m: sb_core.ServiceBusMessage, waiting: bool) -> AppState {
 fn framework_id() -> ui.Id { inspector_id().child("insp_scroll").child("framework") }
 
 test "a failure that a framework wrote is shown between the reason and the body" {
-    let s = window_with(failed_order(), false)
+    let m = failed_order()
+    m.dead_letter_reason = "MaxDeliveryCountExceeded"
+    let s = window_with(m, false)
     let scene = demo_scene(s)
     let scroll = inspector_id().child("insp_scroll")
     let .Some(why) = scene.rect_of(scroll.child("failure")) else { assert false; return }
@@ -71,4 +73,16 @@ test "a message that only says its type shows no exception or stack trace" {
     assert scene.rect_of(framework_id().child("fw_error")) is .None
     assert scene.rect_of(framework_id().child("fw_stack_box")) is .None
     assert scene.rect_of(framework_id().child("fw_queue")) is .None
+}
+
+test "a reason that says nothing gives way to the exception" {
+    let failure = inspector_id().child("insp_scroll").child("failure")
+    for (reason, shown) in [("NServiceBus", false), ("", false), ("MaxDeliveryCountExceeded", true)] {
+        let m = failed_order()
+        m.dead_letter_reason = reason.clone()
+        let s = window_with(m, false)
+        assert shows(s, failure) == shown && shows(s, framework_id())
+    }
+    let plain = window_with(sb_core.ServiceBusMessage { sequence_number: 1, body: "x" }, false)
+    assert shows(plain, failure)
 }

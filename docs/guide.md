@@ -116,6 +116,8 @@ These write facts about a message into its properties or body. BusMender shows t
 
 Both MassTransit and NServiceBus usually move a failed message to an ordinary queue, not to the dead letters. For MassTransit it is the queue name with `_error`, and for NServiceBus it is `error` unless you chose another name. Open that queue and click **Waiting**. The block is then above the body. For dead letters it is on the **Failure** tab.
 
+When these frameworks use the dead letters, they all have the same reason, or none. BusMender then groups them by the exception, such as `System.TimeoutException`, so that you can replay only those.
+
 ![The message type, sender, queue and exception of a failed NServiceBus message](guide-framework.png)
 
 BusMender shows the queue where a message failed, but does not send the message back to it. An envelope in a body larger than 256 KB, or in a compressed body, is not read.

@@ -52,7 +52,11 @@ fn plan_replay(entity: str, pick: Pick, first: u64, change: sb_core.PropChange, 
         for m in msgs {
             let wanted = match pick {
                 .All => true
-                .Reason { text } => m.dead_letter_reason == text || (m.dead_letter_reason.is_empty() && text == sb_core.NO_REASON)
+                .Reason { text } => {
+                    let reason = m.failure_reason()
+                    // The reason as Azure has it goes on working too.
+                    reason == text || m.dead_letter_reason == text || (reason.is_empty() && text == sb_core.NO_REASON)
+                }
                 .Sequences { list } => list.contains(m.sequence_number)
             }
             if !wanted { continue }

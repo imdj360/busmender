@@ -239,7 +239,7 @@ fn message_field(msg: ServiceBusMessage, name: str) -> Option<str> {
     if lower == "correlation" { return .Some(msg.correlation_id.clone()) }
     if lower == "session" { return .Some(msg.session_id.clone()) }
     if lower == "subject" { return .Some(msg.subject.clone()) }
-    if lower == "reason" { return .Some(msg.dead_letter_reason.clone()) }
+    if lower == "reason" { return .Some(msg.failure_reason()) }
     if lower == "error" { return .Some(msg.dead_letter_error_description.clone()) }
     if lower == "type" { return .Some(msg.content_type.clone()) }
     if lower == "tries" { return .Some("${msg.delivery_count}") }

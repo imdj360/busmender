@@ -52,7 +52,8 @@ fn draw_inspector(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
         v.scroll("insp_scroll", ui.Box { w: .Fill, h: .Fill, gap: if tab == .Properties { 0.0 } else { 10.0 } }) { mut v =>
             match tab {
                 .Failure => {
-                    draw_failure(m, mut v)
+                    // The block of the framework names the exception, which says more.
+                    if m.failure_reason() == m.dead_letter_reason { draw_failure(m, mut v) }
                     draw_framework(m, s.clock_secs, mut v)
                     draw_message_body(s, m, found, mut v)
                 }

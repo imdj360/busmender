@@ -42,6 +42,18 @@ pub fn ServiceBusMessage.framework_facts(m: ServiceBusMessage) -> Option<Framewo
     .Some(facts)
 }
 
+/// Why the message failed, to group and list it by. NServiceBus gives all its dead letters the same
+/// reason and MassTransit gives none, so for those it is the type of the exception.
+pub fn ServiceBusMessage.failure_reason(m: ServiceBusMessage) -> str {
+    let says_nothing = m.dead_letter_reason.is_empty() || m.dead_letter_reason == "NServiceBus"
+    if !says_nothing { return m.dead_letter_reason.clone() }
+    for name in ["NServiceBus.ExceptionInfo.ExceptionType", "MT-Fault-ExceptionType"] {
+        let exception = header_value(m, name)
+        if !exception.is_empty() { return exception }
+    }
+    m.dead_letter_reason.clone()
+}
+
 /// `prefix` is in lower case.
 priv fn has_prefix(m: ServiceBusMessage, prefix: str) -> bool {
     m.props.any { p => std.text.ascii_lower_str(p.key).starts_with(prefix) }
@@ -68,6 +80,8 @@ priv fn masstransit_facts(m: ServiceBusMessage, envelope: bool) -> FrameworkFact
         f.message_type = readable_type(if named.is_empty() { header_value(m, "MT-MessageType") } else { named })
     }
     if f.source.is_empty() { f.source = header_value(m, "MT-Source-Address") }
+    // After the `?` are options for the queue, such as `autodelete=300`.
+    f.source = f.source.split("?")[0].clone()
     f
 }
 
