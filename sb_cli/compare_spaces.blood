@@ -10,7 +10,7 @@ pub const INCOMPLETE: u8 = 2u8
 /// Compares `left` with `right`, which the user knows by their names.
 fn run_compare(call: Invocation, left: sb_core.ConnectionConfig, right: sb_core.ConnectionConfig, left_name: str, right_name: str) -> Output needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, sb_client.AccessTokens, std.tasks.Tasks } fails { sb_core.SbError } {
     let .Compare { filter, .. } = call.command else { return Output { text: "" } }
-    if same_namespace(left, right) { fail sb_core.SbError.Unsupported { detail: "both are the same namespace" } }
+    if sb_core.is_same_namespace(left, right) { fail sb_core.SbError.Unsupported { detail: "both are the same namespace" } }
     let run = compared_run(left, right, filter)
     let failure = run.failure(left_name, right_name)
     if !failure.is_empty() { return Output { text: "", note: "busmender: ${printable(failure)}", exit: INCOMPLETE } }
@@ -18,13 +18,12 @@ fn run_compare(call: Invocation, left: sb_core.ConnectionConfig, right: sb_core.
     let text = if call.html {
         let now = sb_core.utc_text((std.time.wall_ns() / 1_000_000).to_u64())
         diff.to_html(report_end(left, left_name), report_end(right, right_name), now)
-    } else {
+    } else if call.json {
         diff.to_json()
-    }
-    if !call.json && !call.html {
+    } else {
         let shown: Vec<str> = []
         for line in diff.report(left_name, right_name).split("\n") { shown.push(printable(line)) }
-        text = lines(shown)
+        lines(shown)
     }
     Output { text, exit: if diff.has_differences() { 1u8 } else if diff.is_same() { 0u8 } else { INCOMPLETE } }
 }

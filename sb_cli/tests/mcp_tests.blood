@@ -342,6 +342,7 @@ test "an assistant can try a filter" {
 test "a filter that cannot be tried is an error to an assistant" {
     for pair in [
         ("{\"entity\":\"$BILLED\"}", "give either sql or match"),
+        ("{\"entity\":\"$BILLED\",\"sql\":\"a=1\",\"match\":[]}", "give either sql or match"),
         ("{\"entity\":\"$BILLED\",\"sql\":\"a=1\",\"match\":[\"a=1\"]}", "give either sql or match"),
         ("{\"entity\":\"$BILLED\",\"match\":[\"a\"]}", "a condition looks like key=value"),
         ("{\"entity\":\"$BILLED\",\"sql\":\"newid() = 1\"}", "cannot be tried here"),

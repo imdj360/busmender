@@ -102,8 +102,7 @@ pub fn read_for_comparison(part: ComparePart) -> CompareAnswer needs { ServiceBu
 /// Reads a list of the management API. One that was cut off is refused, as what is missing in it
 /// would look as if it did not exist.
 pub fn parse_descriptions(feed: str, kind: EntityKind, parent_topic: str) -> Vec<EntityDescription> fails { SbError } {
-    let end = feed.trim()
-    if !end.ends_with("</feed>") && !end.ends_with("/>") { fail SbError.XmlParse { detail: "the list is not complete" } }
+    if !is_whole_feed(feed.trim()) { fail SbError.XmlParse { detail: "the list is not complete" } }
     let out: Vec<EntityDescription> = []
     for part in feed.split("</entry>") {
         let at = part.find("<entry") catch { NotFound => continue }
@@ -130,6 +129,32 @@ impl PartReader for CompareRun {
 impl PartReader for OverviewRun {
     fn next_part(mut r: OverviewRun) -> Option<CompareRead> { r.take() }
     fn take_answer(mut r: OverviewRun, read: CompareRead, answer: CompareAnswer) { r.answer(read, answer) }
+}
+
+/// Whether nothing is missing at the end of the list. An empty one may be a single `<feed/>`.
+priv fn is_whole_feed(feed: str) -> bool {
+    let last_entry = feed.rfind("</entry>") ?? 0
+    if feed.ends_with("</feed>") { return !feed[last_entry..].contains("<entry") }
+    let last_tag = feed.rfind("<") ?? 0
+    feed.ends_with("/>") && feed[last_tag..].starts_with("<feed")
+}
+
+/// `list` without repeated names. An entity that is created while the pages of a list are read can
+/// push another one onto the next page, which then has it again.
+fn distinct(list: Vec<EntityDescription>) -> Vec<EntityDescription> {
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<EntityDescription> = []
+    for e in list {
+        if seen.contains(entity_key(e)) { continue }
+        let _ = seen.insert(entity_key(e))
+        out.push(e.clone())
+    }
+    out
+}
+
+/// Whether both are the same namespace, even if one is only for one of its queues.
+pub fn is_same_namespace(a: ConnectionConfig, b: ConnectionConfig) -> bool {
+    a.mode == b.mode && std.text.eq_ignore_ascii_case(a.display_target(), b.display_target())
 }
 
 struct HalfRead {
@@ -246,7 +271,7 @@ priv fn CompareRun.pair(mut r: CompareRun, left: HalfRead, right: HalfRead) {
         return
     }
     if left.read.part == .Entities { r.listed = true }
-    r.pair_entities(left.answer.entities, right.answer.entities)
+    r.pair_entities(distinct(left.answer.entities), distinct(right.answer.entities))
 }
 
 priv fn entity_key(e: EntityDescription) -> str { "${e.kind} ${std.text.ascii_lower_str(e.path)}" }
@@ -315,6 +340,8 @@ priv fn is_same_setting(name: str, a: str, b: str) -> bool {
     std.text.eq_ignore_ascii_case(a, b)
 }
 
+const LONGEST_SECS: u64 = MAX_DAYS * 86_400
+
 /// The length of a duration that has whole seconds, such as `PT1M`.
 priv fn duration_secs(iso: str) -> Option<u64> {
     let total: u64 = 0
@@ -329,8 +356,9 @@ priv fn duration_secs(iso: str) -> Option<u64> {
         }
         let amount: Option<u64> = try std.num.parse_u64(part[0..part.len() - 1])
         let .Some(n) = amount else { return .None }
-        if n > MAX_DAYS * 86_400 { return .None }
+        if n > LONGEST_SECS / unit { return .None }
         total += n * unit
+        if total > LONGEST_SECS { return .None }
     }
     .Some(total)
 }
@@ -344,13 +372,16 @@ priv fn SpaceDiff.compare_rules(mut d: SpaceDiff, path: str, left: Vec<Subscript
             out.push(RuleDiff { name: a.name.clone(), part: .Rule, left: comparable(a.filter), right: "" })
             continue
         }
-        let before = out.len()
         let (x, y) = (comparable(a.filter), comparable(b.filter))
-        if x != y || a.filter.kind_name() != b.filter.kind_name() { out.push(RuleDiff { name: a.name.clone(), part: .Filter, left: x, right: y }) }
+        if a.filter.kind_name() != b.filter.kind_name() {
+            out.push(RuleDiff { name: a.name.clone(), part: .Filter, left: "${a.filter.kind_name()} $x", right: "${b.filter.kind_name()} $y" })
+        } else if x != y {
+            out.push(RuleDiff { name: a.name.clone(), part: .Filter, left: x, right: y })
+        }
         let (p, q) = (a.action.trim(), b.action.trim())
         if p != q { out.push(RuleDiff { name: a.name.clone(), part: .Action, left: p, right: q }) }
         let unsure = if a.fixed.is_empty() { b.fixed.clone() } else { a.fixed.clone() }
-        if out.len() == before && !unsure.is_empty() {
+        if !unsure.is_empty() {
             d.unread.push(UnreadPart { what: "the filter ${a.name} of $path", side: .None, error: unsure })
         }
     }
@@ -438,6 +469,7 @@ pub fn SettingDiff.values(d: SettingDiff) -> (str, str) { (shown_setting(d.name,
 
 priv fn shown_setting(name: str, value: str) -> str {
     if value.is_empty() { return if is_forwarding(name) || name == "UserMetadata" { "none" } else { "not told" } }
+    if is_forwarding(name) { return value.clone() }
     if name == "UserMetadata" { return decoded(value) }
     if name == "Status" { return status_word(value) }
     if is_duration(name) { return duration_text(value) }
@@ -472,7 +504,7 @@ pub fn SpaceDiff.notes(d: SpaceDiff) -> Vec<str> {
 }
 
 pub fn SpaceDiff.summary(d: SpaceDiff) -> str {
-    if d.compared == 0 && !d.has_differences() { return if d.filter.is_empty() { "There is nothing to compare." } else { "Nothing matches '${d.filter}'." } }
+    if d.compared == 0 && d.is_same() { return if d.filter.is_empty() { "There is nothing to compare." } else { "Nothing matches '${d.filter}'." } }
     let both = if d.compared == 0 { "Nothing is in both." } else if d.compared == 1 { "1 queue, topic or subscription is in both." } else { "${d.compared} queues, topics and subscriptions are in both." }
     if d.is_same() { return "No differences. $both" }
     if !d.has_differences() { return "No differences found, but not everything could be compared. $both" }
@@ -538,7 +570,7 @@ pub fn SpaceDiff.to_json(d: SpaceDiff) -> str {
         w.field_str("path", c.path)
         w.key("settings")
         w.begin_array()
-        for x in c.settings { write_sides(mut w, x.name, "", (x.left.clone(), x.right.clone())) }
+        for x in c.settings { write_sides(mut w, x.name, "", if x.name == "UserMetadata" { (decoded(x.left), decoded(x.right)) } else { (x.left.clone(), x.right.clone()) }) }
         w.end_array()
         w.key("filters")
         w.begin_array()

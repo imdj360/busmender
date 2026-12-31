@@ -183,3 +183,31 @@ test "the comparison is saved as a web page, and the dialog says where" {
         assert s.save_report("/nowhere") && s.comparing.save_failed && s.comparing.saved.contains("Could not save")
     }
 }
+
+test "a namespace is not offered for comparing with itself" {
+    let s = two_namespaces()
+    s.connect("Endpoint=sb://PROD.servicebus.windows.net/;SharedAccessKeyName=k;SharedAccessKey=one-queue;EntityPath=orders")
+    s.pending_read = .None
+    s.pending_listings = []
+    assert s.parked.len() == 2
+    spaces(mut s, .Open)
+    assert s.modal == .CompareSpaces && s.compare_choices().len() == 1
+    send_msg(mut s, .CloseModal)
+    for n in s.parked.clone() { if n.config.endpoint_host.starts_with("dev") { send_msg(mut s, .InNamespace { id: n.id, act: .Close }) } }
+    assert s.parked.len() == 1 && s.can_copy_across()
+    spaces(mut s, .Open)
+    assert s.modal != .CompareSpaces
+}
+
+test "only a part of a very long comparison is drawn, and only then it says so" {
+    let rules: Vec<sb_core.RuleDiff> = []
+    for i in 0..3000 { rules.push(sb_core.RuleDiff { name: "r$i", part: .Rule, left: "1=1", right: "" }) }
+    for (count, capped) in [(SPACE_LINES - 2, false), (SPACE_LINES - 1, true), (3000u64, true)] {
+        let s = comparing()
+        s.comparing.started = true
+        s.comparing.diff = .Some(sb_core.SpaceDiff { compared: 1, changed: [sb_core.EntityDiff { kind: .Subscription, path: "t/Subscriptions/s", rules: rules.slice(0, count) }] })
+        // The heading and the name of the subscription take two lines.
+        let (rows, more) = s.comparing.space_lines()
+        assert more == capped && rows.len() == SPACE_LINES
+    }
+}

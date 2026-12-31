@@ -69,3 +69,12 @@ test "how long duplicates are remembered is left out where they are not detected
         assert run.result().to_html(ReportEnd { name: "s", address: "a" }, "").contains("Duplicates are remembered for") == (on == "true")
     }
 }
+
+test "an entity that a list names twice is in the overview once" {
+    let twice = shop()
+    twice.entities.push(described(.Queue, "ARCHIVE", []))
+    twice.entities.push(described(.Topic, "orders", []))
+    let run = OverviewRun.start()
+    finish_reading(mut run, twice)
+    assert run.answered == 3 && run.result().summary() == "2 queues, 1 topic and 1 subscription. 1 is paused."
+}

@@ -130,7 +130,7 @@ fn draw_menu(s: AppState, mut v: ui.View<Msg>) needs { Look } {
                 draw_menu_item(mut v, "btn_cancel_all", "Cancel All Scheduled…", if some { col_red() } else { col_text_muted() }, .CancelAll { act: .Ask })
             }
             draw_divider_h(mut v, "log_div")
-            if s.can_copy_across() { draw_menu_item(mut v, "btn_compare_spaces", "Compare Namespaces…", col_text(), .CompareSpaces { act: .Open }) }
+            if s.config.mode != .Demo && !s.compare_choices().is_empty() { draw_menu_item(mut v, "btn_compare_spaces", "Compare Namespaces…", col_text(), .CompareSpaces { act: .Open }) }
             draw_menu_item(mut v, "btn_overview", "Save Overview", col_text(), .SaveOverview)
             draw_menu_item(mut v, "btn_log", "Log of Changes…", col_text(), .Log { act: .Open })
         }

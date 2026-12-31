@@ -177,3 +177,13 @@ test "create refuses what an entity cannot have" {
         assert SettingNotes.noted().is_empty()
     }
 }
+
+test "a new queue does not take over a forward to itself" {
+    provide { sb_core.MemRead(settings_store()?), NotedSettings } {
+        let why = act("create inventory-sync --like orders") catch {
+            UsageError { detail } => Output { text: detail }
+            e => Output { text: sb_core.error_text(e) }
+        }
+        assert why.text.contains("inventory-sync cannot forward to itself") && SettingNotes.noted().is_empty()
+    }
+}

@@ -183,6 +183,9 @@ priv fn kind_word(kind: sb_core.EntityKind) -> str {
 priv fn check_new(kind: sb_core.EntityKind, path: str, asked: Vec<sb_core.EntitySetting>, all: Vec<sb_core.EntitySetting>) fails { sb_core.SbError } {
     for a in asked {
         if !sb_core.has_setting(kind, a.name) { fail sb_core.SbError.Refused { detail: "a ${kind_word(kind)} has no ${label_of(a.name)}" } }
+    }
+    // Also a forward that comes with the settings of another entity.
+    for a in all {
         if sb_core.is_forwarding(a.name) && std.text.eq_ignore_ascii_case(a.value, path) { fail sb_core.SbError.Refused { detail: "$path cannot forward to itself" } }
     }
     if setting_of(all, "RequiresSession") == "true" && !setting_of(all, "ForwardTo").is_empty() {

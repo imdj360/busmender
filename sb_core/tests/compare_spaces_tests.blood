@@ -220,3 +220,65 @@ test "the summary leaves out what is not there, and speaks of one thing in the s
     assert SpaceDiff { compared: 0, only_left: [plain_queue("a")] }.summary() == "1 is only on one side. Nothing is in both."
     assert SpaceDiff { compared: 1, skipped: 1 }.notes() == ["Stopped early: 1 topic or subscription was not compared in full."]
 }
+
+test "a duration that no clock can hold is compared as text" {
+    let huge = "P${"922337107200D".repeat(232)}"
+    let left = described(.Queue, "q", [("LockDuration", huge)])
+    let right = described(.Queue, "q", [("LockDuration", "PT1M")])
+    assert compared_spaces(FakeSpace { entities: [left] }, FakeSpace { entities: [right] }, "").changed.len() == 1
+}
+
+test "nothing is said to match only when everything was read" {
+    let whole = topic_space([], [])
+    let part = compared_spaces(whole, FakeSpace { entities: whole.entities.clone() }, "billing")
+    assert part.compared == 0 && part.unread.len() == 1
+    assert part.summary() == "No differences found, but not everything could be compared. Nothing is in both."
+    let run = CompareRun.start("billing")
+    for _ in 0..2 {
+        let .Some(read) = run.take() else { assert false; return }
+        run.answer(read, whole.answer(read.part))
+    }
+    run.stop()
+    assert run.result().summary().starts_with("No differences found, but not everything")
+}
+
+test "what cannot be read of a filter is told next to another difference of it" {
+    let a = SubscriptionRule { name: "m", filter: .Match { conditions: [] }, action: "SET x = 1", fixed: "the value of size is not text" }
+    let b = SubscriptionRule { name: "m", filter: .Match { conditions: [] }, fixed: "the value of size is not text" }
+    let d = compared_spaces(topic_space([], [a]), topic_space([], [b]), "")
+    assert d.changed.len() == 1 && d.unread.len() == 1
+}
+
+test "a list that ends in the middle of an entry is refused, wherever it was cut" {
+    let entry = "<entry><title>orders</title><content><QueueDescription><ForwardTo/></QueueDescription></content></entry>"
+    for cut in ["<feed>$entry<entry><title>b</title><content><QueueDescription><ForwardTo/>", "<feed>$entry<link/>", "<feed><entry/>", "<feed>$entry<entry></feed>"] {
+        assert (try parse_descriptions(cut, .Queue, "")).is_err()
+    }
+    assert parse_descriptions("<?xml version=\"1.0\"?><feed xmlns=\"x\" />", .Queue, "")?.is_empty()
+}
+
+test "a queue named true is a name, and notes are JSON as the user wrote them" {
+    let left = described(.Queue, "q", [("ForwardTo", "true"), ("UserMetadata", "A &amp; B")])
+    let right = described(.Queue, "q", [("ForwardTo", "false")])
+    let d = compared_spaces(FakeSpace { entities: [left] }, FakeSpace { entities: [right] }, "")
+    assert d.report("l", "r").contains("Forward messages to: true → false") && d.to_json().contains("\"left\": \"A & B\"")
+}
+
+test "filters of two kinds with the same text say which kind they are" {
+    let sql = sql_rule("f", "a=1")
+    let exact = SubscriptionRule { name: "f", filter: .Match { conditions: [MessageProp { key: "a", value: "1" }] } }
+    assert compared_spaces(topic_space([], [sql]), topic_space([], [exact]), "").report("l", "r").contains("Filter f: SQL a=1 → Match a=1")
+}
+
+test "an entity that a list names twice is compared once" {
+    let twice = topic_space([("LockDuration", "PT1M")], [sql_rule("eu", "1=1")])
+    twice.entities.push(described(.Topic, "orders", []))
+    twice.entities.push(plain_queue("old"))
+    twice.entities.push(plain_queue("old"))
+    let run = CompareRun.start("")
+    finish_comparing(mut run, twice, topic_space([("LockDuration", "PT1M")], [sql_rule("eu", "1=1")]))
+    let d = run.result()
+    assert d.compared == 2 && d.only_left.len() == 1 && run.answered == 6 && d.unread.is_empty()
+    let other = compared_spaces(topic_space([], []), twice, "")
+    assert other.only_right.len() == 1
+}

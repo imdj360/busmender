@@ -494,7 +494,7 @@ priv fn command_of(call: mcp.Tool.Call) -> Command fails { UsageError } {
         }
         "try_filter" => {
             let a = call.decode<TryFilterArgs>() catch { e => fail bad_arguments(e) }
-            .TryFilter { entity: a.entity ?? "", filter: filter_to_try(a.sql, a.r#match ?? [])?, max: checked_max(a.max ?? sb_core.TRY_REACH.to_u64(), sb_core.TRY_REACH.to_u64())? }
+            .TryFilter { entity: a.entity ?? "", filter: filter_to_try(a.sql, a.r#match)?, max: checked_max(a.max ?? sb_core.TRY_REACH.to_u64(), sb_core.TRY_REACH.to_u64())? }
         }
         "list_sessions" => {
             let a = call.decode<SessionsArgs>() catch { e => fail bad_arguments(e) }
@@ -504,8 +504,9 @@ priv fn command_of(call: mcp.Tool.Call) -> Command fails { UsageError } {
     }
 }
 
-priv fn filter_to_try(sql: Option<str>, conditions: Vec<str>) -> sb_core.RuleFilter fails { UsageError } {
-    if (sql is .Some(_)) != conditions.is_empty() { fail UsageError { detail: "give either sql or match" } }
+priv fn filter_to_try(sql: Option<str>, given: Option<Vec<str>>) -> sb_core.RuleFilter fails { UsageError } {
+    let conditions: Vec<str> = given ?? []
+    if (sql is .Some(_)) == (given is .Some(_)) || (sql is .None && conditions.is_empty()) { fail UsageError { detail: "give either sql or match" } }
     if sql is .Some(expression) { return .Sql { expression: expression.clone() } }
     try {
         let read: Vec<sb_core.MessageProp> = []

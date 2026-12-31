@@ -7,7 +7,7 @@ const ACROSS_BATCH: u64 = 50
 /// the target.
 fn run_copy_across(call: Invocation, source: sb_core.ConnectionConfig, target: sb_core.ConnectionConfig, name: str) -> Output needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, sb_client.AccessTokens, sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let .CopyAcross { entity, sub_queue, seqs, target: to, confirmed, .. } = call.command else { return Output { text: "" } }
-    if same_namespace(source, target) {
+    if sb_core.is_same_namespace(source, target) {
         fail sb_core.SbError.Unsupported { detail: "both ends are the same namespace, and copy is for another one. 'busmender replay' and 'busmender move' work within one" }
     }
     let problem = if sb_core.send_target(to) == to { "" } else { "only its topic can send to a subscription. Choose ${sb_core.send_target(to)}" }
@@ -23,10 +23,6 @@ fn run_copy_across(call: Invocation, source: sb_core.ConnectionConfig, target: s
         return out
     }
     preview_copy(source, entity, sub_queue, seqs, to, name, new_ids, call.json)?
-}
-
-priv fn same_namespace(a: sb_core.ConnectionConfig, b: sb_core.ConnectionConfig) -> bool {
-    a.mode == b.mode && std.text.eq_ignore_ascii_case(a.display_target(), b.display_target())
 }
 
 fn needs_session(target: str) -> bool needs { sb_core.ServiceBusRead } {

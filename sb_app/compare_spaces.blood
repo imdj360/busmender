@@ -52,9 +52,9 @@ pub fn CompareSpaces.is_busy(c: CompareSpaces) -> bool { c.running > 0 || c.run.
 fn AppState.on_compare_spaces(mut s: AppState, move act: CompareSpacesAct) {
     match move act {
         .Open => {
-            if !s.can_copy_across() { return }
+            let others = s.compare_choices()
+            if others.is_empty() { return }
             s.comparing = CompareSpaces {}
-            let others = s.copy_spaces(s.config)
             if others.len() == 1 { s.comparing.chosen = .Some(others[0].id) }
             s.modal = .CompareSpaces
         }
@@ -100,9 +100,14 @@ pub fn AppState.save_report(mut s: AppState, dir: str) -> bool needs { std.sys.F
     true
 }
 
+/// The open namespaces to compare the one in use with.
+fn AppState.compare_choices(s: AppState) -> Vec<Namespace> {
+    s.copy_spaces(s.config).filter { n => !sb_core.is_same_namespace(n.config, s.config) }
+}
+
 priv fn AppState.compare_with(s: AppState) -> Option<Namespace> {
     let .Some(id) = s.comparing.chosen else { return .None }
-    for n in s.copy_spaces(s.config) { if n.id == id { return .Some(n.clone()) } }
+    for n in s.compare_choices() { if n.id == id { return .Some(n.clone()) } }
     .None
 }
 
@@ -167,7 +172,7 @@ fn draw_compare_spaces_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     let (backdrop_st, card_st) = dialog_styles(mut v)
     let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
     let c = s.comparing
-    let others = s.copy_spaces(s.config)
+    let others = s.compare_choices()
     let other = s.compare_with()
     let status = s.compare_status()
     let failed = c.run.failed is .Some(_)
@@ -200,7 +205,7 @@ fn draw_compare_spaces_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             }
             if !status.is_empty() { v.text_box("cs_status", status, .Fill, .Hug, text_style(mut v, if failed { col_red() } else { col_text() }, font_semibold(12.5))) }
             if c.diff is .Some(d) && (d.has_differences() || !d.unread.is_empty() || !d.notes().is_empty()) {
-                v.scroll("cs_list", ui.Box { w: .Fill, h: ui.Sizing.fixed(list_h), gap: 2.0 }) { mut v => draw_space_diff(c, d, mut v) }
+                v.scroll("cs_list", ui.Box { w: .Fill, h: ui.Sizing.fixed(list_h), gap: 2.0 }) { mut v => draw_space_diff(c, mut v) }
             }
             if !c.saved.is_empty() { v.text_box("cs_saved", if c.save_failed { c.saved.clone() } else { "Saved as ${c.saved}. Open it in any browser." }, .Fill, .Hug, text_style(mut v, if c.save_failed { col_red() } else { col_text_secondary() }, font_regular(12.0))) }
             v.row("cs_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -215,47 +220,70 @@ fn draw_compare_spaces_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     }
 }
 
-priv fn draw_space_diff(c: CompareSpaces, d: sb_core.SpaceDiff, mut v: ui.View<Msg>) needs { Look } {
+/// One line of a comparison on screen.
+priv enum SpaceLine {
+    Note { text: str }
+    Heading { text: str }
+    Only { text: str }
+    Entity { text: str }
+    Values { label: str, left: str, right: str }
+}
+
+/// The lines to draw, and whether some were left out.
+fn CompareSpaces.space_lines(c: CompareSpaces) -> (Vec<SpaceLine>, bool) {
+    let out: Vec<SpaceLine> = []
+    let .Some(d) = c.diff else { return (out, false) }
+    for n in d.notes() { out.push(.Note { text: n.clone() }) }
+    if !d.unread.is_empty() { out.push(.Heading { text: "Could not compare" }) }
+    for u in d.unread { out.push(.Note { text: sb_core.message_preview(u.text(c.left_name, c.right_name), COMPARE_CHARS) }) }
+    for (name, list) in [(c.left_name.clone(), d.only_left.clone()), (c.right_name.clone(), d.only_right.clone())] {
+        if !list.is_empty() { out.push(.Heading { text: "Only in $name" }) }
+        for e in list {
+            if out.len() > SPACE_LINES { break }
+            out.push(.Only { text: "${e.kind.word()} ${e.path}" })
+        }
+    }
+    if !d.changed.is_empty() { out.push(.Heading { text: "Different: ${c.left_name} on the left, ${c.right_name} on the right" }) }
+    for x in d.changed {
+        if out.len() > SPACE_LINES { break }
+        out.push(.Entity { text: "${x.kind.word()} ${x.path}" })
+        for y in x.settings { out.push(line_of(y.label(), y.values())) }
+        for y in x.rules {
+            if out.len() > SPACE_LINES { break }
+            out.push(line_of(y.label(), y.values()))
+        }
+    }
+    let more = out.len() > SPACE_LINES
+    if more { out = out.slice(0, SPACE_LINES) }
+    (out, more)
+}
+
+priv fn line_of(label: str, values: (str, str)) -> SpaceLine {
+    let (left, right) = values
+    .Values { label: label.clone(), left: sb_core.message_preview(left, COMPARE_CHARS), right: sb_core.message_preview(right, COMPARE_CHARS) }
+}
+
+priv fn draw_space_diff(c: CompareSpaces, mut v: ui.View<Msg>) needs { Look } {
     let text_st = text_style(mut v, col_text(), font_regular(12.0))
     let muted_st = text_style(mut v, col_text_muted(), font_regular(11.5))
     let note_st = text_style(mut v, col_alert(), font_regular(12.0))
-    let line: u64 = 0
-    for n in d.notes() {
-        v.row_ix(line, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text_box("note", n, .Fill, .Hug, note_st) }
-        line += 1
-    }
-    if !d.unread.is_empty() { draw_heading(mut v, "cs_unread", "Could not compare") }
-    for u in d.unread {
-        if line >= SPACE_LINES { break }
-        v.row_ix(line, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text_box("unread", sb_core.message_preview(u.text(c.left_name, c.right_name), COMPARE_CHARS), .Fill, .Hug, note_st) }
-        line += 1
-    }
-    for (key, name, list) in [("cs_left", c.left_name.clone(), d.only_left.clone()), ("cs_right", c.right_name.clone(), d.only_right.clone())] {
-        if list.is_empty() || line >= SPACE_LINES { continue }
-        draw_heading(mut v, key, "Only in $name")
-        for e in list {
-            if line >= SPACE_LINES { break }
-            v.row_ix(line, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text_box("only", "${e.kind.word()} ${e.path}", .Fill, .Hug, text_st) }
-            line += 1
+    let (rows, more) = c.space_lines()
+    for i in 0..rows.len() {
+        v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            match rows[i] {
+                .Note { text } => v.text_box("note", text, .Fill, .Hug, note_st)
+                .Heading { text } => draw_heading(mut v, "heading", text)
+                .Only { text } => v.text_box("only", text, .Fill, .Hug, text_st)
+                .Entity { text } => {
+                    v.spacer("gap", .Fill, ui.Sizing.fixed(6.0))
+                    v.text_box("entity", text, .Fill, .Hug, text_style(mut v, col_text(), font_semibold(12.5)))
+                }
+                .Values { label, left, right } => {
+                    v.text("label", label, muted_st)
+                    draw_sides(mut v, "values", .Some(left.clone()), .Some(right.clone()), true)
+                }
+            }
         }
     }
-    if !d.changed.is_empty() && line < SPACE_LINES { draw_heading(mut v, "cs_changed", "Different: ${c.left_name} on the left, ${c.right_name} on the right") }
-    for x in d.changed {
-        if line >= SPACE_LINES { break }
-        v.col_ix(line, ui.Box { w: .Fill, h: .Hug, gap: 1.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 6.0, bottom: 0.0 } }) { mut v =>
-            v.text_box("entity", "${x.kind.word()} ${x.path}", .Fill, .Hug, text_style(mut v, col_text(), font_semibold(12.5)))
-            for i in 0..x.settings.len() { draw_two_values(mut v, i, x.settings[i].label(), x.settings[i].values(), muted_st) }
-            for i in 0..x.rules.len() { draw_two_values(mut v, 100 + i, x.rules[i].label(), x.rules[i].values(), muted_st) }
-        }
-        line += 1 + x.settings.len() + x.rules.len()
-    }
-    if line >= SPACE_LINES { v.text("cs_capped", "This is only the first part. Copy Report has everything.", note_st) }
-}
-
-priv fn draw_two_values(mut v: ui.View<Msg>, ix: u64, label: str, values: (str, str), label_st: ui.StyleId) needs { Look } {
-    let (left, right) = values
-    v.col_ix(ix, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-        v.text("label", label, label_st)
-        draw_sides(mut v, "values", .Some(sb_core.message_preview(left, COMPARE_CHARS)), .Some(sb_core.message_preview(right, COMPARE_CHARS)), true)
-    }
+    if more { v.text("cs_capped", "This is only the first part. Copy Report and Save Report have everything.", note_st) }
 }

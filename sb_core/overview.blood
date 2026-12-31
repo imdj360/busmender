@@ -60,7 +60,7 @@ pub fn OverviewRun.answer(mut r: OverviewRun, read: CompareRead, answer: Compare
         r.found.filters.push(SubscriptionFilters { path: subscription.clone(), rules: answer.rules.clone() })
         return
     }
-    for e in answer.entities {
+    for e in distinct(answer.entities) {
         r.found.entities.push(e.clone())
         match e.kind {
             .Queue => ()
