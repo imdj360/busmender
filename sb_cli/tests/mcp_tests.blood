@@ -41,12 +41,12 @@ test "a client from before July 2026 can connect" {
     assert answers[1].contains("\"list_entities\"")
 }
 
-test "a current client finds four tools, all marked read-only" {
+test "a current client finds eight tools, all marked read-only" {
     let answers = served(["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$META}}"], demo_store(), "")?
     assert answers.len() == 1
-    for name in ["list_entities", "peek_messages", "count_dead_letter_reasons", "trace_messages"] { assert answers[0].contains("\"name\":\"$name\"") }
-    assert answers[0].split("\"inputSchema\"").len() == 5
-    assert answers[0].split("\"readOnlyHint\":true").len() == 5
+    for name in ["list_entities", "peek_messages", "count_dead_letter_reasons", "trace_messages", "entity_settings", "list_filters", "try_filter", "list_sessions"] { assert answers[0].contains("\"name\":\"$name\"") }
+    assert answers[0].split("\"inputSchema\"").len() == 9
+    assert answers[0].split("\"readOnlyHint\":true").len() == 9 && answers[0].split("\"idempotentHint\":true").len() == 9 && answers[0].split("\"openWorldHint\":true").len() == 9
 }
 
 test "tools answer with JSON" {
@@ -149,8 +149,8 @@ test "an assistant can send, but not purge" {
         defer b.stop()
         provide { sb_core.MemRead(store_with(2, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
             let list = served_with_changes(["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$META}}"])?
-            assert list.split("\"inputSchema\"").len() == 8
-            assert list.split("\"readOnlyHint\":true").len() == 5 && list.split("\"destructiveHint\":true").len() == 4
+            assert list.split("\"inputSchema\"").len() == 12
+            assert list.split("\"readOnlyHint\":true").len() == 9 && list.split("\"destructiveHint\":true").len() == 4
             assert !list.contains("purge") && !list.contains("delete_messages") && !list.contains("cancel_scheduled")
             assert list.contains("not from here")
             let sent = served_with_changes([tool_call(r#""name":"send_message","arguments":{"body":"hi","message_id":"m9","subject":"Paid","properties":["tenant=acme","amount:number=5"]}"#)])?
@@ -223,8 +223,8 @@ test "deleting needs its own option" {
             assert b.dlq_remaining() == 2
 
             let list = served_with_deletes([list_request()])?
-            assert list.split("\"inputSchema\"").len() == 10
-            assert list.split("\"readOnlyHint\":true").len() == 5 && list.split("\"destructiveHint\":true").len() == 6
+            assert list.split("\"inputSchema\"").len() == 14
+            assert list.split("\"readOnlyHint\":true").len() == 9 && list.split("\"destructiveHint\":true").len() == 6
             assert list.contains("\"delete_messages\"") && list.contains("\"cancel_scheduled_messages\"")
             assert !list.contains("purge") && !list.contains("delete_entity") && !list.contains("filter_")
             assert !list.contains("not from here")
@@ -286,5 +286,110 @@ test "an assistant cancels scheduled messages only after confirmation" {
             let done = served_with_deletes([tool_call(r#""name":"cancel_scheduled_messages","arguments":{"sequence_numbers":[1001],"confirm":true}"#)])?
             assert text_of(done)?.contains("\"cancelled\": 1") && b.scheduled() == 0
         }
+    }
+}
+
+const BILLED: str = "order-events/Subscriptions/shipping-sub"
+
+test "an assistant can read settings" {
+    let store = demo_store()
+    store.update_entity("orders", [sb_core.EntitySetting { name: "Status", value: "SendDisabled" }])?
+    let text = text_of(call("entity_settings", r#"{"entity":"orders"}"#, store, "")?)?
+    assert text.contains("\"status\": \"no-sending\"") && text.contains("\"forwardTo\": null") && text.contains("\"sessions\": false")
+    assert text_of(call("entity_settings", "{}", demo_store(), "payments")?)?.contains("\"sessions\": true")
+    let unknown = call("entity_settings", r#"{"entity":"nope"}"#, demo_store(), "")?
+    assert unknown.contains("\"isError\":true") && unknown.contains("nope")
+}
+
+test "an assistant can read filters, and learns what is not shown" {
+    let store = demo_store()
+    for b in mut store.buckets {
+        if b.entity.path != BILLED { continue }
+        b.rules.push(sb_core.SubscriptionRule { name: "typed", filter: .Match { conditions: [sb_core.MessageProp { key: "amount", value: "5" }] }, fixed: "the value of amount is not text (int)" })
+        b.rules.push(sb_core.SubscriptionRule { name: "all", filter: .Sql { expression: "1=1" } })
+    }
+    let answer = call("list_filters", "{\"entity\":\"$BILLED\"}", store, "")?
+    let text = text_of(answer)?
+    assert text.contains("\"sys.Label\": \"OrderCreated\"") && text.contains("\"sql\": \"priority = 'urgent'\"")
+    assert text.contains("\"cannotChangeBecause\": \"the value of amount is not text (int)\"")
+    assert text.split("cannotChangeBecause").len() == 2
+    assert answer.contains("'all' matches every message") && !answer.contains("dead letters were counted")
+    let refused = call("list_filters", r#"{"entity":"orders"}"#, demo_store(), "")?
+    assert refused.contains("\"isError\":true") && refused.contains("orders is not a subscription")
+}
+
+test "an assistant gets at most 50 filters, and advice about all of them" {
+    let store = demo_store()
+    for b in mut store.buckets {
+        if b.entity.path != BILLED { continue }
+        b.rules = []
+        for i in 0..59u64 { b.rules.push(sb_core.SubscriptionRule { name: "r$i", filter: .Sql { expression: "a = $i" } }) }
+        b.rules.push(sb_core.SubscriptionRule { name: "all", filter: .Sql { expression: "1=1" } })
+    }
+    let answer = call("list_filters", "{\"entity\":\"$BILLED\"}", store, "")?
+    assert text_of(answer)?.split("\"canChange\"").len() == 51
+    assert answer.contains("These are the first 50 of 60 filters") && answer.contains("'all' matches every message")
+}
+
+test "an assistant can try a filter" {
+    let answer = call("try_filter", "{\"entity\":\"$BILLED\",\"sql\":\"sys.MessageId = 'evt-4990'\"}", demo_store(), "")?
+    let text = text_of(answer)?
+    assert text.contains("\"total\": 2") && text.contains("\"matched\": 1")
+    assert answer.contains("Azure decides what is really delivered") && !answer.contains("this Mac")
+    assert text_of(call("try_filter", "{\"entity\":\"$BILLED\",\"match\":[\"sys.subject=OrderCreated\"]}", demo_store(), "")?)?.contains("\"matched\": 2")
+}
+
+test "a filter that cannot be tried is an error to an assistant" {
+    for pair in [
+        ("{\"entity\":\"$BILLED\"}", "give either sql or match"),
+        ("{\"entity\":\"$BILLED\",\"sql\":\"a=1\",\"match\":[\"a=1\"]}", "give either sql or match"),
+        ("{\"entity\":\"$BILLED\",\"match\":[\"a\"]}", "a condition looks like key=value"),
+        ("{\"entity\":\"$BILLED\",\"sql\":\"newid() = 1\"}", "cannot be tried here"),
+        ("{\"entity\":\"$BILLED\",\"sql\":\"a=1\",\"max\":0}", "max must be from 1 to 100"),
+        ("{\"entity\":\"$BILLED\",\"sql\":\"a=1\",\"max\":101}", "max must be from 1 to 100"),
+        ("{\"entity\":\"orders\",\"sql\":\"a=1\"}", "is not a subscription"),
+    ] {
+        let (arguments, reason) = pair
+        let answer = call("try_filter", arguments, demo_store(), "")?
+        assert answer.contains("\"isError\":true") && answer.contains(reason)
+    }
+}
+
+test "an assistant can list sessions, at most 50" {
+    let answer = call("list_sessions", r#"{"entity":"payments"}"#, demo_store(), "")?
+    assert text_of(answer)?.contains("\"sessionId\": \"acct-117\"")
+    assert answer.contains("Sessions without messages cannot be found") && !answer.contains("dead letters were counted")
+    let store = demo_store()
+    for b in mut store.buckets {
+        if b.entity.path != "payments" { continue }
+        b.active = []
+        b.dlq = []
+        for i in 0..60u64 { b.active.push(sb_core.ServiceBusMessage { sequence_number: 5000 + i, session_id: "s$i" }) }
+    }
+    let many = call("list_sessions", r#"{"entity":"payments"}"#, store, "")?
+    assert text_of(many)?.split("\"sessionId\"").len() == 51
+    assert many.contains("the 50 sessions with the most messages to receive, of 60")
+    assert call("list_sessions", r#"{"entity":"payments","max":10}"#, store, "")?.contains("Looked at the first 10 waiting")
+}
+
+test "the read tools refuse unknown fields and too much" {
+    for pair in [
+        ("entity_settings", r#"{"entity":"orders","key":true}"#), ("list_filters", "{\"entity\":\"$BILLED\",\"max\":5}"),
+        ("try_filter", "{\"entity\":\"$BILLED\",\"sql\":\"a=1\",\"save\":true}"), ("list_sessions", r#"{"entity":"payments","clear":true}"#),
+        ("list_sessions", r#"{"entity":"payments","max":1001}"#), ("entity_settings", "{}"), ("list_filters", "{}"), ("list_sessions", "{}"),
+        ("session_state", r#"{"entity":"payments"}"#), ("policies", r#"{"entity":"orders"}"#),
+    ] {
+        let (tool, arguments) = pair
+        let answer = call(tool, arguments, demo_store(), "")?
+        assert answer.contains("\"isError\":true") || answer.contains("\"error\"")
+    }
+}
+
+test "the read tools answer as the command line does" {
+    for pair in [("entity_settings", "settings orders --json"), ("list_filters", "filters $BILLED --json"), ("list_sessions", "sessions payments --json")] {
+        let (tool, line) = pair
+        let words = line.split(" ")
+        let printed = provide { sb_core.MemRead(demo_store()) } { run_command(parse_args(words)?, true)?.text }
+        assert text_of(call(tool, "{\"entity\":\"${words[1]}\"}", demo_store(), "")?)? == printed
     }
 }

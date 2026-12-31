@@ -37,7 +37,8 @@ const HELP: str = """
       saved                Names of the connections saved by the app
       templates            Names of the message templates saved by the app
       log                  What BusMender changed, newest first (--max, default 50; --json)
-      mcp                  Let an AI assistant use list, peek, reasons and trace (MCP over standard input)
+      mcp                  Let an AI assistant use list, peek, reasons, trace, settings, filters,
+                           try-filter and sessions (MCP over standard input)
                            --allow-changes also lets it replay dead letters, send and move
                            --allow-deletes also lets it delete chosen messages and cancel
                            scheduled ones, which cannot be undone; it includes --allow-changes

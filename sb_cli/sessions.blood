@@ -1,9 +1,14 @@
 namespace sb_cli
 
-fn list_sessions(entity: str, max: u32, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+/// Shows at most `limit` sessions, or all when it is 0.
+fn list_sessions(entity: str, max: u32, json: bool, limit: u64) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let found = sb_core.find_sessions(entity, max)?
     let notes: Vec<str> = []
     if found.sessions.is_empty() { notes.push("No message with a session ID was found.") }
+    if limit > 0 && found.sessions.len() > limit {
+        notes.push("These are the $limit sessions with the most messages to receive, of ${found.sessions.len()}.")
+        found.sessions = found.sessions.slice(0, limit)
+    }
     let reach = found.reach_note()
     if !reach.is_empty() { notes.push(reach) }
     notes.push("Sessions without messages cannot be found.")

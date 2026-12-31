@@ -108,8 +108,8 @@ pub struct Invocation {
     json: bool = false
     /// Longest message body to return, in bytes; 0 for no limit.
     body_limit: u64 = 0
-    /// Most messages that a trace returns; 0 for no limit.
-    trace_limit: u64 = 0
+    /// Most messages, filters or sessions that a trace or a list returns; 0 for no limit.
+    result_limit: u64 = 0
     /// The template to fill a message from, and the options that were given with it.
     template: str = ""
     typed: Vec<str> = []

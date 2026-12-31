@@ -123,7 +123,7 @@ Results go to standard output and everything else to standard error, so the JSON
 
 ### From an AI assistant
 
-`busmender mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with four read-only tools: list entities, peek at messages, count dead letters by reason, and trace a correlation ID through every queue. For example, in Claude Code:
+`busmender mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with eight read-only tools. An assistant can list entities, peek at messages, count dead letters by reason, and trace a correlation ID through every queue. To find out why a message did not arrive, it can also read the settings of an entity and the filters of a subscription, try a filter on the messages that are there, and list sessions. For example, in Claude Code:
 
 ```sh
 claude mcp add busmender -- "$PWD/target/busmender" mcp --saved prod

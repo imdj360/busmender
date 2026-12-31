@@ -18,7 +18,7 @@ pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_co
     let json = call.json
     match call.command {
         .Help | .Saved | .Templates | .Log { .. } | .Mcp { .. } | .Send { .. } | .Import { .. } | .AddFilter { .. } | .ChangeFilter { .. } | .CopyAcross { .. } | .Create { .. } | .Policies { .. } | .AddPolicy { .. } | .DeletePolicy { .. } | .RenewPolicy { .. } | .PolicyConnection { .. } | .SessionState { .. } => Output { text: "" }
-        .Sessions { entity, max } => list_sessions(entity, max, json)?
+        .Sessions { entity, max } => list_sessions(entity, max, json, call.result_limit)?
         .Replay { entity, pick, first, .. } => preview_replay(plan_replay(entity, pick, first)?, json)
         .Purge { entity, sub_queue, seqs, .. } if !seqs.is_empty() => preview_chosen(entity, sub_queue, seqs, json)?
         .Purge { entity, sub_queue: .DeadLetter, .. } => preview_purge(entity, json)?
@@ -26,7 +26,7 @@ pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_co
         .Move { entity, sub_queue, target, .. } => preview_move(entity, sub_queue, target, json)?
         .Cancel { entity, seqs, .. } => preview_cancel(entity, seqs, json)
         .CancelAll { entity, .. } => preview_cancel_all(entity, json)?
-        .Filters { entity } => list_filters(entity, json)?
+        .Filters { entity } => list_filters(entity, json, call.result_limit)?
         .TryFilter { entity, filter, max } => run_try_filter(entity, filter, max, json)?
         .DeleteFilter { entity, name, .. } => preview_delete_filter(entity, name, json)?
         .Delete { entity, .. } => preview_delete(entity, json)?
@@ -69,9 +69,9 @@ priv fn run_trace(call: Invocation, id: str, max: u32, counts_known: bool) -> Ou
     if hits.is_empty() {
         notes.push(if r.unread.is_empty() { "No message has this ID. Messages that a receiver finished are gone." } else { "No message with this ID was found, but not everything could be searched." })
     }
-    if call.trace_limit > 0 && hits.len() > call.trace_limit {
-        notes.push("These are the oldest ${call.trace_limit} of ${hits.len()} messages.")
-        hits = hits.slice(0, call.trace_limit)
+    if call.result_limit > 0 && hits.len() > call.result_limit {
+        notes.push("These are the oldest ${call.result_limit} of ${hits.len()} messages.")
+        hits = hits.slice(0, call.result_limit)
     }
     if !r.further.is_empty() { notes.push("Searched only the first $max messages of ${sb_core.labels_of(r.further, r.further.len())}. Use --max to search more.") }
     for u in r.unread { notes.push("Could not search ${u.place.label()}: ${u.error}") }

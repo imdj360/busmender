@@ -1,8 +1,15 @@
 namespace sb_cli
 
-fn list_filters(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+/// Shows at most `limit` filters, or all when it is 0.
+fn list_filters(entity: str, json: bool, limit: u64) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    if sb_core.send_target(entity) == entity { fail sb_core.SbError.Unsupported { detail: "$entity is not a subscription. Filters belong to subscriptions." } }
     let rules = sb_core.ServiceBusRead.rules(entity)?
     let note = sb_core.rules_note(rules)
+    if limit > 0 && rules.len() > limit {
+        let cut = "These are the first $limit of ${rules.len()} filters."
+        note = if note.is_empty() { cut } else { "$cut\n$note" }
+        rules = rules.slice(0, limit)
+    }
     if json { return Output { text: filters_to_json(rules), note } }
     if rules.is_empty() { return Output { text: "", note } }
     let rows: Vec<Vec<str>> = [["NAME", "KIND", "FILTER", "ACTION"]]
@@ -26,6 +33,7 @@ priv fn filters_to_json(rules: Vec<sb_core.SubscriptionRule>) -> str {
         }
         w.field_str("action", r.action)
         w.field_bool("canChange", r.can_change())
+        if !r.can_change() { w.field_str("cannotChangeBecause", r.fixed) }
         w.end_object()
     }
     w.end_array()

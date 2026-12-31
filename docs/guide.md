@@ -376,3 +376,12 @@ It never writes down message bodies, the values of properties, or keys. The file
 ## From the command line
 
 `busmender` does most of this without a window, for example in scripts. See [the README](../README.md#from-the-command-line), or run `busmender help`.
+
+## From an AI assistant
+
+`busmender mcp` lets an assistant look at one namespace, with eight tools that cannot change anything:
+
+- **Messages:** list the queues, topics and subscriptions, look at messages, count failures by reason, and follow one ID through all queues.
+- **Why a message did not arrive:** read the settings of an entity and the filters of a subscription, try a filter without saving it, and list the sessions that have messages.
+
+It cannot see keys or the state of a session. The assistant, and the company that runs it, see what it reads. [The README](../README.md#from-an-ai-assistant) shows how to add it, and how to allow more.
