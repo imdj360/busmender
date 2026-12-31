@@ -230,3 +230,8 @@ test "text is shortened to the width it has" {
     assert cut_to("ééééé", 3) == "éé…"
     assert cut_to("abc", 0) == "…"
 }
+
+test "the window can be asked for help" {
+    assert wants_help(["--light", "--help"]) && wants_help(["-h"]) && !wants_help(["--read-only"]) && !wants_help([])
+    assert WINDOW_HELP.contains("--read-only")
+}

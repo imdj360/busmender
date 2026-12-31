@@ -20,6 +20,7 @@ This guide starts with a five-minute tour on sample data, so you need no Azure a
 - [Copy messages to another namespace](#copy-messages-to-another-namespace)
 - [Compare two namespaces](#compare-two-namespaces)
 - [Save an overview of a namespace](#save-an-overview-of-a-namespace)
+- [Use the same queues in Microsoft's local emulator](#use-the-same-queues-in-microsofts-local-emulator)
 - [Create and change queues, topics and subscriptions](#create-and-change-queues-topics-and-subscriptions)
 - [Pause, forward and copy settings](#pause-forward-and-copy-settings)
 - [Access policies](#access-policies)
@@ -308,6 +309,8 @@ Click **···** at the top right, then **Save Overview**. BusMender reads the w
 The page starts with **Things to check**, if there are any: a forward to a queue that is missing or paused, forwarding in a circle, filters that have no effect, a topic without subscriptions, and settings that may surprise you.
 
 **How messages flow** draws the topics with their subscriptions, and what forwards to where. Click a box to go to its settings.
+
+![Topics, subscriptions and queues joined by arrows, with a missing and a paused queue marked](guide-map.png)
 
 It holds no messages, no message counts and no keys. It does hold the names of your queues, your filters and your user metadata, so share it with care.
 

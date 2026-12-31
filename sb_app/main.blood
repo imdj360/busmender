@@ -9,10 +9,27 @@ extern service WindowNative {
     fn title_double_click() = "sb_window_title_double_click"
 }
 
+const WINDOW_HELP: str = """
+    busmender-app opens the window of BusMender.
+
+      --emulator     Open Microsoft's local emulator, described by emulator/Config.json
+      --read-only    Start without the right to change anything
+      --light        Use light colours
+
+    To open a namespace at once, put its connection string in BUSMENDER_CONNECTION_STRING.
+    The command line is a program of its own: busmender --help
+    """
+
+fn wants_help(args: Vec<str>) -> bool { args.any { a => a == "--help" || a == "-h" } }
+
 pub fn main() -> u8 {
     let azure_folder = provide { std.sys.Host } { sb_client.azure_folder() }
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(sb_client.http_policy()), tls.Unaudited, sb_client.AmqpNative, sb_client.AzureCli(azure_folder), sb_vault.KeychainNative, ui.WindowHost, WindowNative, WindowPanel } {
         let args = std.os.args()
+        if wants_help(args) {
+            std.sys.Stdio.write_out("$WINDOW_HELP\n") catch { std.sys.IoError { .. } => return 1u8 }
+            return 0u8
+        }
         let cfg = sb_core.ConnectionConfig.demo()
         let read_only = true
         let force_read_only = false
