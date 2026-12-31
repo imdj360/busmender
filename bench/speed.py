@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Times BusMender's command line against Dispatched's on the same queue.
+"""Times BusMender's command line on a queue in Azure.
 
     pip install azure-servicebus
     export BUSMENDER_CONNECTION_STRING="Endpoint=sb://..."
-    python3 bench/compare.py ./target/busmender /path/to/dispatched
+    python3 bench/speed.py ./target/busmender
 
-It creates a queue named bench-*, and deletes it at the end. The two take turns, and swap who goes
-first in every round. After each purge and replay, Microsoft's own library counts what is left: a
-tool that is fast but loses messages stops the benchmark.
+It creates a queue named bench-*, and deletes it at the end. After each purge and replay,
+Microsoft's own library counts what is left, and lost messages stop the measurement.
 """
 import argparse
 import json
@@ -56,73 +55,59 @@ def left(client, **where):
     return count
 
 
-def run(command, env):
+def run(command):
     time.sleep(PAUSE)
     start = time.perf_counter()
-    done = subprocess.run(command, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    done = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     seconds = time.perf_counter() - start
     if done.returncode:
         raise SystemExit(f"{' '.join(command)}\nfailed: {done.stderr[:400]}")
     return seconds
 
 
-def compare(title, commands, rounds, env, prepare=lambda: None, check=lambda name: None):
-    times = {name: [] for name in commands}
+def measure(title, command, rounds, prepare=lambda: None, check=lambda: None):
+    times = []
     for n in range(rounds + 1):
-        for name in list(commands)[:: 1 if n % 2 else -1]:
-            prepare()
-            seconds = run(commands[name], env)
-            check(name)
-            if n:  # The first round only warms up.
-                times[name].append(seconds)
-    print(title)
-    for name, t in times.items():
-        print(f"  {name:<11} median {statistics.median(t):6.2f} s   from {min(t):.2f} to {max(t):.2f}   {len(t)} runs", flush=True)
+        prepare()
+        seconds = run(command)
+        check()
+        if n:  # The first round only warms up.
+            times.append(seconds)
+    print(f"{title:<33} median {statistics.median(times):6.2f} s   from {min(times):.2f} to {max(times):.2f}   {len(times)} runs", flush=True)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("busmender")
-    p.add_argument("dispatched")
     p.add_argument("--rounds", type=int, default=6)
     p.add_argument("--only", choices=["read", "purge", "replay"])
     args = p.parse_args()
-    connection = os.environ["BUSMENDER_CONNECTION_STRING"]
-    env = {**os.environ, "DISPATCHED_CONNECTION_STRING": connection}
-    client, admin = clients(connection)
-    ours, theirs = os.path.abspath(args.busmender), os.path.abspath(args.dispatched)
+    client, admin = clients(os.environ["BUSMENDER_CONNECTION_STRING"])
+    tool = os.path.abspath(args.busmender)
     failed = {"sub_queue": ServiceBusSubQueue.DEAD_LETTER}
 
-    def both(a, b):
-        return {"BusMender": [ours, *a], "Dispatched": [theirs, *b]}
-
     def expect(waiting, dead):
-        def check(name):
-            got = left(client), left(client, **failed)
-            if got != (waiting, dead):
-                raise SystemExit(f"{name} left {got[0]} waiting and {got[1]} dead letters, not {waiting} and {dead}")
-        return check
+        got = left(client), left(client, **failed)
+        if got != (waiting, dead):
+            raise SystemExit(f"{got[0]} waiting and {got[1]} dead letters are left, not {waiting} and {dead}")
 
     admin.create_queue(QUEUE, lock_duration="PT5M")
     try:
         if args.only in (None, "purge"):
-            compare("Delete 100 dead letters", both(["purge", QUEUE, "--yes"], ["dlq", "purge", QUEUE, "--yes"]),
-                    args.rounds, env, lambda: fill(client, 100), expect(0, 0))
+            measure("Delete 100 dead letters", [tool, "purge", QUEUE, "--yes"], args.rounds, lambda: fill(client, 100), lambda: expect(0, 0))
         if args.only in (None, "replay"):
             fill(client, 100)
-            arrived = expect(100, 0)
 
-            def again(name):
-                arrived(name)
+            def again():
+                expect(100, 0)
                 fail_all(client, 100)
-            compare("Replay 100 dead letters", both(["replay", QUEUE, "--all", "--yes"], ["dlq", "resubmit", QUEUE, "--all", "--remove-original", "--yes"]),
-                    args.rounds, env, check=again)
+            measure("Replay 100 dead letters", [tool, "replay", QUEUE, "--all", "--yes"], args.rounds, check=again)
         if args.only in (None, "read"):
             fill(client, 500 - left(client, **failed))
-            compare("List queues and topics", both(["list", "--json"], ["ls", "--topics", "--format", "json"]), args.rounds, env)
+            measure("List queues and topics", [tool, "list", "--json"], args.rounds)
             for count in ("50", "500"):
-                compare(f"Read {count} dead letters", both(["peek", QUEUE, "--dlq", "--max", count, "--json"], ["peek", QUEUE, "--dlq", "--top", count, "--format", "json"]), args.rounds, env)
-            compare("Count 500 dead letters by reason", both(["reasons", QUEUE, "--max", "500", "--json"], ["dlq", "summary", QUEUE, "--format", "json"]), args.rounds, env)
+                measure(f"Read {count} dead letters", [tool, "peek", QUEUE, "--dlq", "--max", count, "--json"], args.rounds)
+            measure("Count 500 dead letters by reason", [tool, "reasons", QUEUE, "--max", "500", "--json"], args.rounds)
     finally:
         admin.delete_queue(QUEUE)
 
