@@ -31,7 +31,6 @@ test "an update sends back the settings it does not know" {
         http.ClientStubCtrl.on(.Put, .Target { target: "/orders?api-version=2021-05" }, 200, ENTRY)
         sb_core.ServiceBusAdmin.update_entity("orders", [setting("LockDuration", "PT30S")])?
         let sent = http.ClientStubCtrl.requests()
-        assert sent.len() == 2
         assert sent[1].headers.get("If-Match") is .Some("*")
         assert sent_body(sent[1]) == ENTRY.replace("PT1M", "PT30S")
         assert no_header(sent[1], "ServiceBusSupplementaryAuthorization")
@@ -121,4 +120,38 @@ test "only the emulator is reached without encryption" {
     assert management_base(cloud) == "https://test-ns.servicebus.windows.net"
     cloud.use_tls = false
     assert management_base(cloud).starts_with("https://")
+}
+
+/// Azure as it is right after a change: it still describes the entity as it was, until time passes.
+priv layer LateAzure(entry: str): std.sys.Clock needs { http.ClientStubCtrl } {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/orders", 200, entry)
+    }
+}
+
+test "a change ends once Azure shows it, so that the next one does not undo it" {
+    provide { http.Client.Stub(.empty()), FixedToken("unused") } {
+        http.ClientStubCtrl.on_get("/orders", 200, ENTRY)
+        http.ClientStubCtrl.on(.Put, .Target { target: "/orders?api-version=2021-05" }, 200, ENTRY)
+        let new = sb_core.change_settings(ENTRY, [setting("LockDuration", "PT30S")])?
+        provide { LateAzure(new) } {
+            provide { BrokerAdmin(cloud_config("")) } { sb_core.ServiceBusAdmin.update_entity("orders", [setting("LockDuration", "PT30S")])? }
+        }
+        let asked: Vec<str> = http.ClientStubCtrl.requests().map { r => "${r.method}" }
+        assert asked.len() == 4
+        assert asked[1] != asked[0] && asked[2] == asked[0] && asked[3] == asked[0]
+    }
+}
+
+test "a change that Azure never shows still ends" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        http.ClientStubCtrl.on_get("/orders", 200, ENTRY)
+        http.ClientStubCtrl.on(.Put, .Target { target: "/orders?api-version=2021-05" }, 200, ENTRY)
+        sb_core.ServiceBusAdmin.update_entity("orders", [setting("LockDuration", "PT30S")])?
+        assert http.ClientStubCtrl.request_count() > 3 && http.ClientStubCtrl.request_count() < 20
+    }
 }

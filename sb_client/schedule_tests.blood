@@ -46,6 +46,7 @@ test "a wrong number does not stop the others from being cancelled" {
         assert r.refusal == "Messages not found."
         assert b.scheduled() == 1
         assert cancel(b, [1001])?.refused == [1001]
+        assert cancel(b, [777, 1001])?.refused == [777, 1001]
         assert cancel(b, [1002])?.cancelled == [1002]
     }
 }

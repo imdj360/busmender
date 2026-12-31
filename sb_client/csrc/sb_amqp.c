@@ -290,7 +290,8 @@ typedef struct sb_amqp_ctx {
     uint64_t sent_count;  // Names the deliveries of sb_send_encoded.
     bool failed;
     bool busy;
-    int64_t status;  // Of the last answer to a management request.
+    int64_t status;       // Of the last answer to a management request,
+    char condition[64];  // and its error, when it has one.
     char err[512];
 } sb_amqp_ctx;
 
@@ -1834,16 +1835,18 @@ int32_t sb_amqp_send(
 
 // ── Scheduled messages ────────────────────────────────────────────────────────
 
-static void sb_response_reason(pn_message_t *resp, char *out, size_t cap) {
+// `$cbs` and `$management` spell the keys differently. Without the entry, `out` stays as it is.
+static void sb_response_text(pn_message_t *resp, const char *name, const char *other_name, char *out, size_t cap) {
     pn_data_t *p = pn_message_properties(resp);
     pn_data_rewind(p);
     if (!pn_data_next(p) || pn_data_type(p) != PN_MAP) return;
     pn_bytes_t key;
     pn_data_enter(p);
     while (sb_next_map_entry(p, &key)) {
-        if (!sb_bytes_eq(key, "statusDescription") && !sb_bytes_eq(key, "status-description")) continue;
-        if (pn_data_type(p) != PN_STRING) continue;
-        pn_bytes_t text = pn_data_get_string(p);
+        if (!sb_bytes_eq(key, name) && !sb_bytes_eq(key, other_name)) continue;
+        pn_type_t type = pn_data_type(p);
+        if (type != PN_STRING && type != PN_SYMBOL) continue;
+        pn_bytes_t text = type == PN_STRING ? pn_data_get_string(p) : pn_data_get_symbol(p);
         if (text.size > 0) snprintf(out, cap, "%.*s", (int)text.size, text.start);
     }
     pn_data_exit(p);
@@ -1897,6 +1900,8 @@ static pn_message_t *sb_manage(
             free((void *)raw.start);
             int64_t status = decoded ? sb_response_status(resp) : 0;
             ctx->status = status;
+            ctx->condition[0] = '\0';
+            if (decoded) sb_response_text(resp, "errorCondition", "error-condition", ctx->condition, sizeof(ctx->condition));
             pn_link_close(tx);
             pn_link_close(rx);
             if (status >= 200 && status < 300) return resp;
@@ -1907,7 +1912,7 @@ static pn_message_t *sb_manage(
                 snprintf(ctx->err, sizeof(ctx->err), "too many requests right now; try again in a moment");
             } else {
                 snprintf(ctx->err, sizeof(ctx->err), "status %lld", (long long)status);
-                sb_response_reason(resp, ctx->err, sizeof(ctx->err));
+                sb_response_text(resp, "statusDescription", "status-description", ctx->err, sizeof(ctx->err));
             }
             pn_message_free(resp);
             return NULL;
@@ -2047,6 +2052,13 @@ static pn_message_t *sb_cancel_request(uint64_t seq) {
 
 // Asks for one message at a time. When the service refuses a request because of one number, it leaves
 // the other messages of that request scheduled but impossible to cancel.
+// Whether the last answer says that there is no such scheduled message. For a number that was asked
+// for before, Service Bus says that it "is already being cancelled", also when it never existed.
+static bool sb_is_not_scheduled(const sb_amqp_ctx *ctx) {
+    return ctx->status == 404 || strcmp(ctx->condition, "com.microsoft:message-not-found") == 0 ||
+           (ctx->status == 400 && strcmp(ctx->condition, "amqp:not-allowed") == 0);
+}
+
 int32_t sb_amqp_cancel_scheduled(
     const char *host, uint16_t port, int32_t use_tls, const char *sas_token, const char *entity_path,
     const uint64_t *seqs, size_t count, uint32_t timeout_ms, uint8_t *results, size_t results_cap,
@@ -2073,9 +2085,8 @@ int32_t sb_amqp_cancel_scheduled(
         pn_message_free(req);
         if (resp) {
             results[i] = SB_CANCEL_DONE;
-        // Only "not found" says that this message is gone; anything else, such as throttling or a
-        // missing permission, would be the same for the next one.
-        } else if (refused && ctx.status == 404) {
+        // Anything else, such as throttling or a missing permission, would be the same for the next one.
+        } else if (refused && sb_is_not_scheduled(&ctx)) {
             results[i] = SB_CANCEL_REFUSED;
             if (!detail[0]) snprintf(detail, sizeof(detail), "%s", ctx.err);
         } else {

@@ -58,6 +58,26 @@ pub fn live_update_entity(
         sb_core.SbError.Refused { detail } if detail == CONFLICT => fail sb_core.SbError.Refused { detail: "another change to $path is still running" }
         e => fail explain_refusal(cfg, e)
     }
+    wait_until_shown(cfg, path, changes)
+}
+
+const SHOWN_TRIES: u32 = 12
+
+/// Azure goes on describing an entity as it was for a moment. The next change would start from that
+/// description, and so undo this one.
+priv fn wait_until_shown(cfg: sb_core.ConnectionConfig, path: str, changes: Vec<sb_core.EntitySetting>) needs { http.Client, std.sys.Clock, AccessTokens } {
+    for i in 0..SHOWN_TRIES {
+        if i > 0 { std.time.sleep(std.time.millis(400)) }
+        let now: Option<Vec<sb_core.EntitySetting>> = try live_entity_settings(cfg, path)
+        let .Some(settings) = now else { return }
+        if !changes.any({ c => !is_shown(settings, c) }) { return }
+    }
+}
+
+priv fn is_shown(settings: Vec<sb_core.EntitySetting>, change: sb_core.EntitySetting) -> bool {
+    let value = ""
+    for s in settings { if s.name == change.name { value = s.value.clone() } }
+    std.text.eq_ignore_ascii_case(value, change.value) || sb_core.duration_text(value) == sb_core.duration_text(change.value)
 }
 
 /// Deletes a topic together with its subscriptions.

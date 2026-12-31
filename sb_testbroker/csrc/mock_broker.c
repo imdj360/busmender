@@ -45,7 +45,7 @@ enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 
        FLAG_TRICKLED_RELEASES = 32768, FLAG_IDLE_LIMIT = 65536, FLAG_ODD_PROPS = 131072, FLAG_BUSY_CANCELS = 262144 };
 enum { TRICKLE_MS = 100 };
 enum { STALL_AFTER = 100000, STALL_MS = 600 };
-enum { MAX_SCHEDULED = 64, FIRST_SCHEDULED_SEQ = 1001 };
+enum { MAX_SCHEDULED = 64, FIRST_SCHEDULED_SEQ = 1001, TWICE_CANCELLED_SEQ = 777 };
 enum { PAUSE_AFTER = 100, PAUSE_MS = 400 };
 enum { BUSY_PEEKS_SHIFT = 20 };  // the upper bits of the flags are a count
 enum { IDLE_LIMIT_MS = 600, MAX_SEEN = 256 };
@@ -627,7 +627,7 @@ static bool is_operation(pn_message_t *req, const char *name) {
     return pn_data_next(p) && enter_value(p, "operation") && pn_data_type(p) == PN_STRING && bytes_are(pn_data_get_string(p), name);
 }
 
-static pn_message_t *refusal(int status, const char *why) {
+static pn_message_t *refusal_as(int status, const char *condition, const char *why) {
     pn_message_t *m = pn_message();
     pn_data_t *p = pn_message_properties(m);
     pn_data_put_map(p);
@@ -636,9 +636,15 @@ static pn_message_t *refusal(int status, const char *why) {
     pn_data_put_int(p, status);
     put_str(p, "statusDescription");
     put_str(p, why);
+    if (condition) {
+        put_str(p, "errorCondition");
+        put_sym(p, condition);
+    }
     pn_data_exit(p);
     return m;
 }
+
+static pn_message_t *refusal(int status, const char *why) { return refusal_as(status, NULL, why); }
 
 static pn_message_t *answer_schedule(broker *b, const char *address, pn_message_t *req) {
     if (b->flags & FLAG_REJECT_SENDS) return refusal(403, "The queue is full.");
@@ -700,7 +706,9 @@ static pn_message_t *answer_cancel(broker *b, pn_message_t *req) {
         int64_t at = pn_data_get_long(d) - FIRST_SCHEDULED_SEQ;
         if (at < 0 || at >= b->scheduled_count || b->cancelled[at] || b->stuck[at]) {
             for (size_t i = 0; i < count; i++) b->stuck[wanted[i]] = true;
-            return refusal(404, "Messages not found. TrackingId:1, Timestamp:2");
+            if (at + FIRST_SCHEDULED_SEQ == TWICE_CANCELLED_SEQ) return refusal_as(400, "amqp:not-allowed", "The scheduled message with SequenceNumber = 777 is already being cancelled. TrackingId:1, Timestamp:2");
+            // The real service does not answer 404.
+            return refusal_as(500, "com.microsoft:message-not-found", "Messages not found. TrackingId:1, Timestamp:2");
         }
         wanted[count++] = at;
     }
