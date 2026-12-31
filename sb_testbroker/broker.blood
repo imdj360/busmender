@@ -39,6 +39,8 @@ pub struct BrokerOptions {
     /// Be slow to unlock released messages and to stop sending, like the real service. Whatever is
     /// unfinished when the client goes stays locked.
     slow_releases: bool = false
+    /// Unlock released messages twenty at a time, ten times a second.
+    trickled_releases: bool = false
     /// Answer a peek with at most ten messages, however many were asked for.
     short_peeks: bool = false
     /// Pause for 400 ms after every hundred dead letters sent.
@@ -75,6 +77,7 @@ pub fn Broker.start(o: BrokerOptions) -> Broker needs { MockBrokerNative } {
     if o.second_scheduled { flags += 4096 }
     if o.reject_third { flags += 8192 }
     if o.stalling { flags += 16384 }
+    if o.trickled_releases { flags += 32768 }
     flags += o.busy_peeks.to_u32() * 65536
     let port: u16 = 0
     let handle = MockBrokerNative.start(o.dlq_messages, o.active_messages, o.body_size, o.sender_credit_delay_ms, flags, mut port)
@@ -126,6 +129,11 @@ pub fn Broker.scheduled(b: Broker) -> u32 needs { MockBrokerNative } {
 /// Active messages still stored, scheduled ones included.
 pub fn Broker.waiting(b: Broker) -> u32 needs { MockBrokerNative } {
     MockBrokerNative.stat(b.handle, 7)
+}
+
+/// Active messages still locked by a receiver that has gone away.
+pub fn Broker.waiting_locked(b: Broker) -> u32 needs { MockBrokerNative } {
+    MockBrokerNative.stat(b.handle, 9)
 }
 
 /// Copies that arrived after one of a later message.

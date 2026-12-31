@@ -1158,8 +1158,9 @@ static int sb_prepare_copy(pn_message_t *msg, const sb_override *ovr, bool keep_
 }
 
 // Every scanned message stays locked until the replay ends, so the scan must not cover a whole
-// large queue.
-enum { SB_REPLAY_MAX_WINDOW = 50, SB_REPLAY_MAX_SCAN = 500 };
+// large queue. Fewer waiting messages are scanned: a lock keeps them from the apps that should
+// receive them, and one that expires counts as a failed delivery.
+enum { SB_REPLAY_MAX_WINDOW = 50, SB_REPLAY_MAX_DEAD_SCAN = 5000, SB_REPLAY_MAX_WAITING_SCAN = 500 };
 
 typedef struct {
     uint64_t seq;
@@ -1173,6 +1174,7 @@ typedef struct {
     pn_link_t *rx;
     pn_link_t *tx;  // NULL to delete the messages without sending a copy.
     const char *kind;  // Of the messages, for the user.
+    uint32_t max_scan;
     sb_replay_item *items;
     size_t count;
     sb_replay_item **found;  // In order of arrival, which is the order they are replayed in.
@@ -1213,7 +1215,7 @@ static void sb_replay_next(sb_amqp_ctx *ctx, sb_replay *r) {
 static void sb_replay_grant(sb_replay *r, uint32_t more) {
     uint32_t window = r->granted - r->scanned;
     if (more > SB_REPLAY_MAX_WINDOW - window) more = SB_REPLAY_MAX_WINDOW - window;
-    if (more > SB_REPLAY_MAX_SCAN - r->granted) more = SB_REPLAY_MAX_SCAN - r->granted;
+    if (more > r->max_scan - r->granted) more = r->max_scan - r->granted;
     if (more == 0) return;
     pn_link_flow(r->rx, (int)more);
     r->granted += more;
@@ -1228,10 +1230,8 @@ static void sb_replay_scan(sb_amqp_ctx *ctx, sb_replay *r, pn_delivery_t *dlv) {
         return;
     }
     r->last_arrival_ms = now_ms();
-    if (!sb_take_bytes(&r->arriving, dlv)) {
-        ctx->deadline_ms = r->last_arrival_ms + r->item_ms;
-        return;
-    }
+    ctx->deadline_ms = r->last_arrival_ms + r->item_ms;  // A long scan may outlast one item's time.
+    if (!sb_take_bytes(&r->arriving, dlv)) return;
     pn_link_advance(r->rx);
     r->scanned++;
 
@@ -1332,7 +1332,7 @@ static bool sb_replay_step(sb_amqp_ctx *ctx, sb_replay *r, int64_t quiet_ms) {
     }
     if (r->found_count == r->count) return false;
 
-    bool out_of_reach = r->scanned >= SB_REPLAY_MAX_SCAN;
+    bool out_of_reach = r->scanned >= r->max_scan;
     bool arriving = pn_link_current(r->rx) != NULL;
     if (!out_of_reach && (arriving || r->last_arrival_ms == 0 || now_ms() - r->last_arrival_ms <= quiet_ms)) return true;
     for (size_t i = 0; i < r->count; i++) {
@@ -1340,7 +1340,7 @@ static bool sb_replay_step(sb_amqp_ctx *ctx, sb_replay *r, int64_t quiet_ms) {
         unsigned long long seq = r->items[i].seq;
         char why[256];
         if (out_of_reach) {
-            snprintf(why, sizeof(why), "message #%llu is not among the first %d available %s messages", seq, SB_REPLAY_MAX_SCAN, r->kind);
+            snprintf(why, sizeof(why), "message #%llu is not among the first %u available %s messages", seq, r->max_scan, r->kind);
             sb_replay_fail(ctx, why);
             return false;
         }
@@ -1388,9 +1388,10 @@ static bool sb_may_receive(pn_link_t *rx) {
     return pn_link_credit(rx) > 0;
 }
 
-// Unlocks every message that was received and not accepted. The order matters: while the broker may
-// still send, it hands released messages straight back, and it drops releases it has not handled
-// when the connection ends. Either would leave messages locked until their locks expire.
+// Unlocks every message that was received and not accepted, for as long as the broker goes on
+// confirming. The order matters: while the broker may still send, it hands released messages
+// straight back, and it drops releases it has not handled when the connection ends. Either would
+// leave messages locked until their locks expire.
 static void sb_release_locks(sb_amqp_ctx *ctx, pn_link_t *rx) {
     char cause[sizeof(ctx->err)];
     memcpy(cause, ctx->err, sizeof(cause));
@@ -1405,7 +1406,12 @@ static void sb_release_locks(sb_amqp_ctx *ctx, pn_link_t *rx) {
     }
     ctx->failed = false;
     ctx->deadline_ms = now_ms() + SB_RELEASE_WAIT_MS;
-    while (sb_settle_released(rx) > 0 && sb_wind_down(ctx)) {}
+    uint32_t waiting = sb_settle_released(rx);
+    while (waiting > 0 && sb_wind_down(ctx)) {
+        uint32_t left = sb_settle_released(rx);
+        if (left < waiting) ctx->deadline_ms = now_ms() + SB_RELEASE_WAIT_MS;
+        waiting = left;
+    }
     memcpy(ctx->err, cause, sizeof(cause));
 }
 
@@ -2098,7 +2104,13 @@ static int sb_replay_run(
 
     pn_session_t *ssn = pn_session(ctx.driver.connection);
     pn_session_open(ssn);
-    sb_replay r = { .kind = dead_letters ? "dead-letter" : "waiting", .items = items, .count = count, .item_ms = timeout_ms > 0 ? timeout_ms : 10000 };
+    sb_replay r = {
+        .kind = dead_letters ? "dead-letter" : "waiting",
+        .max_scan = dead_letters ? SB_REPLAY_MAX_DEAD_SCAN : SB_REPLAY_MAX_WAITING_SCAN,
+        .items = items,
+        .count = count,
+        .item_ms = timeout_ms > 0 ? timeout_ms : 10000,
+    };
     r.found = (sb_replay_item **)calloc(count, sizeof(*r.found));
     if (!r.found) sb_replay_fail(&ctx, "out of memory");
     const sb_grant grants[] = { { entity_path, sas_token }, { target_path, target_sas_token } };

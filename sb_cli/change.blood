@@ -9,7 +9,11 @@ const MOVE_BATCH: u64 = 200
 /// Ends a purge of a queue whose consumer keeps adding dead letters.
 const PURGE_MAX_BATCHES: u64 = 1000
 /// Replay finds a dead letter only among this many at the head of the queue.
-const REPLAY_REACH: u32 = 500
+const REPLAY_REACH: u64 = 5000
+/// Dead letters read at a time when planning a replay, as their bodies are not kept.
+const REPLAY_PAGE: u64 = 500
+/// Messages read to count them when the queue cannot tell how many it has.
+const COUNT_REACH: u32 = 500
 const ASK_CONFIRMATION: str = "Nothing was changed. Add --yes to do it."
 
 /// What a replay will do.
@@ -28,26 +32,35 @@ struct ReplayPlan {
 }
 
 fn plan_replay(entity: str, pick: Pick, first: u64) -> ReplayPlan needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
-    let msgs = sb_core.peek_up_to(entity, .DeadLetter, 0, REPLAY_REACH)?
     let target = sb_core.send_target(entity)
     let new_ids = may_drop_repeated_ids(target)
-    let plan = ReplayPlan { source: entity.clone(), target, new_ids, more: msgs.len() == REPLAY_REACH.to_u64() }
+    let plan = ReplayPlan { source: entity.clone(), target, new_ids }
     let found: Vec<u64> = []
-    for m in msgs {
-        let wanted = match pick {
-            .All => true
-            .Reason { text } => m.dead_letter_reason == text || (m.dead_letter_reason.is_empty() && text == sb_core.NO_REASON)
-            .Sequences { list } => list.contains(m.sequence_number)
+    let looked: u64 = 0
+    let from: u64 = 0
+    while looked < REPLAY_REACH {
+        let wanted_now = std.num.min(REPLAY_REACH - looked, REPLAY_PAGE)
+        let msgs = sb_core.peek_up_to(entity, .DeadLetter, from, wanted_now.to_u32())?
+        for m in msgs {
+            let wanted = match pick {
+                .All => true
+                .Reason { text } => m.dead_letter_reason == text || (m.dead_letter_reason.is_empty() && text == sb_core.NO_REASON)
+                .Sequences { list } => list.contains(m.sequence_number)
+            }
+            if !wanted { continue }
+            found.push(m.sequence_number)
+            if first > 0 && plan.items.len() == first {
+                plan.left += 1
+                continue
+            }
+            let new_id = if new_ids { sb_core.replay_message_id(entity, m, 0) } else { "" }
+            plan.items.push(sb_core.ReplayItem { seq: m.sequence_number, new_id })
         }
-        if !wanted { continue }
-        found.push(m.sequence_number)
-        if first > 0 && plan.items.len() == first {
-            plan.left += 1
-            continue
-        }
-        let new_id = if new_ids { sb_core.replay_message_id(entity, m, 0) } else { "" }
-        plan.items.push(sb_core.ReplayItem { seq: m.sequence_number, new_id })
+        looked += msgs.len()
+        if msgs.len() < wanted_now { break }
+        from = msgs[msgs.len() - 1].sequence_number + 1
     }
+    plan.more = looked == REPLAY_REACH
     if pick is .Sequences { list } { for seq in list { if !found.contains(seq) { plan.missing.push(seq) } } }
     plan
 }
@@ -75,8 +88,8 @@ fn preview_replay(p: ReplayPlan, json: bool) -> Output {
 }
 
 fn preview_purge(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
-    let found = sb_core.peek_up_to(entity, .DeadLetter, 0, REPLAY_REACH)?.len()
-    let more = found == REPLAY_REACH.to_u64()
+    let found = sb_core.peek_up_to(entity, .DeadLetter, 0, COUNT_REACH)?.len()
+    let more = found == COUNT_REACH.to_u64()
     let note = if found == 0 { "" } else { ASK_CONFIRMATION.clone() }
     if json { return Output { text: result_json("wouldDelete", found, [], [], more, ""), note } }
     if found == 0 { return Output { text: "${printable(entity)} has no dead letters to delete." } }
@@ -133,10 +146,10 @@ fn count_messages(entity: str, sub_queue: sb_core.SubQueue, doing: str) -> Limit
         }
     }
     if (try sb_core.ServiceBusRead.entity_counts(entity)) is .Ok(c) { return Limit { count: if sub_queue.is_dlq() { c.dead_letter } else { c.active }, more: false } }
-    let msgs = sb_core.peek_up_to(entity, sub_queue, 0, REPLAY_REACH)?
+    let msgs = sb_core.peek_up_to(entity, sub_queue, 0, COUNT_REACH)?
     let count: u64 = 0
     for m in msgs { if m.scheduled_for_utc.is_empty() { count += 1 } }
-    Limit { count, more: msgs.len() == REPLAY_REACH.to_u64() }
+    Limit { count, more: msgs.len() == COUNT_REACH.to_u64() }
 }
 
 fn count_waiting(entity: str) -> Limit needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
@@ -159,7 +172,7 @@ fn preview_move(entity: str, sub_queue: sb_core.SubQueue, target: str, json: boo
         text = "$text\nEvery subscription of ${printable(target)} would receive them."
     }
     if may_drop_repeated_ids(target) { text = "$text\nEvery copy would get a new message ID, as ${printable(target)} may discard repeated ones." }
-    if n.more { text = "$text\nThere may be more; only the first $REPLAY_REACH messages were counted." }
+    if n.more { text = "$text\nThere may be more; only the first $COUNT_REACH messages were counted." }
     Output { text, note }
 }
 
@@ -193,7 +206,7 @@ fn preview_empty(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRe
     if json { return Output { text: result_json("wouldDelete", w.count, [], [], w.more, ""), note } }
     if w.count == 0 { return Output { text: "${printable(entity)} has no active messages to delete." } }
     let text = "Would permanently delete ${count_of(w.count, .Active)} from ${printable(entity)}, oldest first. Scheduled messages stay. This cannot be undone."
-    if w.more { text = "$text\nThere may be more; only the first $REPLAY_REACH messages were counted." }
+    if w.more { text = "$text\nThere may be more; only the first $COUNT_REACH messages were counted." }
     Output { text, note }
 }
 

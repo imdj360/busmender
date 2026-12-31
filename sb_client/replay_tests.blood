@@ -186,14 +186,14 @@ test "replay can change only the message ID" {
 
 test "replay gives up on a message far down the dead-letter queue" {
     provide { AmqpNative, sb_testbroker.MockBrokerNative } {
-        let b = sb_testbroker.Broker.start(.{ dlq_messages: 700 })
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 5_100 })
         defer b.stop()
-        let res = try amqp_replay_dlq(broker_config(b), "orders", "orders", 650, .None, "", "", 3_000u32)
-        assert "$res".contains("first 500")
+        let res = try amqp_replay_dlq(broker_config(b), "orders", "orders", 5_050, .None, "", "", 3_000u32)
+        assert "$res".contains("first 5000")
         b.wait_idle()
         assert b.copies() == 0
         assert b.dlq_locked() == 0
-        assert b.dlq_remaining() == 700
+        assert b.dlq_remaining() == 5_100
     }
 }
 

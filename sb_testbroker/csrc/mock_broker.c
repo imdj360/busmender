@@ -36,17 +36,19 @@
 #include <unistd.h>
 
 enum { RELEASES_PER_TURN = 20, DRAIN_TURNS = 10 };
-enum { MAX_DLQ = 1000, MAX_AUDIENCES = 8, MAX_SENDERS = 8 };
+enum { MAX_DLQ = 6000, MAX_AUDIENCES = 8, MAX_SENDERS = 8 };
 enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 4, FLAG_IGNORE_SENDS = 8, FLAG_DETECT_DUPLICATES = 16,
        FLAG_BINARY_BODY = 32, FLAG_LIST_BODY = 64, FLAG_LONG_DESCRIPTION = 128, FLAG_ALTERNATE_STATUS = 256,
        FLAG_SLOW_RELEASES = 512, FLAG_SHORT_PEEKS = 1024, FLAG_PAUSING = 2048, FLAG_SECOND_SCHEDULED = 4096,
-       FLAG_REJECT_THIRD = 8192, FLAG_STALLING = 16384 };
+       FLAG_REJECT_THIRD = 8192, FLAG_STALLING = 16384,
+       FLAG_TRICKLED_RELEASES = 32768 };
+enum { TRICKLE_MS = 100 };
 enum { STALL_AFTER = 100000, STALL_MS = 600 };
 enum { MAX_SCHEDULED = 64, FIRST_SCHEDULED_SEQ = 1001 };
 enum { PAUSE_AFTER = 100, PAUSE_MS = 400 };
 enum { BUSY_PEEKS_SHIFT = 16 };  // the upper half of the flags is a count
 enum { SHORT_PEEK = 10 };
-enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3, STAT_DLQ_SENT = 4, STAT_PEEKS = 5, STAT_SCHEDULED = 6, STAT_WAITING = 7, STAT_OUT_OF_ORDER = 8 };
+enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3, STAT_DLQ_SENT = 4, STAT_PEEKS = 5, STAT_SCHEDULED = 6, STAT_WAITING = 7, STAT_OUT_OF_ORDER = 8, STAT_WAITING_LOCKED = 9 };
 
 typedef enum { MSG_AVAILABLE, MSG_LOCKED, MSG_REMOVED } msg_state;
 
@@ -93,6 +95,7 @@ typedef struct {
     uint32_t releases_due;
     uint32_t releases_done;
     int drain_turns;
+    int64_t trickle_at_ms;
     pn_delivery_t *release_deliveries[MAX_DLQ];
     pn_link_t *cbs_out;
     pn_link_t *cbs_in;
@@ -730,7 +733,7 @@ static void on_outcome(conn_state *c, pn_delivery_t *d) {
     if (outcome == PN_ACCEPTED) {
         if (c->b->flags & FLAG_IGNORE_COMPLETION) return;
         states(c)[seq] = MSG_REMOVED;
-    } else if (outcome == PN_RELEASED && (c->b->flags & FLAG_SLOW_RELEASES)) {
+    } else if (outcome == PN_RELEASED && (c->b->flags & (FLAG_SLOW_RELEASES | FLAG_TRICKLED_RELEASES))) {
         pn_delivery_clear(d);
         if (c->releases_due < MAX_DLQ) {
             c->release_deliveries[c->releases_due] = d;
@@ -792,7 +795,9 @@ static void produce(conn_state *c) {
     }
     hand_out(c);
     // Released messages go out again on the next turn if the client still has credit.
-    for (int i = 0; i < RELEASES_PER_TURN && c->releases_done < c->releases_due; i++, c->releases_done++) {
+    bool held = (c->b->flags & FLAG_TRICKLED_RELEASES) && mono_ms() < c->trickle_at_ms;
+    if (!held) c->trickle_at_ms = mono_ms() + TRICKLE_MS;
+    for (int i = 0; !held && i < RELEASES_PER_TURN && c->releases_done < c->releases_due; i++, c->releases_done++) {
         states(c)[c->releases[c->releases_done]] = MSG_AVAILABLE;
         pn_delivery_update(c->release_deliveries[c->releases_done], PN_RELEASED);
         pn_delivery_settle(c->release_deliveries[c->releases_done]);
@@ -921,8 +926,11 @@ uint32_t sb_mock_stat(uint64_t handle, int32_t which) {
         remaining += b->dlq[i] != MSG_REMOVED;
         locked += b->dlq[i] == MSG_LOCKED;
     }
-    uint32_t waiting = 0;
-    for (uint32_t i = 1; i <= b->active_count; i++) waiting += b->active[i] != MSG_REMOVED;
+    uint32_t waiting = 0, waiting_locked = 0;
+    for (uint32_t i = 1; i <= b->active_count; i++) {
+        waiting += b->active[i] != MSG_REMOVED;
+        waiting_locked += b->active[i] == MSG_LOCKED;
+    }
     uint32_t copies = b->copies;
     uint32_t discarded = b->discarded;
     uint32_t dlq_sent = b->dlq_sent;
@@ -932,6 +940,7 @@ uint32_t sb_mock_stat(uint64_t handle, int32_t which) {
     for (uint32_t i = 0; i < b->scheduled_count; i++) scheduled += !b->cancelled[i];
     pthread_mutex_unlock(&b->mu);
     if (which == STAT_SCHEDULED) return scheduled;
+    if (which == STAT_WAITING_LOCKED) return waiting_locked;
     if (which == STAT_WAITING) return waiting;
     if (which == STAT_OUT_OF_ORDER) return out_of_order;
     return which == STAT_REMAINING ? remaining : which == STAT_LOCKED ? locked : which == STAT_DISCARDED ? discarded : which == STAT_DLQ_SENT ? dlq_sent : which == STAT_PEEKS ? peeks : copies;

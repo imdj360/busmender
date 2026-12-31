@@ -17,6 +17,27 @@ test "only the chosen dead letters are deleted, and no other stays locked" {
     }
 }
 
+test "a dead letter far down the queue can be deleted" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 1_500, slow_releases: true })
+        defer b.stop()
+        let r = delete(b, .DeadLetter, [1_200])?
+        assert r.deleted == [1_200] && r.stopped == ""
+        assert b.dlq_remaining() == 1_499 && b.dlq_locked() == 0
+    }
+}
+
+test "a waiting message is reached only among the first 500" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 700, slow_releases: true })
+        defer b.stop()
+        let r = delete(b, .Active, [600])?
+        assert r.deleted.is_empty()
+        assert r.stopped.contains("#600 is not among the first 500 available waiting messages")
+        assert b.waiting() == 700 && b.waiting_locked() == 0
+    }
+}
+
 test "a waiting message can be deleted" {
     provide { AmqpNative, sb_testbroker.MockBrokerNative } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, active_messages: 9 })

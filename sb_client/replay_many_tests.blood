@@ -88,13 +88,13 @@ test "a batch stops when an original cannot be removed" {
 
 test "a batch stops at a message that is out of reach" {
     provide { AmqpNative, sb_testbroker.MockBrokerNative } {
-        let b = sb_testbroker.Broker.start(.{ dlq_messages: 700 })
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 5_100 })
         defer b.stop()
-        let r = replay_many(b, [1, 650], false)?
+        let r = replay_many(b, [1, 5_050], false)?
         assert r.replayed == [1]
         assert r.refused.is_empty() && r.uncertain == 0
-        assert r.stopped.contains("first 500")
-        assert b.dlq_remaining() == 699
+        assert r.stopped.contains("#5050 is not among the first 5000 available dead-letter messages")
+        assert b.dlq_remaining() == 5_099
         assert b.dlq_locked() == 0
     }
 }
@@ -148,5 +148,36 @@ test "large messages that come after the wanted one do not end the replay" {
         b.wait_idle()
         assert r.replayed == [3] && r.stopped == ""
         assert b.copies() == 1 && b.dlq_remaining() == 7 && b.dlq_locked() == 0
+    }
+}
+
+test "a batch reaches a dead letter far down the queue and unlocks the others" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 1_500, slow_releases: true })
+        defer b.stop()
+        let r = replay_many(b, [1_200], false)?
+        assert r.replayed == [1_200] && r.stopped == ""
+        assert b.copies() == 1 && b.dlq_remaining() == 1_499 && b.dlq_locked() == 0
+    }
+}
+
+test "a scan that outlasts the time allowed for one message still finds it" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 5_000, pausing: true })
+        defer b.stop()
+        let r = amqp_replay_many(broker_config(b), "orders", "orders", [sb_core.ReplayItem { seq: 700, new_id: "" }], "", "", 2_000u32)?
+        b.wait_idle()
+        assert r.replayed == [700] && r.stopped == ""
+        assert b.dlq_locked() == 0
+    }
+}
+
+test "unlocking goes on as long as the broker keeps confirming" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 1_200, trickled_releases: true })
+        defer b.stop()
+        let r = replay_many(b, [1_200], false)?
+        assert r.replayed == [1_200]
+        assert b.dlq_locked() == 0
     }
 }
