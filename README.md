@@ -245,11 +245,11 @@ Add a call that sends a message to that function, and it no longer compiles. Cre
 
 **C fits in.** A package lists its C files and `blood build` compiles them. `blood test --asan`, `--ubsan` and `--tsan` check the Blood and C code together.
 
-**The result is small.** The app is one 4 MB executable plus the Proton library.
+**The result is small.** The app is one 5 MB executable plus the Proton library.
 
 ## What Blood made harder
 
-**There is no AMQP library.** The AMQP layer is about 2,600 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
+**There is no AMQP library.** The AMQP layer is about 3,500 lines of C, and none of Blood's guarantees apply inside it. Most of the hard bugs were there.
 
 **C calls cannot be interrupted.** Network calls run on worker threads, so a slow broker does not freeze the window. But Blood can only cancel its own code, not a C call that is waiting for the network. If you quit while a send or replay is running, the app finishes it first; a waiting read is simply abandoned.
 
