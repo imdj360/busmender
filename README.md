@@ -115,7 +115,7 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 - **Use the keyboard**: ↑ and ↓ move through the messages, ⌘F searches them, ⌘R refreshes, and Escape closes a dialog.
 - **Group** dead letters by reason, most common first. Click a reason to hide or show its messages. The counts cover the messages that are loaded, not the whole queue.
 - **Export** one message, a group or everything shown as JSON to your Downloads folder. Bodies are kept exactly as sent, and property values are written as text. Binary bodies are Base64.
-- **Send** a message, including to queues that require a session ID, with custom properties that are text, numbers or true/false. The type matters: a filter such as `amount > 100` never matches a number sent as text.
+- **Send** a message, including to queues that require a session ID, with a subject and custom properties that are text, numbers or true/false. The body box has room for many lines, and **Format JSON** puts one value on each line. The type matters: a filter such as `amount > 100` never matches a number sent as text.
 - **Schedule** a message for later, and cancel it before it is delivered. Azure does not list what is scheduled on a topic, so note the number you get there: it is the only way to cancel it.
 - **Edit and resend** a copy of an active message. The original stays where it is.
 - **Replay** a dead letter, edited or unchanged. The original is removed only after the broker has accepted the copy.
@@ -131,7 +131,7 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 
 - Opening the namespaces of last time again when the app starts
 - Editing forwarding or access rules
-- Removing a custom property from a copy, or setting the subject of a message you send
+- Removing a custom property or the subject from a copy
 - Creating or editing entities from the command line
 - Replaying a message that is not among the first 500 dead letters
 - Microsoft Entra sign-in without the Azure CLI, and for Azure Government or Azure China

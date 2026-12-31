@@ -1,0 +1,125 @@
+namespace sb_app
+
+fn body_box_id() -> ui.Id {
+    ui.Id.root().child("root").child("send_backdrop").child("send_card").child("sm_cols").child("sm_right").child("sm_body")
+}
+
+/// A window with the send dialog open and `text` in the message body.
+fn body_window(text: str) -> (AppState, ui.Scene<Msg>) {
+    let s = send_dialog()
+    s.send_body = TextBox.of(text.clone())
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    draw_body(mut scene, s)
+    (s, move scene)
+}
+
+fn draw_body(mut scene: ui.Scene<Msg>, s: AppState) {
+    let shell = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+}
+
+fn send_input(mut scene: ui.Scene<Msg>, mut s: AppState, ev: ui.Input) {
+    scene.input_with(mut s, ev, draw_app, handle_click)
+    draw_body(mut scene, s)
+}
+
+fn press_key(mut scene: ui.Scene<Msg>, mut s: AppState, key: ui.KeyIn, mods: ui.Mods) { send_input(mut scene, mut s, .Key { key, mods }) }
+
+/// Clicks in the given row of the box, `x` points from the start of the text.
+fn click_body(mut scene: ui.Scene<Msg>, mut s: AppState, row: u64, x: f32) {
+    let .Some(r) = scene.rect_of(body_box_id()) else { assert false; return }
+    let at_x = r.x + BOX_PAD + 1.0 + x
+    let at_y = r.y + BOX_PAD + 1.0 + (row.to_f32() + 0.5) * BOX_ROW_H
+    send_input(mut scene, mut s, .Move { x: at_x, y: at_y })
+    send_input(mut scene, mut s, .Down { x: at_x, y: at_y })
+    send_input(mut scene, mut s, .Up { x: at_x, y: at_y })
+}
+
+test "clicking in the message body and typing changes it" {
+    let (s, scene) = body_window("one\ntwo")
+    click_body(mut scene, mut s, 1, 300.0)
+    assert s.send_body.focused && s.send_body.caret == 7
+    send_input(mut scene, mut s, .Commit { text: "!" })
+    press_key(mut scene, mut s, .Enter, ui.Mods {})
+    press_key(mut scene, mut s, .Space, ui.Mods {})
+    send_input(mut scene, mut s, .Commit { text: "é" })
+    assert s.send_body.text == "one\ntwo!\n é"
+    press_key(mut scene, mut s, .Up, ui.Mods {})
+    press_key(mut scene, mut s, .Backspace, ui.Mods {})
+    assert s.send_body.text == "one\nto!\n é"
+    assert s.modal == .Send && s.selected_seq == 1
+}
+
+test "the caret is drawn only while the message body has the keyboard" {
+    let (s, scene) = body_window("one")
+    let caret = body_box_id().child("rows").child("r0").child("caret").child("m")
+    assert scene.rect_of(caret) is .None
+    click_body(mut scene, mut s, 0, 300.0)
+    let (.Some(at), .Some(box)) = (scene.rect_of(caret), scene.rect_of(body_box_id())) else { assert false; return }
+    assert at.x > box.x + BOX_PAD && at.right() < box.right()
+    let left = ui.Id.root().child("root").child("send_backdrop").child("send_card").child("sm_cols").child("sm_left")
+    let .Some(field) = scene.rect_of(left.child("sm_ent")) else { assert false; return }
+    send_input(mut scene, mut s, .Down { x: field.x + 20.0, y: field.y + 10.0 })
+    send_input(mut scene, mut s, .Up { x: field.x + 20.0, y: field.y + 10.0 })
+    assert !s.send_body.focused && scene.rect_of(caret) is .None
+    send_input(mut scene, mut s, .Commit { text: "x" })
+    assert s.send_body.text == "one" && s.send_entity.contains("x")
+}
+
+test "copy, cut and paste in the message body leave work for the window" {
+    let (s, scene) = body_window("one")
+    click_body(mut scene, mut s, 0, 0.0)
+    press_key(mut scene, mut s, .Char { ch: 'a' }, ui.Mods { cmd: true })
+    press_key(mut scene, mut s, .Char { ch: 'x' }, ui.Mods { cmd: true })
+    let .Copy { text } = s.clip else { assert false; return }
+    assert text == "one" && s.send_body.text == ""
+    press_key(mut scene, mut s, .Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert s.send_body.text == "one"
+    press_key(mut scene, mut s, .Char { ch: 'v' }, ui.Mods { cmd: true })
+    assert s.clip is .Paste
+}
+
+test "the wheel scrolls a long message body and leaves the caret" {
+    let (s, scene) = body_window("line\n".repeat(200))
+    let .Some(r) = scene.rect_of(body_box_id()) else { assert false; return }
+    send_input(mut scene, mut s, .Move { x: r.x + 50.0, y: r.y + 50.0 })
+    send_input(mut scene, mut s, .Wheel { x: r.x + 50.0, y: r.y + 50.0, dy: BOX_ROW_H * 10.0 })
+    assert s.send_body.first_row() == 10 && s.send_body.caret == 0
+}
+
+test "tab reaches the message body from the fields, and leaves it again" {
+    let (s, scene) = body_window("one")
+    let reached = false
+    for _ in 0..14 {
+        press_key(mut scene, mut s, .Tab, ui.Mods {})
+        if s.send_body.focused { reached = true; break }
+    }
+    assert reached
+    press_key(mut scene, mut s, .Tab, ui.Mods {})
+    assert !s.send_body.focused && s.send_body.text == "one"
+}
+
+test "format JSON puts one value per line, and undo takes it back" {
+    let (s, scene) = body_window(r#"{"a":1,"b":12345678901234567890}"#)
+    let right = ui.Id.root().child("root").child("send_backdrop").child("send_card").child("sm_cols").child("sm_right")
+    click_corner(mut scene, mut s, right.child("sm_body_head").child("sm_format"))
+    assert s.send_body.text == "{\n  \"a\": 1,\n  \"b\": 12345678901234567890\n}"
+    send_msg(mut s, .EditBody { act: .Edit(.Undo) })
+    assert s.send_body.text == r#"{"a":1,"b":12345678901234567890}"#
+    s.send_body = TextBox.of("not json")
+    send_msg(mut s, .EditBody { act: .Format })
+    assert s.send_body.text == "not json" && s.send_error.contains("not valid JSON")
+    send_msg(mut s, .EditBody { act: .Insert { text: "x" } })
+    assert s.send_error == ""
+}
+
+test "a new message starts with an example that is sent as it is shown" {
+    let s = send_dialog()
+    let shown = s.send_body.text.clone()
+    assert shown.contains("\n")
+    send_msg(mut s, .SubmitSend)
+    let w = s.take_write()
+    let .Some(d) = w.change else { assert false; return }
+    assert d.body == shown
+}

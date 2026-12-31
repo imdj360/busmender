@@ -264,3 +264,9 @@ test "a connection string with a key does not sign in with Azure" {
     assert !parse_connection_string("Endpoint=sb://a.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=k")?.uses_entra
     assert (try parse_connection_string("Endpoint=sb://a.servicebus.windows.net/")).is_err()
 }
+
+test "formatting JSON keeps every number and text as it was written" {
+    let .Some(pretty) = pretty_json(r#" {"id":12345678901234567890,"price":1.10,"tiny":1e-7,"name":"caf\u00e9 \"x\"","list":[],"a":{"b":null}} "#) else { assert false; return }
+    for part in ["12345678901234567890", "1.10", "1e-7", r#""caf\u00e9 \"x\"""#, "[]", "\n    \"b\": null"] { assert pretty.contains(part) }
+    assert pretty_json("plain text") is .None && pretty_json("{\"a\":") is .None && pretty_json("") is .None
+}

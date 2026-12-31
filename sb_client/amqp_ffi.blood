@@ -28,6 +28,7 @@ shareable extern service AmqpNative {
         correlation_id: std.ffi.CStr,
         session_id: std.ffi.CStr,
         content_type: std.ffi.CStr,
+        subject: std.ffi.CStr,
         props: [u8],
         body: [u8],
         timeout_ms: u32,
@@ -44,6 +45,7 @@ shareable extern service AmqpNative {
         correlation_id: std.ffi.CStr,
         session_id: std.ffi.CStr,
         content_type: std.ffi.CStr,
+        subject: std.ffi.CStr,
         props: [u8],
         body: [u8],
         due_ms: u64,
@@ -77,6 +79,7 @@ shareable extern service AmqpNative {
         correlation_id: std.ffi.CStr,
         session_id: std.ffi.CStr,
         content_type: std.ffi.CStr,
+        subject: std.ffi.CStr,
         props: [u8],
         body: [u8],
         keep_body: i32,
@@ -98,6 +101,7 @@ shareable extern service AmqpNative {
         override_correlation_id: std.ffi.CStr,
         override_session_id: std.ffi.CStr,
         override_content_type: std.ffi.CStr,
+        override_subject: std.ffi.CStr,
         override_props: [u8],
         override_body: [u8],
         override_keep_body: i32,
@@ -221,10 +225,11 @@ pub fn amqp_send(
         let c_cid = cstr(draft.correlation_id)?
         let c_sid = cstr(draft.session_id)?
         let c_ct = cstr(draft.content_type)?
+        let c_subject = cstr(draft.subject)?
         AmqpNative.send(
             c_host, cfg.port, use_tls,
             c_sas, c_ent,
-            c_mid, c_cid, c_sid, c_ct, props.view_of(),
+            c_mid, c_cid, c_sid, c_ct, c_subject, props.view_of(),
             body_bytes.view_of(), timeout_ms,
             mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
         )
@@ -259,9 +264,10 @@ pub fn amqp_schedule(
         let c_cid = cstr(draft.correlation_id)?
         let c_sid = cstr(draft.session_id)?
         let c_ct = cstr(draft.content_type)?
+        let c_subject = cstr(draft.subject)?
         AmqpNative.schedule(
             c_host, cfg.port, use_tls, c_sas, c_ent,
-            c_mid, c_cid, c_sid, c_ct, props.view_of(),
+            c_mid, c_cid, c_sid, c_ct, c_subject, props.view_of(),
             body_bytes.view_of(), due_ms, timeout_ms, mut seq,
             mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
         )
@@ -338,10 +344,11 @@ pub fn amqp_resend(
         let c_cid = cstr(change.correlation_id)?
         let c_sid = cstr(change.session_id)?
         let c_ct = cstr(change.content_type)?
+        let c_subject = cstr(change.subject)?
         AmqpNative.resend(
             c_host, cfg.port, use_tls, c_sas, c_ent,
             c_target, c_target_sas, seq,
-            c_mid, c_cid, c_sid, c_ct, props.view_of(),
+            c_mid, c_cid, c_sid, c_ct, c_subject, props.view_of(),
             body_bytes.view_of(), keep_body, timeout_ms,
             mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
         )
@@ -386,11 +393,12 @@ pub fn amqp_replay_dlq(
         let c_cid = cstr(d.correlation_id)?
         let c_sid = cstr(d.session_id)?
         let c_ct = cstr(d.content_type)?
+        let c_subject = cstr(d.subject)?
         AmqpNative.replay_dlq(
             c_host, cfg.port, use_tls,
             c_sas, c_ent,
             c_target, c_target_sas, target_seq, has_ovr,
-            c_mid, c_cid, c_sid, c_ct, props.view_of(),
+            c_mid, c_cid, c_sid, c_ct, c_subject, props.view_of(),
             body_bytes.view_of(), keep_body, timeout_ms,
             mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
         )

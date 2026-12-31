@@ -87,7 +87,7 @@ Looking at messages does not lock or remove them, so you can do this while other
 First make sure that the cause is fixed. Otherwise the messages will fail again.
 
 - **One message:** click it, then **Replay to Queue**.
-- **One message, repaired:** click it, then **Edit & Resend**. Change the body and click **Replay Message**. Everything you do not see in the dialog is kept.
+- **One message, repaired:** click it, then **Edit & Resend**. Change the body on the right and click **Replay Message**. If the body is one long line, click **Format JSON** first. Everything you do not see in the dialog is kept.
 - **Every message with the same reason:** click **Replay all** next to the reason. BusMender says how many there are before it starts. You can click **Stop** at the bottom while it runs. It then finishes its current batch of up to 20 messages, and the rest stay where they are.
 
 ![BusMender asks before it replays three messages](guide-replay.png)
@@ -104,7 +104,11 @@ Click **Delete All Failed…**, type the name of the queue, and click **Delete A
 
 ## Send and schedule messages
 
-Click **+ Send** and fill in the queue or topic and the body. To send it later, fill in **Deliver At** with a delay such as `30m`, `2h` or `1d`, or with a time such as `2027-01-15T08:00:00Z`. That time is in UTC.
+Click **+ Send** and fill in the queue or topic and the message body. **Format JSON** puts one value of the body on each line, which changes the spaces and line breaks that are sent but none of the values. ⌘Z takes it back.
+
+![The dialog that sends a message, with its fields on the left and the body on the right](guide-send.png)
+
+To send it later, fill in **Deliver At** with a delay such as `30m`, `2h` or `1d`, or with a time such as `2027-01-15T08:00:00Z`. That time is in UTC.
 
 **Custom Properties** are values next to the body that filters can use. Click **+ Add** and fill in a name and a value. The button between them sets the type: **Text**, **Number** or **True/False**. Choose **Number** for a filter such as `amount > 100`, because it never matches text. In **Edit & Resend**, the copy keeps the properties of the original. Add one with the same name to change it.
 

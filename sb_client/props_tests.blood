@@ -76,3 +76,32 @@ test "many large properties fit in a copy" {
         assert b.copies() == 1
     }
 }
+
+test "a sent, a scheduled and a changed message carry the new subject" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 1 })
+        defer b.stop()
+        let draft = sb_core.MessageDraft { body: "x", subject: "Invoice é", content_type: "text/plain" }
+        amqp_send(broker_config(b), "orders", draft, "", 3_000u32)?
+        b.wait_idle()
+        assert b.copied_message().contains("subject=Invoice é\n") && b.copied_message().contains("text/plain")
+        let _ = schedule(b, draft)?
+        assert b.copied_message().contains("subject=Invoice é\n")
+        resend(b, 1, sb_core.MessageDraft { keep_body: true, content_type: "", subject: "Changed" })?
+        b.wait_idle()
+        assert b.copied_message().contains("subject=Changed\n")
+    }
+}
+
+test "an edited replay changes the subject only when one was given" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        for (given, want) in [("", "OrderCreated"), ("OrderFixed", "OrderFixed")] {
+            let b = sb_testbroker.Broker.start(.{})
+            defer b.stop()
+            let edited = sb_core.MessageDraft { keep_body: true, content_type: "", subject: given.clone() }
+            amqp_replay_dlq(broker_config(b), "orders", "orders", 1, .Some(edited), "", "", 3_000u32)?
+            b.wait_idle()
+            assert b.copied_message().contains("subject=$want\n")
+        }
+    }
+}

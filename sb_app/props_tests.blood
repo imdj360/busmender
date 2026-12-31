@@ -87,12 +87,23 @@ test "the send dialog fits in the smallest window with many properties" {
     assert_send_dialog_fits(s, 600.0)
 }
 
+test "the edit dialog fits in the smallest window with a warning and many properties" {
+    let s = live_state(1u16, "dedup")
+    s.parked = [Namespace { id: 9, config: sb_core.ConnectionConfig.demo() }]
+    s.sub_queue = .Active
+    send_msg(mut s, .OpenEditResend)
+    assert s.edit_repeats_id()
+    for i in 0..30u64 { s.add_prop("p$i", "v") }
+    s.send_error = "Something went wrong"
+    assert_send_dialog_fits(s, 600.0)
+}
+
 test "a property that was just added is scrolled into view" {
     let s = send_dialog()
     for i in 0..9u64 { s.add_prop("p$i", "v") }
     let scene = demo_scene(s)
     reveal_added_prop(mut scene, mut s)
-    let list = ui.Id.root().child("root").child("send_backdrop").child("send_card").child("sm_props")
+    let list = ui.Id.root().child("root").child("send_backdrop").child("send_card").child("sm_cols").child("sm_left").child("sm_props")
     let shell = ui.FakeShell {}
     let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
     let (.Some(box), .Some(row)) = (scene.rect_of(list), scene.rect_of(list.index(8))) else { assert false; return }
@@ -102,7 +113,7 @@ test "a property that was just added is scrolled into view" {
 
 test "the buttons of a property work" {
     let s = send_dialog()
-    let card = ui.Id.root().child("root").child("send_backdrop").child("send_card")
+    let card = ui.Id.root().child("root").child("send_backdrop").child("send_card").child("sm_cols").child("sm_left")
     let scene = demo_scene(s)
     click_corner(mut scene, mut s, card.child("sm_props_head").child("sm_prop_add"))
     assert s.send_props.len() == 1

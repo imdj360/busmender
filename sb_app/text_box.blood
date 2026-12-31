@@ -1,0 +1,383 @@
+/// A text box with several lines. Blood's own `v.editor` draws text but takes no input, so the
+/// caret, the selection, wrapping, scrolling and undo are done here.
+namespace sb_app
+
+const BOX_COLS: u64 = 60
+const BOX_ROWS: u64 = 18
+const BOX_ROW_H: f32 = 17.0
+const BOX_PAD: f32 = 8.0
+
+/// One row as drawn. `end` leaves out the line break; a wrapped row ends where the next one starts.
+@derive(Copy)
+struct BoxRow {
+    start: u64 = 0
+    end: u64 = 0
+    wrapped: bool = false
+}
+
+/// One step of undo: `removed` was replaced by `inserted` at `at`.
+struct BoxChange {
+    at: u64
+    removed: str
+    inserted: str
+    anchor: u64
+    caret: u64
+}
+
+pub enum BoxAct {
+    Insert { text: str }
+    NewLine
+    Edit(ui.EditKey)
+    Vertical { rows: i64, extend: bool }
+    /// To the start or the end of the whole text.
+    Edges { end: bool, extend: bool }
+    /// `row` and `cell` count from the top left of the box.
+    Press { row: f32, cell: f32, clicks: u32, extend: bool }
+    Drag { row: f32, cell: f32 }
+    Release
+    Scroll { rows: f32 }
+    Compose { text: str }
+    Focus { on: bool }
+    Format
+}
+
+/// What the window has to do with the clipboard.
+pub enum Clip {
+    None
+    Copy { text: str }
+    Paste
+}
+
+pub struct TextBox {
+    text: str = ""
+    anchor: u64 = 0
+    caret: u64 = 0
+    /// Where a wrapped row ends and the next one starts, the caret is shown at the end.
+    at_row_end: bool = false
+    /// The column that up and down return to after a shorter row.
+    goal: Option<u64> = .None
+    top: f32 = 0.0
+    rows: Vec<BoxRow> = [BoxRow {}]
+    focused: bool = false
+    dragging: bool = false
+    /// What an input method, or a key such as ´, has yet to finish.
+    composing: str = ""
+    undo: Vec<BoxChange> = []
+    redo: Vec<BoxChange> = []
+    /// The next change may join the last step of undo.
+    joins: bool = false
+}
+
+pub fn TextBox.of(move text: str) -> TextBox {
+    let rows = box_rows(text)
+    TextBox { text, rows }
+}
+
+fn cells_of(cluster: str) -> u64 {
+    if cluster == "\t" { return 2 }
+    if cluster.len() == 1 { return 1 }
+    std.text.grapheme_width(cluster)
+}
+
+fn is_line_break(text: str, at: u64) -> bool {
+    text.byte(at) == '\n' || (text.byte(at) == '\r' && at + 1 < text.len() && text.byte(at + 1) == '\n')
+}
+
+fn box_rows(text: str) -> Vec<BoxRow> {
+    let rows: Vec<BoxRow> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let used: u64 = 0
+    // After the last space of the row, and the cells up to there.
+    let space_at: u64 = 0
+    let space_used: u64 = 0
+    while at < text.len() {
+        if is_line_break(text, at) {
+            rows.push(BoxRow { start, end: at })
+            at += if text.byte(at) == '\r' { 2 } else { 1 }
+            start = at
+            space_at = at
+            used = 0
+            continue
+        }
+        let next = if text.byte(at) < 128 && (at + 1 == text.len() || text.byte(at + 1) < 128) { at + 1 } else { std.text.next_grapheme(text, at) }
+        let width = if next == at + 1 && text.byte(at) != '\t' { 1 } else { cells_of(text[at..next]) }
+        if used + width > BOX_COLS && at > start {
+            let cut = if space_at > start { space_at } else { at }
+            rows.push(BoxRow { start, end: cut, wrapped: true })
+            used = if space_at > start { used - space_used } else { 0 }
+            start = cut
+            space_at = cut
+        }
+        used += width
+        if text.byte(at) == ' ' {
+            space_at = next
+            space_used = used
+        }
+        at = next
+    }
+    rows.push(BoxRow { start, end: text.len() })
+    rows
+}
+
+pub fn TextBox.start(b: TextBox) -> u64 { std.num.min(b.anchor, b.caret) }
+pub fn TextBox.end(b: TextBox) -> u64 { std.num.max(b.anchor, b.caret) }
+
+fn TextBox.caret_row(b: TextBox) -> u64 {
+    let lo: u64 = 0
+    let hi = b.rows.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if b.rows[mid].start <= b.caret { lo = mid } else { hi = mid }
+    }
+    if b.at_row_end && lo > 0 && b.rows[lo].start == b.caret && b.rows[lo - 1].wrapped { lo - 1 } else { lo }
+}
+
+fn TextBox.first_row(b: TextBox) -> u64 { b.top.to_u64() }
+
+fn TextBox.last_top(b: TextBox) -> f32 {
+    if b.rows.len() > BOX_ROWS { (b.rows.len() - BOX_ROWS).to_f32() } else { 0.0 }
+}
+
+fn TextBox.scroll_to(mut b: TextBox, top: f32) {
+    b.top = std.num.max(0.0, std.num.min(top, b.last_top()))
+}
+
+fn TextBox.reveal_caret(mut b: TextBox) {
+    let row = b.caret_row()
+    if row < b.first_row() { b.scroll_to(row.to_f32()) }
+    if row >= b.first_row() + BOX_ROWS { b.scroll_to((row + 1 - BOX_ROWS).to_f32()) }
+}
+
+fn TextBox.place(mut b: TextBox, at: u64, extend: bool) {
+    b.caret = at
+    if !extend { b.anchor = at }
+    b.at_row_end = false
+    b.goal = .None
+    b.joins = false
+    b.reveal_caret()
+}
+
+/// The cells between the start of the row and `at`.
+fn TextBox.cell_at(b: TextBox, row: BoxRow, at: u64) -> u64 {
+    let cells: u64 = 0
+    let p = row.start
+    while p < at {
+        let next = std.text.next_grapheme(b.text, p)
+        cells += cells_of(b.text[p..next])
+        p = next
+    }
+    cells
+}
+
+/// The place between two characters of the row that is nearest to `cell`.
+fn TextBox.nearest(b: TextBox, row: BoxRow, cell: f32) -> u64 {
+    let left: f32 = 0.0
+    let p = row.start
+    while p < row.end {
+        let next = std.text.next_grapheme(b.text, p)
+        let width = cells_of(b.text[p..next]).to_f32()
+        if cell < left + width / 2.0 { return p }
+        left += width
+        p = next
+    }
+    p
+}
+
+fn TextBox.go_to_row(mut b: TextBox, row: u64, cell: f32, extend: bool) {
+    let r = b.rows[row]
+    let at = b.nearest(r, cell)
+    b.place(at, extend)
+    b.at_row_end = r.wrapped && at == r.end
+    b.reveal_caret()
+}
+
+fn TextBox.go_vertical(mut b: TextBox, by: i64, extend: bool) {
+    let from = b.caret_row()
+    let goal = b.goal ?? b.cell_at(b.rows[from], b.caret)
+    let to = from.to_i64() + by
+    if to < 0 { b.place(0, extend) } else if to >= b.rows.len().to_i64() { b.place(b.text.len(), extend) } else { b.go_to_row(to.to_u64(), goal.to_f32(), extend) }
+    b.goal = .Some(goal)
+}
+
+/// The row that a point in the box is on, also when it is above or below the box.
+fn TextBox.row_at(b: TextBox, row: f32) -> u64 {
+    let at = b.first_row().to_f32() + row
+    if at < 0.0 { 0 } else { std.num.min(at.to_u64(), b.rows.len() - 1) }
+}
+
+fn TextBox.press(mut b: TextBox, row: u64, cell: f32, clicks: u32, extend: bool) {
+    b.go_to_row(row, cell, extend)
+    b.dragging = clicks == 1
+    if clicks == 1 || b.text.is_empty() { return }
+    let lo: u64 = b.caret
+    let hi: u64 = b.caret
+    if clicks == 2 {
+        let r = b.rows[row]
+        if r.start == r.end { return }
+        let run = ui.edit_run(b.text, r.start, r.end - r.start, b.caret - r.start)
+        lo = r.start + run.0
+        hi = r.start + run.1
+    } else {
+        while lo > 0 && b.text.byte(lo - 1) != '\n' { lo -= 1 }
+        while hi < b.text.len() && !is_line_break(b.text, hi) { hi += 1 }
+    }
+    b.place(lo, false)
+    b.place(hi, true)
+}
+
+/// Replaces a part of the text, without a step of undo.
+fn TextBox.splice(mut b: TextBox, at: u64, end: u64, with: str) {
+    let next = b.text[0..at].clone()
+    next.push(with)
+    next.push(b.text[end..b.text.len()])
+    b.text = next
+    b.rows = box_rows(b.text)
+    b.scroll_to(b.top)
+}
+
+fn ends_with_space(s: str) -> bool { s.ends_with(" ") || s.ends_with("\n") }
+
+fn TextBox.replace(mut b: TextBox, at: u64, end: u64, move with: str) {
+    let removed = b.text[at..end].clone()
+    if removed.is_empty() && with.is_empty() { return }
+    b.redo = []
+    let joined = false
+    if b.joins && !b.undo.is_empty() {
+        let last = b.undo.len() - 1
+        let typed_on = removed.is_empty() && b.undo[last].at + b.undo[last].inserted.len() == at
+            && (ends_with_space(with) || !ends_with_space(b.undo[last].inserted))
+        let erased_on = with.is_empty() && b.undo[last].inserted.is_empty() && end == b.undo[last].at
+        if typed_on && !b.undo[last].inserted.is_empty() {
+            b.undo[last].inserted.push(with)
+            joined = true
+        } else if erased_on {
+            b.undo[last].removed = "$removed${b.undo[last].removed}"
+            b.undo[last].at = at
+            joined = true
+        }
+    }
+    if !joined { b.undo.push(BoxChange { at, removed, inserted: with.clone(), anchor: b.anchor, caret: b.caret }) }
+    b.splice(at, end, with)
+    b.place(at + with.len(), false)
+}
+
+/// Replaces the selection.
+fn TextBox.insert(mut b: TextBox, move text: str) {
+    let one = text != "\n" && !text.is_empty() && std.text.next_grapheme(text, 0) == text.len()
+    if !one { b.joins = false }
+    b.replace(b.start(), b.end(), move text)
+    b.joins = one
+}
+
+fn TextBox.undo_last(mut b: TextBox) {
+    let c = b.undo.pop() catch { std.NotFound { .. } => return }
+    b.splice(c.at, c.at + c.inserted.len(), c.removed)
+    b.place(c.anchor, false)
+    b.place(c.caret, true)
+    b.redo.push(move c)
+}
+
+fn TextBox.redo_last(mut b: TextBox) {
+    let c = b.redo.pop() catch { std.NotFound { .. } => return }
+    b.splice(c.at, c.at + c.removed.len(), c.inserted)
+    b.place(c.at + c.inserted.len(), false)
+    b.undo.push(move c)
+}
+
+fn TextBox.new_line(mut b: TextBox) {
+    let at = b.start()
+    let from = at
+    while from > 0 && b.text.byte(from - 1) != '\n' { from -= 1 }
+    let to = from
+    while to < at && (b.text.byte(to) == ' ' || b.text.byte(to) == '\t') { to += 1 }
+    let indent = b.text[from..to].clone()
+    b.insert("\n$indent")
+}
+
+/// Where the caret goes, by a character or word of the text or to an end of its row.
+fn TextBox.step(b: TextBox, unit: ui.CaretUnit, right: bool) -> u64 {
+    if unit != .Line { return ui.edit_step(b.text, 0, b.text.len(), b.caret, right, unit) }
+    let r = b.rows[b.caret_row()]
+    if right { r.end } else { r.start }
+}
+
+priv fn TextBox.move_caret(mut b: TextBox, unit: ui.CaretUnit, right: bool, extend: bool) {
+    if !extend && b.anchor != b.caret && unit == .Grapheme {
+        b.place(if right { b.end() } else { b.start() }, false)
+        return
+    }
+    let at = b.step(unit, right)
+    b.place(at, extend)
+    if unit == .Line && right {
+        b.at_row_end = true
+        b.reveal_caret()
+    }
+}
+
+fn TextBox.erase(mut b: TextBox, unit: ui.CaretUnit, right: bool) {
+    let joins = b.joins
+    if b.anchor != b.caret {
+        b.joins = false
+        b.replace(b.start(), b.end(), "")
+        return
+    }
+    let to = b.step(unit, right)
+    // At the end of its row already, so the line break goes.
+    if to == b.caret { to = b.step(.Grapheme, right) }
+    if to == b.caret { return }
+    b.joins = joins && unit == .Grapheme
+    b.replace(std.num.min(to, b.caret), std.num.max(to, b.caret), "")
+    b.joins = unit == .Grapheme
+}
+
+fn TextBox.act(mut b: TextBox, move act: BoxAct) -> Clip {
+    match move act {
+        .Insert { text } => { b.insert(move text) }
+        .NewLine => { b.new_line() }
+        .Edit(key) => { return b.edit(key) }
+        .Vertical { rows, extend } => { b.go_vertical(rows, extend) }
+        .Edges { end, extend } => { b.place(if end { b.text.len() } else { 0 }, extend) }
+        .Press { row, cell, clicks, extend } => { b.press(b.row_at(row), cell, clicks, extend) }
+        .Drag { row, cell } => { if b.dragging { b.go_to_row(b.row_at(row), cell, true) } }
+        .Release => { b.dragging = false }
+        .Scroll { rows } => { b.scroll_to(b.top + rows) }
+        .Compose { text } => { b.composing = text }
+        .Focus { on } => {
+            b.focused = on
+            b.composing = ""
+            if !on { b.dragging = false }
+        }
+        .Format => {
+            if sb_core.pretty_json(b.text) is .Some(pretty) && pretty != b.text {
+                b.joins = false
+                b.replace(0, b.text.len(), pretty)
+                b.place(0, false)
+            }
+        }
+    }
+    .None
+}
+
+fn TextBox.edit(mut b: TextBox, key: ui.EditKey) -> Clip {
+    match key {
+        .Pass => ()
+        .Move { unit, right, extend } => { b.move_caret(unit, right, extend) }
+        .Delete { unit, right } => { b.erase(unit, right) }
+        .SelectAll => {
+            b.anchor = 0
+            b.caret = b.text.len()
+            b.joins = false
+        }
+        .Copy | .Cut => {
+            if b.anchor == b.caret { return .None }
+            let text = b.text[b.start()..b.end()].clone()
+            if key is .Cut { b.erase(.Grapheme, false) }
+            return .Copy { text }
+        }
+        .Paste => { return .Paste }
+        .Undo => { b.undo_last() }
+        .Redo => { b.redo_last() }
+    }
+    .None
+}

@@ -184,7 +184,7 @@ class Checks:
         self.a.check(len(m) == 122 and body(m["m1"]) == b'{"n": 1}', "the originals are still there", sorted(m))
         copy = m["m1-copy"]
         got = body(copy), copy.subject, copy.correlation_id, typed(copy)
-        self.a.check(got == (b'{"fixed":true}', "OrderCreated", "c1", {"tenant": (str, "acme"), "amount": (int, 7), "checked": (bool, True)}), "the copy has the new body and properties and keeps the rest", got)
+        self.a.check(got == (b'{\n  "fixed": true\n}', "OrderFixed", "c1", {"tenant": (str, "acme"), "amount": (int, 7), "checked": (bool, True)}), "the copy has the new body, subject and properties and keeps the rest", got)
         self.a.check(body(m["m2-copy"]) == BINARY, "the binary copy has the same bytes", body(m["m2-copy"]))
 
     def replayed_edited(self):
@@ -244,9 +244,12 @@ class Checks:
             make("other-subject", "Other", tenant="globex"), make("big", "x", amount=500), make("small", "x", amount=5)])
 
     def sent_props(self):
-        got = {m.message_id: typed(m) for m in self.a.waiting(NEW)}
+        waiting = self.a.waiting(NEW)
+        got = {m.message_id: typed(m) for m in waiting}
         want = {"amount": (int, 500), "rate": (float, 1.5), "region": (str, "eu"), "urgent": (bool, True)}
         self.a.check(got == {"sent-1": want, "sent-2": {}, "sent-3": {}}, "the custom properties arrived with their types", got)
+        got = [(m.subject, body(m).decode()) for m in waiting if m.message_id == "sent-1"]
+        self.a.check(got == [("OrderPaid", "first line!\nzweite Zeile: ü 漢字")], "both lines of the body and the subject arrived", got)
 
     def dead_letter_two(self):
         self.a.fail(self.a.client.get_queue_receiver(NEW), 2)

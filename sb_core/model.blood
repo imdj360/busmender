@@ -145,6 +145,7 @@ pub struct MessageDraft {
     correlation_id: str = ""
     session_id: str = ""
     content_type: str = "application/json"
+    subject: str = ""
     body: str = ""
     /// Changes only: keep the original body instead of `body`.
     keep_body: bool = false

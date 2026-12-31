@@ -539,7 +539,7 @@ fn reveal_added_prop(mut scene: ui.Scene<Msg>, mut s: AppState) {
         s.added_prop = false
         return
     }
-    let list_id = ui.Id.root().child("root").child("send_backdrop").child("send_card").child("sm_props")
+    let list_id = ui.Id.root().child("root").child("send_backdrop").child("send_card").child("sm_cols").child("sm_left").child("sm_props")
     if scene.rect_of(list_id.index(s.send_props.len() - 1)) is .None { return }
     s.added_prop = false
     let .Some(range) = scene.scroll_range_of(list_id) else { return }
@@ -915,54 +915,68 @@ priv fn draw_send_modal(s: AppState, mut v: ui.View<Msg>) {
 
     v.col("send_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
         close_on_escape(mut v)
-        v.col("send_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+        v.col("send_card", ui.Box { w: ui.Sizing.fixed(900.0), h: .Hug, gap: 10.0, style: card_st }) { mut v =>
             v.text("sm_title", title, title_st)
             draw_where(s, mut v)
 
-            v.text("sm_el", "Target Entity Path", lbl_st)
-            v.field("sm_ent", "orders", s.send_entity, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_entity) }, { move text => Msg.SetSendEntity { text } })
-
-            v.row("sm_ids", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                v.col("sm_mid_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                    v.text("sm_mid_l", "Message ID", lbl_st)
-                    v.field("sm_mid", empty_hint, s.send_msg_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_msg_id) }, { move text => Msg.SetSendMsgId { text } })
-                }
-                v.col("sm_cid_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                    v.text("sm_cid_l", "Correlation ID", lbl_st)
-                    v.field("sm_cid", empty_hint, s.send_corr_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_corr_id) }, { move text => Msg.SetSendCorrId { text } })
-                }
-            }
-
             if s.edit_repeats_id() {
-                v.col("sm_dup", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: warning_box_style(mut v) }) { mut v =>
-                    v.text("sm_dup_txt", s.repeated_id_warning(), text_style(mut v, col_amber(), font_regular(12.0)))
+                v.row("sm_dup", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: warning_box_style(mut v) }) { mut v =>
+                    v.text_box("sm_dup_txt", s.repeated_id_warning(), .Fill, .Hug, text_style(mut v, col_amber(), font_regular(12.0)))
                     v.button_styled("sm_dup_btn", "Use a New Message ID", btn_secondary_style(mut v), .GenerateReplayId)
                 }
             }
 
-            v.row("sm_meta", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                v.col("sm_sid_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                    v.text("sm_sid_l", "Session ID", lbl_st)
-                    v.field("sm_sid", if s.lacks_session_id() { "required by this entity" } else { empty_hint }, s.send_session_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_session_id) }, { move text => Msg.SetSendSessionId { text } })
+            v.row("sm_cols", ui.Box { w: .Fill, h: .Hug, gap: 18.0 }) { mut v =>
+                v.col("sm_left", ui.Box { w: ui.Sizing.fixed(370.0), h: .Hug, gap: 10.0 }) { mut v =>
+                    v.text("sm_el", "Target Entity Path", lbl_st)
+                    v.field("sm_ent", "orders", s.send_entity, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_entity) }, { move text => Msg.SetSendEntity { text } })
+
+                    v.row("sm_ids", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                        v.col("sm_mid_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.text("sm_mid_l", "Message ID", lbl_st)
+                            v.field("sm_mid", empty_hint, s.send_msg_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_msg_id) }, { move text => Msg.SetSendMsgId { text } })
+                        }
+                        v.col("sm_cid_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.text("sm_cid_l", "Correlation ID", lbl_st)
+                            v.field("sm_cid", empty_hint, s.send_corr_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_corr_id) }, { move text => Msg.SetSendCorrId { text } })
+                        }
+                    }
+
+                    v.row("sm_meta", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                        v.col("sm_sid_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.text("sm_sid_l", "Session ID", lbl_st)
+                            v.field("sm_sid", if s.lacks_session_id() { "required by this entity" } else { empty_hint }, s.send_session_id, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_session_id) }, { move text => Msg.SetSendSessionId { text } })
+                        }
+                        v.col("sm_ct_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.text("sm_ctl", "Content-Type", lbl_st)
+                            v.field("sm_ct", "application/json", s.send_content_type, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_content_type) }, { move text => Msg.SetSendContentType { text } })
+                        }
+                    }
+
+                    v.col("sm_sub_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        v.text("sm_sub_l", "Subject", lbl_st)
+                        v.field("sm_sub", empty_hint, s.send_subject, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_subject) }, { move text => Msg.SetSendSubject { text } })
+                    }
+
+                    draw_send_props(s, mut v)
+
+                    if s.send_mode == .New {
+                        v.text("sm_atl", "Deliver At", lbl_st)
+                        v.field("sm_at", "now, or 30m, 2h, 1d, 2026-12-31T08:00:00Z", s.send_at, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_at) }, { move text => Msg.SetSendAt { text } })
+                    }
                 }
-                v.col("sm_ct_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                    v.text("sm_ctl", "Content-Type", lbl_st)
-                    v.field("sm_ct", "application/json", s.send_content_type, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_content_type) }, { move text => Msg.SetSendContentType { text } })
+                v.col("sm_right", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.row("sm_body_head", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("sm_bl", "Message Body", lbl_st)
+                        v.spacer("sm_body_sp", .Fill, .Hug)
+                        if !s.send_keep_body { v.button_styled("sm_format", "Format JSON", small_button_style(mut v, true), .EditBody { act: .Format }) }
+                    }
+                    if s.send_keep_body {
+                        v.text("sm_body_kept", "This body is not text, so the copy keeps it unchanged.", text_style(mut v, col_text_muted(), font_regular(12.0)))
+                    } else {
+                        draw_body_box(mut v, "sm_body", s.send_body, "Text or JSON")
+                    }
                 }
-            }
-
-            draw_send_props(s, mut v)
-
-            if s.send_mode == .New {
-                v.text("sm_atl", "Deliver At", lbl_st)
-                v.field("sm_at", "now, or 30m, 2h, 1d, 2026-12-31T08:00:00Z", s.send_at, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.send_at) }, { move text => Msg.SetSendAt { text } })
-            }
-
-            v.text("sm_bl", "Payload Body", lbl_st)
-            if s.send_keep_body {
-                v.text("sm_body_kept", "This body is not text, so the copy keeps it unchanged.", text_style(mut v, col_text_muted(), font_regular(12.0)))
-            } else {
-                v.field("sm_body", "JSON payload", s.send_body, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(38.0), style: input_style(mut v, s.send_body) }, { move text => Msg.SetSendBody { text } })
             }
 
             if !s.send_error.is_empty() { v.text("sm_error", s.send_error, text_style(mut v, col_red(), font_regular(12.0))) }
@@ -982,7 +996,7 @@ const PROP_ROW_H: f32 = 30.0
 priv fn draw_send_props(s: AppState, mut v: ui.View<Msg>) {
     v.row("sm_props_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
         v.text("sm_props_l", "Custom Properties", text_style(mut v, col_text_secondary(), font_medium(11.5)))
-        if s.send_mode != .New { v.text("sm_props_kept", "The original's are kept. Add one to change it.", text_style(mut v, col_text_muted(), font_regular(11.5))) }
+        if s.send_mode != .New { v.text("sm_props_kept", "Original ones are kept.", text_style(mut v, col_text_muted(), font_regular(11.5))) }
         v.spacer("sm_props_sp", .Fill, .Hug)
         v.button_styled("sm_prop_add", "+ Add", small_button_style(mut v, true), .EditProps { edit: .Add })
     }

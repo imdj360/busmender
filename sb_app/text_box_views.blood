@@ -1,0 +1,115 @@
+namespace sb_app
+
+const BOX_SCROLLBAR_W: f32 = 4.0
+
+/// What a key, a click or a scroll in a text box means. `cell` is the width of one character.
+fn box_act(move e: ui.InputEvent, cell: f32) -> Option<BoxAct> {
+    let row = (e.y - BOX_PAD) / BOX_ROW_H
+    let at = if cell > 0.0 { (e.x - BOX_PAD) / cell } else { 0.0 }
+    let mods = e.mods
+    match move e.kind {
+        .Down { button, clicks } => if button == .Left { .Some(.Press { row, cell: at, clicks, extend: mods.shift }) } else { .None }
+        .Move => .Some(.Drag { row, cell: at })
+        .Up { .. } | .Cancel => .Some(.Release)
+        .Wheel { dy, .. } => .Some(.Scroll { rows: dy / BOX_ROW_H })
+        .Text { text } => .Some(.Insert { text })
+        .Composing { text, .. } => .Some(.Compose { text })
+        .Focus => .Some(.Focus { on: true })
+        .Blur => .Some(.Focus { on: false })
+        .Key { key, .. } => box_key(key, mods)
+        _ => .None
+    }
+}
+
+fn box_key(key: ui.KeyIn, mods: ui.Mods) -> Option<BoxAct> {
+    let edit = ui.edit_key(key, mods)
+    if edit != .Pass { return .Some(.Edit(edit)) }
+    if mods.ctrl { return .None }
+    let extend = mods.shift
+    match key {
+        .Up => .Some(if mods.cmd { BoxAct.Edges { end: false, extend } } else { BoxAct.Vertical { rows: -1, extend } })
+        .Down => .Some(if mods.cmd { BoxAct.Edges { end: true, extend } } else { BoxAct.Vertical { rows: 1, extend } })
+        .PageUp => .Some(.Vertical { rows: 1 - BOX_ROWS.to_i64(), extend })
+        .PageDown => .Some(.Vertical { rows: BOX_ROWS.to_i64() - 1, extend })
+        .Enter => if mods.cmd { .None } else { .Some(.NewLine) }
+        .Space => if mods.cmd { .None } else { .Some(.Insert { text: " " }) }
+        _ => .None
+    }
+}
+
+/// Tabs and Windows line breaks have no width of their own in the font.
+fn TextBox.drawn(b: TextBox, from: u64, to: u64) -> str {
+    let part = b.text[from..to].clone()
+    part.replace("\t", "  ").replace("\r", "")
+}
+
+fn draw_body_box(mut v: ui.View<Msg>, key: str, b: TextBox, hint: str) {
+    let font = font_mono(12.0)
+    let cell = v.measure_text("0", font)
+    let box_st = v.style(ui.Style {
+        bg: .Some(col_code_bg())
+        border: .Some(if b.focused { col_blue() } else { col_border_strong() })
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.all(BOX_PAD)
+        clip_children: true
+    })
+    let text_st = text_style(mut v, col_text(), font)
+    let hint_st = text_style(mut v, col_text_muted(), font)
+    let first = b.first_row()
+    let end = std.num.min(first + BOX_ROWS, b.rows.len())
+    let caret_row = b.caret_row()
+    let height = BOX_ROWS.to_f32() * BOX_ROW_H
+    v.row(key, ui.Box { w: .Fill, h: ui.Sizing.fixed(height + BOX_PAD * 2.0), style: box_st }) { mut v =>
+        v.col("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for i in first..end {
+                let row = b.rows[i]
+                v.stack("r${i - first}", ui.Box { w: .Fill, h: ui.Sizing.fixed(BOX_ROW_H) }) { mut v =>
+                    draw_selected(mut v, b, i, font)
+                    let line = b.drawn(row.start, row.end)
+                    if i == caret_row && !b.composing.is_empty() {
+                        line = "${b.drawn(row.start, b.caret)}${b.composing}${b.drawn(b.caret, row.end)}"
+                    }
+                    if b.text.is_empty() && b.composing.is_empty() { v.text("t", hint, hint_st) } else { v.text("t", line, text_st) }
+                    if i == caret_row && b.focused {
+                        let x = v.measure_text("${b.drawn(row.start, b.caret)}${b.composing}", font)
+                        draw_mark(mut v, "caret", x, 1.5, col_blue())
+                    }
+                }
+            }
+        }
+        if b.rows.len() > BOX_ROWS {
+            let shown = height * BOX_ROWS.to_f32() / b.rows.len().to_f32()
+            let bar = std.num.max(shown, 20.0)
+            v.col("bar", ui.Box { w: ui.Sizing.fixed(BOX_SCROLLBAR_W), h: .Fill }) { mut v =>
+                v.spacer("above", .Fill, ui.Sizing.fixed((height - bar) * b.top / b.last_top()))
+                v.rect("thumb", ui.Box { w: .Fill, h: ui.Sizing.fixed(bar), style: v.style(ui.Style { bg: .Some(col_border_strong()), radius: 2.0 }) })
+            }
+        }
+    }
+    v.on_input({ move e =>
+        match box_act(move e, cell) {
+            .Some(act) => ui.Reply<Msg>.Send(Msg.EditBody { act })
+            .None => ui.Reply<Msg>.Pass
+        }
+    })
+}
+
+/// The part of the row that is selected.
+priv fn draw_selected(mut v: ui.View<Msg>, b: TextBox, i: u64, font: ui.Font) {
+    let row = b.rows[i]
+    let from = std.num.max(b.start(), row.start)
+    let to = std.num.min(b.end(), row.end)
+    if b.start() == b.end() || from > to || (from == to && row.start != row.end) { return }
+    let x = v.measure_text(b.drawn(row.start, from), font)
+    let right = v.measure_text(b.drawn(row.start, to), font)
+    draw_mark(mut v, "selected", x, std.num.max(right - x, 4.0), ui.Color.from_rgb(0x3B82F6, 0.35))
+}
+
+priv fn draw_mark(mut v: ui.View<Msg>, key: str, x: f32, w: f32, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color) })
+    v.row(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.spacer("x", ui.Sizing.fixed(x), .Fill)
+        v.rect("m", ui.Box { w: ui.Sizing.fixed(w), h: .Fill, style: st })
+    }
+}

@@ -77,7 +77,8 @@ pub enum Msg {
     SetSendCorrId { text: str }
     SetSendSessionId { text: str }
     SetSendContentType { text: str }
-    SetSendBody { text: str }
+    SetSendSubject { text: str }
+    EditBody { act: BoxAct }
     SetSendAt { text: str }
     EditProps { edit: PropEdit }
     AskCancelScheduled
@@ -173,7 +174,10 @@ pub struct AppState {
     send_corr_id: str = ""
     send_session_id: str = ""
     send_content_type: str = "application/json"
-    send_body: str = r#"{"orderId":"ORD-9999","total":149.00}"#
+    send_subject: str = ""
+    send_body: TextBox = TextBox {}
+    /// Text to copy or paste, once the window gets to it.
+    clip: Clip = .None
     send_props: Vec<sb_core.DraftProp> = []
     /// The list of properties has yet to scroll to the one that was added.
     added_prop: bool = false
@@ -469,7 +473,8 @@ pub fn AppState.edited_draft(s: AppState) -> sb_core.MessageDraft {
         correlation_id: s.send_corr_id.clone()
         session_id: s.send_session_id.trim()
         content_type: s.send_content_type.clone()
-        body: s.send_body.clone()
+        subject: s.send_subject.clone()
+        body: s.send_body.text.clone()
         keep_body: s.send_keep_body
         props: s.send_props.clone()
     }
@@ -480,6 +485,36 @@ pub fn AppState.replay_change(s: AppState) -> Option<sb_core.MessageDraft> {
     if s.send_mode == .ReplayEdit { return .Some(s.edited_draft()) }
     if s.replay_new_id.is_empty() { return .None }
     .Some(new_id_change(s.replay_new_id))
+}
+
+fn AppState.edit_body(mut s: AppState, move act: BoxAct) {
+    if act is .Insert { .. } { s.send_error = "" }
+    if act is .Format {
+        s.send_error = if sb_core.pretty_json(s.send_body.text) is .None { "The body is not valid JSON, so it stays as it is." } else { "" }
+    }
+    let clip = s.send_body.act(move act)
+    if !(clip is .None) { s.clip = clip }
+}
+
+/// Does what copy, cut or paste in the message body left for the window. Returns true when the text changed.
+fn AppState.pump_clip(mut s: AppState, window: ui.Window) -> bool needs { ui.WindowHost } {
+    let clip = move s.clip
+    s.clip = .None
+    match move clip {
+        .None => false
+        .Copy { text } => {
+            if !window.clipboard_write(text) {
+                s.status_text = "Could not copy the text"
+                s.status_is_error = true
+            }
+            false
+        }
+        .Paste => {
+            let .Some(text) = window.clipboard_read() else { return false }
+            if s.modal == .Send { s.edit_body(.Insert { text }) }
+            true
+        }
+    }
 }
 
 fn AppState.edit_props(mut s: AppState, move edit: PropEdit) {
@@ -711,7 +746,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.send_corr_id = ""
             s.send_session_id = ""
             s.send_content_type = "application/json"
-            s.send_body = r#"{"orderId":"ORD-9901","total":199.00,"currency":"EUR"}"#
+            s.send_subject = ""
+            s.send_body = TextBox.of("{\n  \"orderId\": \"ORD-9901\",\n  \"total\": 199.00,\n  \"currency\": \"EUR\"\n}")
             s.send_mode = .New
             s.send_keep_body = false
             s.send_at = ""
@@ -732,7 +768,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.send_corr_id = m.correlation_id.clone()
             s.send_session_id = m.session_id.clone()
             s.send_content_type = m.content_type.clone()
-            s.send_body = m.body.clone()
+            s.send_subject = m.subject.clone()
+            s.send_body = TextBox.of(m.body.clone())
             s.send_mode = if s.sub_queue.is_dlq() { .ReplayEdit } else { .ResendCopy }
             s.send_keep_body = m.body_format != .Text
             s.send_props = []
@@ -744,7 +781,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SetSendCorrId { text } => { s.send_corr_id = text }
         .SetSendSessionId { text } => { s.send_session_id = text }
         .SetSendContentType { text } => { s.send_content_type = text }
-        .SetSendBody { text } => { s.send_body = text }
+        .SetSendSubject { text } => { s.send_subject = text }
+        .EditBody { act } => { s.edit_body(move act) }
         .SetSendAt { text } => { s.send_at = text }
         .EditProps { edit } => { s.edit_props(move edit) }
         .AskCancelScheduled => { s.ask_cancel_scheduled() }

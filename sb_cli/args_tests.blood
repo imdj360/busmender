@@ -101,8 +101,8 @@ test "replay needs one clear choice of dead letters" {
 }
 
 test "send takes a body and optional fields" {
-    let want = sb_core.MessageDraft { message_id: "m1", correlation_id: "c1", session_id: "s1", content_type: "text/plain", body: "-" }
-    assert parsed("send orders --body - --id m1 --correlation-id c1 --session s1 --content-type text/plain")?.command == .Send { entity: "orders", draft: want, at: .None }
+    let want = sb_core.MessageDraft { message_id: "m1", correlation_id: "c1", session_id: "s1", content_type: "text/plain", subject: "Paid", body: "-" }
+    assert parsed("send orders --body - --id m1 --correlation-id c1 --session s1 --content-type text/plain --subject Paid")?.command == .Send { entity: "orders", draft: want, at: .None }
     let props: Vec<sb_core.DraftProp> = [sb_core.DraftProp { name: "tenant", value: "acme" }, sb_core.DraftProp { name: "amount", value: "5", kind: .Number }]
     assert parsed("send orders --body x --property tenant=acme --property=amount:number=5")?.command == .Send { entity: "orders", draft: sb_core.MessageDraft { body: "x", props }, at: .None }
     assert usage_error("send orders --body x --property amount:number=five").contains("five is not a number")

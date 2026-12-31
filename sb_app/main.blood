@@ -134,10 +134,11 @@ priv fn run_window(
             { _wid, st, mut v => draw_app(st, mut v) },
             apply_msg,
         )
-        if (state.reveal_pending || state.added_prop) && r.find_slot(.Main) is .Some(ix) {
+        if (state.reveal_pending || state.added_prop || !(state.clip is .None)) && r.find_slot(.Main) is .Some(ix) {
             if r.take_slot(ix) is .Some(slot) {
                 reveal_selected(mut slot.session.scene, mut state)
                 reveal_added_prop(mut slot.session.scene, mut state)
+                let _ = state.pump_clip(slot.sh)
                 r.restore_slot(ix, move slot)
             }
             r.invalidate(.Main)

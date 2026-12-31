@@ -12,7 +12,8 @@ test "editing an active message sends a copy of the original, not a new message"
     let s = active_state("orders", .Text)
     send_msg(mut s, .OpenEditResend)
     assert s.send_mode == .ResendCopy
-    send_msg(mut s, .SetSendBody { text: "fixed" })
+    send_msg(mut s, .EditBody { act: .Edit(.SelectAll) })
+    send_msg(mut s, .EditBody { act: .Insert { text: "fixed" } })
     send_msg(mut s, .SubmitSend)
     assert s.modal == .None
     assert s.will_write(.Resend)
@@ -27,7 +28,8 @@ test "demo resend keeps subject, session and properties" {
     send_msg(mut s, .SelectSubQueue { sq: .Active })
     send_msg(mut s, .OpenEditResend)
     send_msg(mut s, .SetSendMsgId { text: "new-id" })
-    send_msg(mut s, .SetSendBody { text: "fixed" })
+    send_msg(mut s, .EditBody { act: .Edit(.SelectAll) })
+    send_msg(mut s, .EditBody { act: .Insert { text: "fixed" } })
     send_msg(mut s, .SubmitSend)
     assert !s.status_is_error
     let active = s.mem_store.peek("payments", .Active, 0, 50)?
@@ -104,4 +106,22 @@ test "a resend starts with the session ID of the original" {
     send_msg(mut s, .CloseModal)
     send_msg(mut s, .OpenSendModal)
     assert s.send_session_id == ""
+}
+
+test "the subject is filled in for a copy, sent when changed, and empty for a new message" {
+    let s = live_state(1u16, "orders")
+    s.messages[0].subject = "OrderCreated"
+    send_msg(mut s, .OpenEditResend)
+    assert s.send_subject == "OrderCreated"
+    send_msg(mut s, .SetSendSubject { text: "OrderFixed" })
+    assert s.edited_draft().subject == "OrderFixed"
+    send_msg(mut s, .OpenSendModal)
+    assert s.send_subject == ""
+}
+
+test "sample data keeps the subject of a sent message" {
+    let store = sb_core.MemStore.seeded()
+    let seq = store.send("orders", sb_core.MessageDraft { body: "x", subject: "Hello" })?
+    for m in store.peek("orders", .Active, 0, 100)? { if m.sequence_number == seq { assert m.subject == "Hello"; return } }
+    assert false
 }

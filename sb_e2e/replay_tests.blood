@@ -39,7 +39,8 @@ test "edited live replay goes to the typed target and removes the original" {
         let s = live_state(b.port, "orders")
         send_msg(mut s, .OpenEditResend)
         send_msg(mut s, .SetSendEntity { text: "orders-retry" })
-        send_msg(mut s, .SetSendBody { text: "fixed" })
+        send_msg(mut s, .EditBody { act: .Edit(.SelectAll) })
+        send_msg(mut s, .EditBody { act: .Insert { text: "fixed" } })
         send_msg(mut s, .SubmitSend)
         run_pending(mut s)
         assert !s.status_is_error
@@ -90,7 +91,8 @@ test "live edit of an active message keeps what was not edited and leaves the or
         let s = live_state(b.port, "orders")
         s.sub_queue = .Active
         send_msg(mut s, .OpenEditResend)
-        send_msg(mut s, .SetSendBody { text: "fixed" })
+        send_msg(mut s, .EditBody { act: .Edit(.SelectAll) })
+        send_msg(mut s, .EditBody { act: .Insert { text: "fixed" } })
         send_msg(mut s, .SubmitSend)
         run_pending(mut s)
         assert !s.status_is_error

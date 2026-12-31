@@ -195,12 +195,15 @@ fn resend(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     d.open(mut s, turn, READ)
     d.press(mut s, "$PANE/msg_scroll/#0")
     d.press(mut s, "$INSPECTOR/insp_actions/btn_clone_send")
-    d.check(s.modal == .Send && s.send_msg_id == "m1" && s.send_body.contains("n"), "opens with the original filled in", s)
+    d.check(s.modal == .Send && s.send_msg_id == "m1" && s.send_body.text.contains("n"), "opens with the original filled in", s)
     d.press(mut s, "$SEND/sm_btns/sm_cancel")
     d.check(s.modal == .None, "Cancel sends nothing", s)
     d.press(mut s, "$INSPECTOR/insp_actions/btn_clone_send")
-    d.type_in(mut s, "$SEND/sm_ids/sm_mid_col/sm_mid", "m1-copy")
-    d.type_in(mut s, "$SEND/sm_body", r#"{"fixed":true}"#)
+    d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_ids/sm_mid_col/sm_mid", "m1-copy")
+    d.type_in(mut s, "$SEND/sm_cols/sm_right/sm_body", r#"{"fixed":true}"#)
+    d.press(mut s, "$SEND/sm_cols/sm_right/sm_body_head/sm_format")
+    d.check(s.send_body.rows.len() == 3, "Format JSON puts one value on each line", s)
+    d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_sub_col/sm_sub", "OrderFixed")
     d.add_prop(mut s, 0, .Number, "amount", "7")
     d.add_prop(mut s, 1, .Bool, "checked", "true")
     d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
@@ -208,7 +211,7 @@ fn resend(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     d.press(mut s, "$PANE/msg_scroll/#1")
     d.press(mut s, "$INSPECTOR/insp_actions/btn_clone_send")
     d.check(s.send_keep_body, "says that a binary body stays as it is", s)
-    d.type_in(mut s, "$SEND/sm_ids/sm_mid_col/sm_mid", "m2-copy")
+    d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_ids/sm_mid_col/sm_mid", "m2-copy")
     d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
     d.check(s.modal == .None && !s.status_is_error, "sends a copy of a binary message", s)
     ask("resent")
@@ -233,11 +236,11 @@ fn open_second(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState)
 }
 
 fn Drive.add_prop(mut d: Drive, mut s: sb_app.AppState, ix: u64, kind: sb_core.PropKind, name: str, value: str) needs { std.sys.Stdio } {
-    d.press(mut s, "$SEND/sm_props_head/sm_prop_add")
+    d.press(mut s, "$SEND/sm_cols/sm_left/sm_props_head/sm_prop_add")
     sb_app.reveal_added_prop(mut d.scene, mut s)
-    d.type_in(mut s, "$SEND/sm_props/#$ix/p_name", name)
-    for _ in 0..3 { if s.send_props[ix].kind != kind { d.press(mut s, "$SEND/sm_props/#$ix/p_kind_box/p_kind") } }
-    d.type_in(mut s, "$SEND/sm_props/#$ix/p_value", value)
+    d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_props/#$ix/p_name", name)
+    for _ in 0..3 { if s.send_props[ix].kind != kind { d.press(mut s, "$SEND/sm_cols/sm_left/sm_props/#$ix/p_kind_box/p_kind") } }
+    d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_props/#$ix/p_value", value)
 }
 
 fn replay(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (), dir: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
@@ -250,7 +253,7 @@ fn replay(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> (
     d.check(s.is_collapsed("Timeout"), "a click on the most common reason closes it", s)
     d.press(mut s, "$PANE/msg_scroll/#2")
     d.press(mut s, "$INSPECTOR/insp_actions/btn_edit_resend")
-    d.type_in(mut s, "$SEND/sm_body", r#"{"repaired":true}"#)
+    d.type_in(mut s, "$SEND/sm_cols/sm_right/sm_body", r#"{"repaired":true}"#)
     d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
     d.check(s.modal == .None && !s.status_is_error, "replays an edited dead letter", s)
     ask("replayed-edited")
@@ -440,15 +443,23 @@ fn send_and_purge(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppSta
     d.open(mut s, turn, NEW)
     for n in 1..4 {
         d.press(mut s, "$BAR/btn_send")
-        d.type_in(mut s, "$SEND/sm_ids/sm_mid_col/sm_mid", "sent-$n")
+        d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_ids/sm_mid_col/sm_mid", "sent-$n")
         if n == 1 {
             d.add_prop(mut s, 0, .Number, "amount", "many")
             d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
             d.check(s.modal == .Send && !s.send_error.is_empty(), "refuses a number that is not one: ${s.send_error}", s)
-            d.type_in(mut s, "$SEND/sm_props/#0/p_value", "500")
+            d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_props/#0/p_value", "500")
             d.add_prop(mut s, 1, .Number, "rate", "1.5")
             d.add_prop(mut s, 2, .Text, "region", "eu")
             d.add_prop(mut s, 3, .Bool, "urgent", "true")
+            d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_sub_col/sm_sub", "OrderPaid")
+            d.type_in(mut s, "$SEND/sm_cols/sm_right/sm_body", "first line")
+            d.key(mut s, .Enter, ui.Mods {})
+            d.scene.input_with(mut s, .Commit { text: "zweite Zeile: ü 漢字" }, sb_app.draw_app, on_msg)
+            d.key(mut s, .Up, ui.Mods {})
+            d.key(mut s, .End, ui.Mods {})
+            d.scene.input_with(mut s, .Commit { text: "!" }, sb_app.draw_app, on_msg)
+            d.check(s.send_body.text == "first line!\nzweite Zeile: ü 漢字", "types a message body of two lines", s)
         }
         d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
     }
@@ -457,7 +468,7 @@ fn send_and_purge(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppSta
     d.check(s.messages[0].props.len() == 4, "shows the custom properties that were sent", s)
     ask("sent-props")
     d.press(mut s, "$BAR/btn_send")
-    d.type_in(mut s, "$SEND/sm_at", "2h")
+    d.type_in(mut s, "$SEND/sm_cols/sm_left/sm_at", "2h")
     d.click(mut s, turn, "$SEND/sm_btns/sm_submit")
     d.click(mut s, turn, "$BAR/btn_refresh")
     let due: Option<u64> = .None

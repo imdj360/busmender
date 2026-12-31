@@ -2,17 +2,15 @@ namespace sb_core
 
 /// Pretty-prints a JSON payload using `std.json.format_pretty`, falling back to raw text.
 pub fn pretty_json_or_raw(body: str) -> str {
+    pretty_json(body) ?? body.clone()
+}
+
+/// `body` with one value per line, or `.None` when it is not a JSON object or array.
+pub fn pretty_json(body: str) -> Option<str> {
     let trimmed = body.trim()
-    if trimmed.is_empty() {
-        return ""
-    }
-    let first = trimmed.byte(0)
-    if first != '{' && first != '[' {
-        return body.clone()
-    }
-    std.json.format_pretty(trimmed) catch {
-        std.json.Bad { .. } => body.clone()
-    }
+    if !trimmed.starts_with("{") && !trimmed.starts_with("[") { return .None }
+    let pretty = std.json.format_pretty(trimmed) catch { std.json.Bad { .. } => return .None }
+    .Some(pretty)
 }
 
 /// Returns a single-line preview snippet capped at `max_bytes` UTF-8-safe bytes.

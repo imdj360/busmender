@@ -1,0 +1,174 @@
+namespace sb_app
+
+fn box_of(text: str) -> TextBox { TextBox.of(text.clone()) }
+
+fn TextBox.keys(mut b: TextBox, acts: Vec<BoxAct>) { for a in acts { let _ = b.act(a.clone()) } }
+
+/// Puts the caret where `|` is in `text`.
+fn box_at(text: str) -> TextBox {
+    let at = text.find("|") ?? 0
+    let b = TextBox.of(text.replace("|", ""))
+    b.place(at, false)
+    b
+}
+
+/// The text with `|` at the caret, and `[` at the other end of the selection.
+fn TextBox.show(b: TextBox) -> str {
+    let out = ""
+    for i in 0..b.text.len() + 1 {
+        if i == b.anchor && b.anchor != b.caret { out.push("[") }
+        if i == b.caret { out.push("|") }
+        if i < b.text.len() { let one: view str = b.text[i..i + 1]; out.push(one) }
+    }
+    out
+}
+
+fn row_texts(b: TextBox) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in b.rows { let part: view str = b.text[r.start..r.end]; out.push(part.to_owned()) }
+    out
+}
+
+const LEFT: BoxAct = .Edit(.Move { unit: .Grapheme, right: false, extend: false })
+const RIGHT: BoxAct = .Edit(.Move { unit: .Grapheme, right: true, extend: false })
+const LINE_END: BoxAct = .Edit(.Move { unit: .Line, right: true, extend: false })
+const LINE_START: BoxAct = .Edit(.Move { unit: .Line, right: false, extend: false })
+const BACK: BoxAct = .Edit(.Delete { unit: .Grapheme, right: false })
+const DOWN: BoxAct = .Vertical { rows: 1, extend: false }
+const UP: BoxAct = .Vertical { rows: -1, extend: false }
+
+test "a text box has one row per line, and one when it is empty" {
+    assert row_texts(box_of("")) == [""]
+    assert row_texts(box_of("a\nbc\n")) == ["a", "bc", ""]
+    assert row_texts(box_of("a\r\nb")) == ["a", "b"]
+}
+
+test "a long line wraps after a space, or anywhere when it has none" {
+    let words = "${"a".repeat(40)} ${"b".repeat(40)}"
+    assert row_texts(box_of(words)) == ["${"a".repeat(40)} ", "b".repeat(40)]
+    let solid = "x".repeat(BOX_COLS + 5)
+    assert row_texts(box_of(solid)) == ["x".repeat(BOX_COLS), "xxxxx"]
+}
+
+test "typing goes in at the caret and replaces the selection" {
+    let b = box_at("ab|cd")
+    b.keys([.Insert { text: "X" }, .Insert { text: "é" }])
+    assert b.text == "abXécd"
+    b.keys([BACK])
+    assert b.show() == "abX|cd"
+    b.keys([.Edit(.SelectAll), .Insert { text: "new" }])
+    assert b.show() == "new|"
+}
+
+test "enter starts a line with the same indentation" {
+    let b = box_at("{\n  \"a\": 1,|\n}")
+    b.keys([.NewLine])
+    assert b.show() == "{\n  \"a\": 1,\n  |\n}"
+}
+
+test "up and down keep the column across a shorter line" {
+    let b = box_at("abcd|ef\nx\nabcdef")
+    b.keys([DOWN])
+    assert b.show() == "abcdef\nx|\nabcdef"
+    b.keys([DOWN])
+    assert b.show() == "abcdef\nx\nabcd|ef"
+    b.keys([UP, UP])
+    assert b.show() == "abcd|ef\nx\nabcdef"
+    b.keys([UP])
+    assert b.show() == "|abcdef\nx\nabcdef"
+}
+
+test "line start and line end stay on the row of a wrapped line" {
+    let b = box_of("x".repeat(BOX_COLS * 2))
+    b.keys([LINE_END])
+    assert b.caret == BOX_COLS && b.caret_row() == 0
+    b.keys([LINE_START])
+    assert b.caret == 0
+    b.keys([DOWN, LINE_START])
+    assert b.caret == BOX_COLS && b.caret_row() == 1
+}
+
+test "a windows line break is stepped over and deleted as one" {
+    let b = box_at("a|\r\nb")
+    b.keys([RIGHT])
+    assert b.caret == 3
+    b.keys([BACK])
+    assert b.text == "ab"
+}
+
+test "arrows leave a selection at the side they point to" {
+    let b = box_of("one two")
+    b.keys([.Edit(.SelectAll), LEFT])
+    assert b.show() == "|one two"
+    b.keys([.Edit(.SelectAll), RIGHT])
+    assert b.show() == "one two|"
+}
+
+test "undo takes back a word at a time, and redo brings it back" {
+    let b = box_of("")
+    for c in ["o", "n", "e", " ", "t", "w", "o"] { b.keys([.Insert { text: c.clone() }]) }
+    b.keys([.Edit(.Undo)])
+    assert b.show() == "one |"
+    b.keys([.Edit(.Undo)])
+    assert b.show() == "|"
+    b.keys([.Edit(.Undo), .Edit(.Redo), .Edit(.Redo), .Edit(.Redo)])
+    assert b.show() == "one two|"
+    b.keys([BACK, BACK, BACK, .Edit(.Undo)])
+    assert b.show() == "one two|"
+    b.keys([.Edit(.Undo), .Insert { text: "!" }, .Edit(.Redo)])
+    assert b.show() == "one !|"
+}
+
+test "cut and copy hand over the selection, and nothing without one" {
+    let b = box_of("one two")
+    assert b.act(.Edit(.Copy)) is .None
+    b.keys([.Edit(.SelectAll)])
+    let .Copy { text } = b.act(.Edit(.Copy)) else { assert false; return }
+    assert text == "one two" && b.text == "one two"
+    let .Copy { text: cut } = b.act(.Edit(.Cut)) else { assert false; return }
+    assert cut == "one two" && b.text == ""
+    assert b.act(.Edit(.Paste)) is .Paste
+}
+
+test "a click puts the caret at the nearest character, a double click takes the word" {
+    let b = box_of("one two\nthree")
+    b.keys([.Press { row: 1.5, cell: 2.4, clicks: 1, extend: false }])
+    assert b.show() == "one two\nth|ree"
+    b.keys([.Press { row: 9.0, cell: 99.0, clicks: 1, extend: false }])
+    assert b.show() == "one two\nthree|"
+    b.keys([.Press { row: 0.1, cell: 5.0, clicks: 2, extend: false }])
+    assert b.show() == "one [two|\nthree"
+    b.keys([.Press { row: 0.1, cell: 5.0, clicks: 3, extend: false }])
+    assert b.show() == "[one two|\nthree"
+}
+
+test "dragging selects from where the button went down" {
+    let b = box_of("one two\nthree")
+    b.keys([.Press { row: 0.1, cell: 1.0, clicks: 1, extend: false }, .Drag { row: 1.1, cell: 2.0 }, .Release])
+    assert b.show() == "o[ne two\nth|ree"
+    b.keys([.Drag { row: 0.0, cell: 0.0 }])
+    assert b.show() == "o[ne two\nth|ree"
+}
+
+test "the box scrolls to the caret, and no further than its text" {
+    let b = box_of("a\n".repeat(100))
+    b.keys([.Edges { end: true, extend: false }])
+    assert b.first_row() == 101 - BOX_ROWS
+    b.keys([.Edges { end: false, extend: false }])
+    assert b.first_row() == 0
+    b.keys([.Scroll { rows: 5000.0 }])
+    assert b.first_row() == 101 - BOX_ROWS
+    b.keys([.Scroll { rows: -5000.0 }])
+    assert b.first_row() == 0
+    b.keys([.Scroll { rows: 0.6 }, .Scroll { rows: 0.6 }])
+    assert b.first_row() == 1
+}
+
+test "wide characters take two cells and are never cut in two" {
+    let b = box_of("漢字")
+    b.keys([.Press { row: 0.0, cell: 2.2, clicks: 1, extend: false }])
+    assert b.caret == 3
+    b.keys([RIGHT, LEFT, LEFT])
+    assert b.caret == 0
+    assert row_texts(box_of("漢".repeat(BOX_COLS / 2 + 1))).len() == 2
+}
