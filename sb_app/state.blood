@@ -178,6 +178,8 @@ pub struct AppState {
     send_body: TextBox = TextBox {}
     /// Text to copy or paste, once the window gets to it.
     clip: Clip = .None
+    /// macOS was told to type at the caret of the message body.
+    typing_in_body: bool = false
     send_props: Vec<sb_core.DraftProp> = []
     /// The list of properties has yet to scroll to the one that was added.
     added_prop: bool = false
@@ -297,7 +299,8 @@ const READ_ONLY_NOTE: str = "Read-Only is on. To make changes, click “Read-Onl
 const DEMO_NOTE: str = "Demo with sample data. Nothing here touches Azure."
 
 fn AppState.loaded_note(s: AppState) -> str {
-    "Loaded ${s.messages.len()} messages of ${s.selected_entity}"
+    let count = if s.messages.len() == 1 { "1 message" } else { "${s.messages.len()} messages" }
+    "Loaded $count of ${s.selected_entity}"
 }
 
 /// Where a message card sits in the list, which also holds the headings of the reasons.

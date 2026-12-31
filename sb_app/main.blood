@@ -143,6 +143,12 @@ priv fn run_window(
             }
             r.invalidate(.Main)
         }
+        if (state.typing_in_body || state.send_body.focused) && r.find_slot(.Main) is .Some(ix) {
+            if r.take_slot(ix) is .Some(slot) {
+                if state.typing_at(slot.session.scene, slot.sh.core.ime_cursor) is .Some(cursor) { let _ = slot.sh.set_ime_cursor(cursor) }
+                r.restore_slot(ix, move slot)
+            }
+        }
         if state.wants_zoom(std.time.wall_ns()) { WindowNative.title_double_click() }
         let saved = state.save_export(export_dir)
         let connections = state.pump_vault(vault_jobs, vault_results)

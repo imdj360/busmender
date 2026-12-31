@@ -113,3 +113,23 @@ priv fn draw_mark(mut v: ui.View<Msg>, key: str, x: f32, w: f32, color: ui.Color
         v.rect("m", ui.Box { w: ui.Sizing.fixed(w), h: .Fill, style: st })
     }
 }
+
+/// Where macOS has to be told that text is typed, or `.None` when what it knows is right. Without
+/// this it does not combine accents, such as Option+E and then E, or offer Chinese characters. The
+/// `ui` library does it for its own fields only; `of_field` is what it last said.
+fn AppState.typing_at(mut s: AppState, scene: ui.Scene<Msg>, of_field: ui.ImeCursor) -> Option<ui.ImeCursor> {
+    if s.modal == .Send && s.send_body.focused {
+        let body = ui.Id.root().child("root").child("send_backdrop").child("send_card").child("sm_cols").child("sm_right").child("sm_body")
+        let row = s.send_body.caret_row().saturating_sub(s.send_body.first_row())
+        let at = scene.rect_of(body.child("rows").child("r$row").child("caret").child("m"))
+        // The caret can be scrolled out of sight.
+        if at is .None { at = scene.rect_of(body) }
+        if at is .Some(at) {
+            s.typing_in_body = true
+            return .Some(ui.ImeCursor.at(at, 0, 0))
+        }
+    }
+    if !s.typing_in_body { return .None }
+    s.typing_in_body = false
+    .Some(of_field)
+}

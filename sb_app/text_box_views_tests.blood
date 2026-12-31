@@ -67,6 +67,34 @@ test "the caret is drawn only while the message body has the keyboard" {
     assert s.send_body.text == "one" && s.send_entity.contains("x")
 }
 
+test "macOS is told where the caret of the message body is" {
+    let (s, scene) = body_window("one")
+    let none = ui.ImeCursor.inactive()
+    assert s.typing_at(scene, none) is .None
+    click_body(mut scene, mut s, 0, 300.0)
+    let caret = body_box_id().child("rows").child("r0").child("caret").child("m")
+    let (.Some(told), .Some(at)) = (s.typing_at(scene, none), scene.rect_of(caret)) else { assert false; return }
+    assert told.active == 1 && told.x == at.x && told.y == at.y
+    send_input(mut scene, mut s, .Commit { text: "!" })
+    let .Some(after) = s.typing_at(scene, none) else { assert false; return }
+    assert after.x > told.x
+}
+
+test "leaving the message body hands typing over to the field that is next" {
+    let (s, scene) = body_window("one")
+    click_body(mut scene, mut s, 0, 300.0)
+    assert s.typing_at(scene, ui.ImeCursor.inactive()) is .Some(_)
+    let field = ui.ImeCursor.at(ui.Rect.new(5.0, 6.0, 1.5, 12.0), 0, 0)
+    s.send_body.focused = false
+    assert s.typing_at(scene, field) == .Some(field)
+    assert s.typing_at(scene, field) is .None
+
+    s.send_body.focused = true
+    assert s.typing_at(scene, field) is .Some(_)
+    send_msg(mut s, .CloseModal)
+    assert s.typing_at(scene, ui.ImeCursor.inactive()) == .Some(ui.ImeCursor.inactive())
+}
+
 test "copy, cut and paste in the message body leave work for the window" {
     let (s, scene) = body_window("one")
     click_body(mut scene, mut s, 0, 0.0)
