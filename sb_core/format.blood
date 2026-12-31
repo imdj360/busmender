@@ -26,38 +26,20 @@ pub fn message_preview(body: str, max_bytes: u64) -> str {
     out
 }
 
-/// Case-insensitive check whether a message matches a user search query.
+/// Whether a message meets the conditions of a search query, or else holds it as text in any case.
 pub fn message_matches(msg: ServiceBusMessage, query: str) -> bool {
-    let q = std.text.ascii_lower_str(query.trim())
-    if q.is_empty() {
-        return true
-    }
-    if contains_ci(msg.message_id, q) { return true }
-    if contains_ci(msg.correlation_id, q) { return true }
-    if contains_ci(msg.session_id, q) { return true }
-    if contains_ci(msg.subject, q) { return true }
-    if contains_ci(msg.dead_letter_reason, q) { return true }
-    if contains_ci(msg.dead_letter_error_description, q) { return true }
-    if contains_ci(msg.body, q) { return true }
-    let seq_str = "${msg.sequence_number}"
-    if seq_str.contains(q) { return true }
-    for prop in msg.props {
-        if contains_ci(prop.key, q) || contains_ci(prop.value, q) {
-            return true
-        }
-    }
-    false
+    parse_search(query).matches(msg)
 }
 
 /// Filters a list of messages by search query.
 pub fn filter_messages(msgs: Vec<ServiceBusMessage>, query: str) -> Vec<ServiceBusMessage> {
-    let q = query.trim()
-    if q.is_empty() {
+    if query.trim().is_empty() {
         return msgs.clone()
     }
+    let search = parse_search(query)
     let out: Vec<ServiceBusMessage> = []
     for m in msgs {
-        if message_matches(m, q) {
+        if search.matches(m) {
             out.push(m.clone())
         }
     }
@@ -71,13 +53,6 @@ pub fn entity_matches(entity: EntityInfo, query: str) -> bool {
         return true
     }
     contains_ci(entity.name, q) || contains_ci(entity.path, q)
-}
-
-priv fn contains_ci(haystack: str, lower_needle: str) -> bool {
-    if haystack.is_empty() {
-        return false
-    }
-    std.text.ascii_lower_str(haystack).contains(lower_needle)
 }
 
 /// Stands for an empty dead-letter reason.

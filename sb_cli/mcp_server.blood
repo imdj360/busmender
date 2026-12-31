@@ -217,7 +217,7 @@ priv fn read_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
                 "dead_letter":{"type":"boolean","description":"Read dead letters instead of active messages (default false)"},
                 "from_sequence":{"type":"integer","minimum":0,"description":"Start at this sequence number"},
                 "max":{"type":"integer","minimum":1,"maximum":50,"description":"Messages to read (default 10)"},
-                "filter":{"type":"string","description":"Of the messages read, only those that contain this text"}
+                "filter":{"type":"string","description":"Of the messages read, only those that contain this text, or meet all conditions on fields, properties or JSON body, such as tenant=acme total>100"}
             },"additionalProperties":false}"#,
         )?,
         read_tool(

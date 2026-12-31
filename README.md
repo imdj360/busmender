@@ -76,6 +76,7 @@ blood build sb_cli.main -o ./target/busmender
 ./target/busmender reasons orders --demo             # dead letters, counted by reason
 ./target/busmender peek orders --dlq --max 10        # uses BUSMENDER_CONNECTION_STRING
 ./target/busmender peek orders --saved prod --json   # a connection the app saved, whole messages as JSON
+./target/busmender peek orders --dlq --max 5000 --filter 'tenant=acme total>100'
 ./target/busmender trace corr-checkout-88a1 --demo   # one correlation ID, in every queue and subscription
 ```
 
@@ -101,7 +102,7 @@ echo '{"id": 1}' | ./target/busmender send orders --body -
 ./target/busmender delete old-queue                        # says what is in it, and changes nothing
 ```
 
-Like the app, `replay` gives copies a new message ID when the target may discard repeated ones, and it reaches the first 500 dead letters. When something was skipped or stopped early, `busmender` says why and exits with status 1.
+Like the app, `replay` gives copies a new message ID when the target may discard repeated ones, and it reaches the first 5,000 dead letters. When something was skipped or stopped early, `busmender` says why and exits with status 1.
 
 Results go to standard output and everything else to standard error, so the JSON can be piped into other tools. `busmender help` lists all options. macOS asks for your permission when `busmender` reads a connection that the app saved, and `busmender` waits for your answer. Choose "Always Allow" to be asked only once per build.
 
@@ -123,7 +124,7 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 
 - **Browse** queues, topics and subscriptions, with message counts from Azure.
 - **Open several namespaces** side by side in one list, and search them all at once. Each has its own Read-Only lock, and dialogs that change something name the namespace. A replay or purge goes on in its own namespace while you look at another.
-- **Peek** at active and dead-lettered messages without locking them, 50 at a time, and filter them by ID, body, reason or property.
+- **Peek** at active and dead-lettered messages without locking them, 50 at a time, and search them for text or for conditions such as `tenant=acme total>100`, on fields, properties and the JSON body.
 - **Trace** a correlation ID or message ID through all queues and subscriptions of a namespace, waiting and failed, oldest first. It searches the first 500 messages of each list, says where there are more, and can search further. Messages that a receiver finished are gone, so it cannot show those.
 - **Light or dark**, with columns that you can drag wider. The app remembers both, and opens the namespaces of last time again, read-only. `~/Library/Application Support/BusMender/settings.json` holds their names and addresses, never a key.
 - **Copy** a message ID, error, body or property with one click.
@@ -137,7 +138,7 @@ Add `--allow-changes` after `mcp` to also let the assistant replay dead letters 
 - **Replay a group**: all loaded dead letters with the same reason, in batches of 20. You can stop between batches. Refused messages are skipped and listed, and the replay stops if it is unclear whether a copy arrived.
 - **Move all messages** of a queue or subscription, waiting or failed, to another queue or topic of the same namespace. The order is kept, and each original is removed only after its copy has arrived.
 - **Try a replay first**: replay five messages of a group, see how many were handled and how many failed again, and only then replay the rest.
-- **Delete chosen messages**: one, the ones you tick, or all with one reason, failed or waiting. To reach a message, the ones before it are locked for a moment, and it must be among the first 500.
+- **Delete chosen messages**: one, the ones you tick, or all with one reason, failed or waiting. To reach a message, the ones before it are locked for a moment. A failed message must be among the first 5,000, a waiting one among the first 500.
 - **Purge** a dead-letter queue. You type its name to confirm, and it cannot be undone. Messages are deleted in batches of 500 and counted once the broker confirms them, and you can stop between batches.
 - **Empty a live queue or subscription.** The dialog says how many messages are waiting, and no more than that are deleted, oldest first, so those that arrive later are normally kept. If another app receives at the same time, some of them can be deleted in place of the ones it took. Scheduled messages stay.
 - **Create and edit** queues, topics and subscriptions: lock duration, expiry, maximum deliveries, sessions and duplicate detection. An edit changes only what you changed and keeps every other setting.
@@ -152,7 +153,7 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 - Emptying a live queue or subscription that requires sessions
 - Removing a custom property or the subject from a copy
 - Creating or editing entities from the command line
-- Replaying a message that is not among the first 500 dead letters
+- Replaying a message that is not among the first 5,000 dead letters
 - Microsoft Entra sign-in without the Azure CLI, and for Azure Government or Azure China
 - A window for Linux, saved connections on Linux, and anything for Windows
 
@@ -205,7 +206,7 @@ Add a call that sends a message to that function, and it no longer compiles. Cre
 - It has been tested against Microsoft's emulator, a small test broker and a live Azure namespace on the Standard tier. Signing in with `az login` was tried there too, with one account that has the role "Azure Service Bus Data Owner".
 - The automated tests use made-up Entra tokens against the test broker, as the emulator does not support Entra sign-in.
 - Blood's own TLS package is unaudited, and the app uses it to list entities over HTTPS. That includes sending your key's signature or your Entra token, and an Entra token works for every Service Bus your account can use. AMQP connections use OpenSSL through Proton, and both check the server's certificate.
-- To find dead letters, replay locks the ones ahead of them, up to 500, and then releases those it did not replay. In a long queue, they can take until their locks expire to become available to other receivers.
+- To find a message, replaying and deleting lock the ones ahead of it, up to 5,000 failed or 500 waiting messages, and then release the rest. In a long queue this takes a while, and if it is cut off, they stay locked until their locks expire.
 - A saved connection string includes its key. macOS lets the build that saved it read it, and may ask for your permission after you rebuild the app.
 
 ## How it is put together

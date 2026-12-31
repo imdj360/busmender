@@ -6,6 +6,7 @@ This guide starts with a five-minute tour on sample data, so you need no Azure a
 - [Connect to Azure](#connect-to-azure)
 - [Work with several namespaces](#work-with-several-namespaces)
 - [Find out why messages failed](#find-out-why-messages-failed)
+- [Search the messages](#search-the-messages)
 - [Follow one order through all queues](#follow-one-order-through-all-queues)
 - [Send failed messages again](#send-failed-messages-again)
 - [Delete failed messages](#delete-failed-messages)
@@ -89,6 +90,29 @@ Common reasons:
 BusMender loads 50 messages at a time. Click **Load more** at the end of the list for the next ones. The numbers next to the reasons only count what is loaded.
 
 Looking at messages does not lock or remove them, so you can do this while other programs are working.
+
+## Search the messages
+
+The search box above the messages looks for text: an ID, a reason, or anything in the body or the properties. It searches the messages that are loaded, so click **Load more** first if you need to look further.
+
+You can also ask for conditions. Write a name, a sign and a value, without spaces between them. A message has to meet all of them.
+
+| You type | You see messages |
+|---|---|
+| `tenant=acme total>100` | of tenant `acme` with a total above 100 |
+| `reason="Timed out"` | that failed for exactly this reason |
+| `error~billing` | whose error contains `billing` |
+| `tries>=5` | that were tried 5 times or more |
+| `order.lines[0].sku=X-1` | whose first order line has this product |
+| `status!=done` | whose status is not `done`, or that have none |
+| `subject=""` | without a subject |
+| `"a=b"` | that contain the text `a=b` |
+
+- **The signs** are `=`, `!=`, `>`, `<`, `>=`, `<=`, and `~` for "contains".
+- **The names** are `id`, `correlation`, `session`, `subject`, `reason`, `error`, `type`, `tries` and `seq`, then the custom properties, then the fields of a JSON body. When a property and a body field have the same name, write `prop.type` or `body.type`. In a JSON body, capital letters matter.
+- **How to check:** below the list it says, for example, "3 shown, matching 2 conditions". If it does not mention conditions, BusMender looked for the text as you typed it.
+
+**Take care with `!=` before you delete.** If you mistype the name, no message has it, so all of them match.
 
 ## Follow one order through all queues
 

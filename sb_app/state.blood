@@ -477,7 +477,11 @@ pub fn AppState.is_collapsed(s: AppState, reason: str) -> bool {
 }
 
 pub fn AppState.shown_label(s: AppState, shown: u64) -> str {
-    if s.has_more { "$shown shown, more not loaded" } else { "$shown shown" }
+    let conditions = sb_core.condition_count(s.message_filter)
+    if conditions == 0 { return if s.has_more { "$shown shown, more not loaded" } else { "$shown shown" } }
+    let matching = "$shown shown, matching $conditions ${if conditions == 1 { "condition" } else { "conditions" }}"
+    // Shorter words, as the list can be 300 points wide.
+    if s.has_more { "$matching, more to load" } else { matching }
 }
 
 pub fn AppState.selected_entity_info(s: AppState) -> Option<sb_core.EntityInfo> {

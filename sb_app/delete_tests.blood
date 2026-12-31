@@ -183,3 +183,50 @@ test "closing the namespace stops the deletion in it" {
     s.answer_delete(first, .{ deleted: first.seqs.clone() })
     assert !s.write_is_busy() && s.pending_delete is .None
 }
+
+test "with conditions, the box at the top ticks only the messages that meet them" {
+    let s = failed_messages(5)
+    for m in mut s.messages { m.body = "{\"total\":${m.sequence_number * 50}}" }
+    s.messages[0].subject = "total>100"
+    send_msg(mut s, .TickMessage { seq: 2 })
+    send_msg(mut s, .SetMessageFilter { text: "total>100" })
+    let scene = demo_scene(s)
+    click_corner(mut scene, mut s, message_pane_id().child("msg_cols").child("h_tick"))
+    assert s.ticked_messages() == [3, 4, 5]
+    let ticked = demo_scene(s)
+    click_corner(mut ticked, mut s, message_pane_id().child("msg_foot").child("tick_delete"))
+    let asked = demo_scene(s)
+    click_corner(mut asked, mut s, delete_card().child("dm_btns").child("dm_go"))
+    assert s.take_delete().seqs == [3, 4, 5]
+}
+
+test "the footer tells when the search is read as conditions" {
+    let s = failed_messages(5)
+    assert s.shown_label(5) == "5 shown"
+    send_msg(mut s, .SetMessageFilter { text: "reason=BadJson" })
+    assert s.shown_label(1) == "1 shown, matching 1 condition"
+    send_msg(mut s, .SetMessageFilter { text: "reason=BadJson seq>1" })
+    assert s.shown_label(1) == "1 shown, matching 2 conditions"
+    s.has_more = true
+    assert s.shown_label(1) == "1 shown, matching 2 conditions, more to load"
+    send_msg(mut s, .SetMessageFilter { text: "reason=BadJson and" })
+    assert s.shown_label(0) == "0 shown, more not loaded"
+}
+
+test "the footer with conditions fits the smallest window" {
+    let s = failed_messages(3)
+    s.sub_queue = .Active
+    s.has_more = true
+    s.selected_entity = "orders"
+    s.entities = [sb_core.EntityInfo { kind: .Queue, name: "orders", path: "orders", scheduled_count: 99999 }]
+    s.list_w = 300.0
+    send_msg(mut s, .SetMessageFilter { text: "seq>0 seq<9" })
+    let scene = ui.Scene.open<Msg>(8192, 960.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let .Some(pane) = scene.rect_of(message_pane_id()) else { assert false; return }
+    let .Some(foot) = scene.rect_of(message_pane_id().child("msg_foot")) else { assert false; return }
+    let .Some(count) = scene.rect_of(message_pane_id().child("msg_foot").child("msg_count")) else { assert false; return }
+    assert pane.w == 300.0 && foot.h == 26.0
+    assert count.h <= foot.h && count.right() <= pane.right()
+}

@@ -1,0 +1,372 @@
+namespace sb_core
+
+/// What the search box or `--filter` asks for.
+enum Search {
+    /// Lower case; empty for every message.
+    Text { needle: str }
+    All { conditions: Vec<Condition> }
+}
+
+@derive(Copy, Eq)
+enum Operator { Equal, NotEqual, Greater, Less, AtLeast, AtMost, Contains }
+
+/// Where a name is looked for. `Any` tries the message fields, the properties and the body.
+@derive(Copy, Eq)
+enum Scope { Any, Property, Body }
+
+enum PathStep {
+    Key { name: str }
+    Index { at: u64 }
+}
+
+struct Condition {
+    scope: Scope
+    name: str
+    op: Operator
+    value: str
+    /// `value` when it is a number.
+    number: Option<Decimal>
+    /// `name` as a path in the body; empty when it is not one.
+    path: Vec<PathStep>
+}
+
+/// What a message holds under a name.
+enum Found {
+    Missing
+    Null
+    /// An object or an array.
+    Nested
+    Value { text: str }
+}
+
+/// A number with all its digits, so that long IDs which differ at the end stay different.
+struct Decimal {
+    negative: bool
+    /// Without zeros at either end; empty for zero.
+    digits: str
+    /// Where the decimal point stands: the number is 0.`digits` times ten to this power.
+    point: i64
+}
+
+/// How many conditions `query` holds; 0 when it is looked for as plain text.
+pub fn condition_count(query: str) -> u64 {
+    match parse_search(query) {
+        .Text { .. } => 0
+        .All { conditions } => conditions.len()
+    }
+}
+
+fn parse_search(query: str) -> Search {
+    let q = query.trim()
+    if q.len() >= 2 && q.starts_with("\"") && q.ends_with("\"") {
+        let inside: view str = q[1..(q.len() - 1)]
+        return .Text { needle: std.text.ascii_lower_str(inside.to_owned()) }
+    }
+    if search_conditions(q) is .Some(conditions) && !conditions.is_empty() { return .All { conditions: conditions.clone() } }
+    .Text { needle: std.text.ascii_lower_str(q) }
+}
+
+/// `.None` as soon as one term is not a condition.
+fn search_conditions(q: str) -> Option<Vec<Condition>> {
+    let conditions: Vec<Condition> = []
+    let at: u64 = 0
+    while at < q.len() {
+        if is_space(q.byte(at)) {
+            at += 1
+            continue
+        }
+        let name_from = at
+        let name_end = end_of_name(q, at)
+        if name_end == at { return .None }
+        let .Some((op, value_from)) = operator_at(q, name_end) else { return .None }
+        if value_from >= q.len() { return .None }
+        let from = value_from
+        let to = value_from
+        if q.byte(value_from) == '"' {
+            from += 1
+            to = from
+            while to < q.len() && q.byte(to) != '"' { to += 1 }
+            if to == q.len() || (to + 1 < q.len() && !is_space(q.byte(to + 1))) { return .None }
+            at = to + 1
+        } else {
+            // `dGVzdA==` and `a<>1` are text that happens to hold an operator.
+            let first = q.byte(value_from)
+            if is_space(first) || first == '=' || first == '<' || first == '>' { return .None }
+            while to < q.len() && !is_space(q.byte(to)) { to += 1 }
+            at = to
+        }
+        let name: view str = q[name_from..name_end]
+        let value: view str = q[from..to]
+        conditions.push(search_condition(name.to_owned(), op, value.to_owned()))
+    }
+    .Some(conditions)
+}
+
+fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// Where the name that starts at `from` ends.
+fn end_of_name(q: str, from: u64) -> u64 {
+    let at = from
+    while at < q.len() {
+        let b = q.byte(at)
+        if b < 128 {
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' && b != '[' && b != ']' { break }
+            at += 1
+        } else {
+            let next = std.text.decode_char(q, at)
+            if !std.text.is_alphabetic(next.c) { break }
+            at += next.len
+        }
+    }
+    at
+}
+
+/// The operator at `at`, and where its value starts.
+fn operator_at(q: str, at: u64) -> Option<(Operator, u64)> {
+    if at >= q.len() { return .None }
+    let equals_next = at + 1 < q.len() && q.byte(at + 1) == '='
+    let first = q.byte(at)
+    if first == '!' && equals_next { return .Some((.NotEqual, at + 2)) }
+    if first == '>' { return .Some(if equals_next { (.AtLeast, at + 2) } else { (.Greater, at + 1) }) }
+    if first == '<' { return .Some(if equals_next { (.AtMost, at + 2) } else { (.Less, at + 1) }) }
+    if first == '=' { return .Some((.Equal, at + 1)) }
+    if first == '~' { return .Some((.Contains, at + 1)) }
+    .None
+}
+
+fn search_condition(name: str, op: Operator, value: str) -> Condition {
+    let scope: Scope = if name.starts_with("body.") { .Body } else if name.starts_with("prop.") { .Property } else { .Any }
+    let bare = if scope == .Any { name } else {
+        let rest: view str = name[5..name.len()]
+        rest.to_owned()
+    }
+    let path = json_path(bare)
+    let number = parse_decimal(value)
+    Condition { scope, name: bare, op, value: value.clone(), number, path }
+}
+
+/// The steps of `order.lines[0].sku`; empty when `name` is not such a path.
+fn json_path(name: str) -> Vec<PathStep> {
+    let steps: Vec<PathStep> = []
+    let first = true
+    for part in name.split(".") {
+        let open: u64 = 0
+        while open < part.len() && part.byte(open) != '[' { open += 1 }
+        let key: view str = part[0..open]
+        if key.contains("]") || (open == 0 && (!first || part.is_empty())) { return [] }
+        if open > 0 { steps.push(.Key { name: key.to_owned() }) }
+        while open < part.len() {
+            if part.byte(open) != '[' { return [] }
+            let close = open + 1
+            while close < part.len() && std.text.is_ascii_digit(part.byte(close)) { close += 1 }
+            if close == open + 1 || close >= part.len() || part.byte(close) != ']' { return [] }
+            let digits: view str = part[(open + 1)..close]
+            let index = std.num.parse_u64(digits.to_owned()) catch { std.Malformed { .. } | std.Overflow { .. } => return [] }
+            steps.push(.Index { at: index })
+            open = close + 1
+        }
+        first = false
+    }
+    steps
+}
+
+fn Search.matches(search: Search, msg: ServiceBusMessage) -> bool {
+    match search {
+        .Text { needle } => holds_text(msg, needle)
+        .All { conditions } => meets_all(msg, conditions)
+    }
+}
+
+fn holds_text(msg: ServiceBusMessage, q: str) -> bool {
+    if q.is_empty() {
+        return true
+    }
+    if contains_ci(msg.message_id, q) { return true }
+    if contains_ci(msg.correlation_id, q) { return true }
+    if contains_ci(msg.session_id, q) { return true }
+    if contains_ci(msg.subject, q) { return true }
+    if contains_ci(msg.dead_letter_reason, q) { return true }
+    if contains_ci(msg.dead_letter_error_description, q) { return true }
+    if contains_ci(msg.body, q) { return true }
+    let seq_str = "${msg.sequence_number}"
+    if seq_str.contains(q) { return true }
+    for prop in msg.props {
+        if contains_ci(prop.key, q) || contains_ci(prop.value, q) {
+            return true
+        }
+    }
+    false
+}
+
+fn contains_ci(haystack: str, lower_needle: str) -> bool {
+    if haystack.is_empty() {
+        return false
+    }
+    std.text.ascii_lower_str(haystack).contains(lower_needle)
+}
+
+fn meets_all(msg: ServiceBusMessage, conditions: Vec<Condition>) -> bool {
+    let doc = std.json.Doc.new()
+    // Parsed once, and only when a condition gets as far as the body.
+    let is_json: Option<bool> = .None
+    for c in conditions {
+        let outside: Option<str> = match c.scope {
+            .Any => if message_field(msg, c.name) is .Some(text) { .Some(text.clone()) } else { property(msg, c.name) }
+            .Property => property(msg, c.name)
+            .Body => .None
+        }
+        let found: Found = if outside is .Some(text) {
+            .Value { text: text.clone() }
+        } else if c.scope == .Property || c.path.is_empty() {
+            .Missing
+        } else {
+            if is_json is .None { is_json = .Some(parse_body(msg, mut doc)) }
+            if is_json is .Some(true) { value_at(doc.root(), c.path.view_of()) } else { .Missing }
+        }
+        if !c.holds(found) { return false }
+    }
+    true
+}
+
+fn message_field(msg: ServiceBusMessage, name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "id" { return .Some(msg.message_id.clone()) }
+    if lower == "correlation" { return .Some(msg.correlation_id.clone()) }
+    if lower == "session" { return .Some(msg.session_id.clone()) }
+    if lower == "subject" { return .Some(msg.subject.clone()) }
+    if lower == "reason" { return .Some(msg.dead_letter_reason.clone()) }
+    if lower == "error" { return .Some(msg.dead_letter_error_description.clone()) }
+    if lower == "type" { return .Some(msg.content_type.clone()) }
+    if lower == "tries" { return .Some("${msg.delivery_count}") }
+    if lower == "seq" { return .Some("${msg.sequence_number}") }
+    .None
+}
+
+/// The property with exactly this name, else the first that differs only in case.
+fn property(msg: ServiceBusMessage, name: str) -> Option<str> {
+    for p in msg.props { if p.key == name { return .Some(p.value.clone()) } }
+    for p in msg.props { if std.text.eq_ignore_ascii_case(p.key, name) { return .Some(p.value.clone()) } }
+    .None
+}
+
+fn parse_body(msg: ServiceBusMessage, mut doc: std.json.Doc) -> bool {
+    if msg.body_format != .Text { return false }
+    doc.parse_into(msg.body) catch { std.json.Bad { .. } => return false }
+    true
+}
+
+fn value_at(node: std.json.DocNode, path: [PathStep]) -> Found {
+    if path.is_empty() { return found_at(node) }
+    match path[0] {
+        .Key { name } => if node.get(name) is .Some(member) { value_at(member, path[1..path.len()]) } else { .Missing }
+        .Index { at } => if node.is_array() && node.at(at) is .Some(element) { value_at(element, path[1..path.len()]) } else { .Missing }
+    }
+}
+
+fn found_at(node: std.json.DocNode) -> Found {
+    match node.kind() {
+        .Null => .Null
+        .Object | .Array => .Nested
+        .Str => if node.as_str() is .Some(text) { .Value { text: text.clone() } } else { .Missing }
+        .Number | .Bool => {
+            let text = std.bytes.to_str(node.raw_bytes()) catch { std.Malformed { .. } => return .Missing }
+            .Value { text }
+        }
+    }
+}
+
+fn Condition.holds(c: Condition, found: Found) -> bool {
+    match c.op {
+        .Equal => c.equals(found)
+        .NotEqual => !c.equals(found)
+        .Contains => match found {
+            .Value { text } => std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(c.value))
+            _ => false
+        }
+        .Greater => c.compare(found) is .Some(order) && order > 0
+        .Less => c.compare(found) is .Some(order) && order < 0
+        .AtLeast => c.compare(found) is .Some(order) && order >= 0
+        .AtMost => c.compare(found) is .Some(order) && order <= 0
+    }
+}
+
+fn Condition.equals(c: Condition, found: Found) -> bool {
+    match found {
+        .Missing | .Null => c.value.is_empty()
+        .Nested => false
+        .Value { text } => if c.compare(found) is .Some(order) { order == 0 } else { std.text.eq_ignore_ascii_case(text, c.value) }
+    }
+}
+
+/// -1, 0 or 1 as the found number is below, equal to or above the asked one; `.None` unless both
+/// are numbers.
+fn Condition.compare(c: Condition, found: Found) -> Option<i64> {
+    let .Value { text } = found else { return .None }
+    let .Some(wanted) = c.number else { return .None }
+    let .Some(number) = parse_decimal(text) else { return .None }
+    .Some(compare_decimals(number, wanted))
+}
+
+/// A number written as in JSON. So `007` and `+1` are text, and codes with leading zeros stay apart.
+fn parse_decimal(text: str) -> Option<Decimal> {
+    let n = text.len()
+    let negative = n > 0 && text.byte(0) == '-'
+    let at: u64 = if negative { 1 } else { 0 }
+    let whole_from = at
+    while at < n && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+    let whole_to = at
+    if whole_to == whole_from || (whole_to - whole_from > 1 && text.byte(whole_from) == '0') { return .None }
+    let fraction_from = at
+    let fraction_to = at
+    if at < n && text.byte(at) == '.' {
+        at += 1
+        fraction_from = at
+        while at < n && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+        fraction_to = at
+        if fraction_to == fraction_from { return .None }
+    }
+    let exponent: i64 = 0
+    if at < n && (text.byte(at) == 'e' || text.byte(at) == 'E') {
+        at += 1
+        let down = at < n && text.byte(at) == '-'
+        if at < n && (text.byte(at) == '-' || text.byte(at) == '+') { at += 1 }
+        let exponent_from = at
+        while at < n && std.text.is_ascii_digit(text.byte(at)) {
+            exponent = std.num.min(exponent * 10 + (text.byte(at) - '0').to_i64(), 1_000_000_000)
+            at += 1
+        }
+        if at == exponent_from { return .None }
+        if down { exponent = -exponent }
+    }
+    if at != n { return .None }
+
+    let whole: view str = text[whole_from..whole_to]
+    let digits = whole.to_owned()
+    let fraction: view str = text[fraction_from..fraction_to]
+    digits.push(fraction.to_owned())
+    let first: u64 = 0
+    while first < digits.len() && digits.byte(first) == '0' { first += 1 }
+    let end = digits.len()
+    while end > first && digits.byte(end - 1) == '0' { end -= 1 }
+    if first == end { return .Some(.{ negative: false, digits: "", point: 0 }) }
+    let point = (whole_to - whole_from).to_i64() - first.to_i64() + exponent
+    let significant: view str = digits[first..end]
+    .Some(.{ negative, digits: significant.to_owned(), point })
+}
+
+fn sign(d: Decimal) -> i64 { if d.digits.is_empty() { 0 } else if d.negative { -1 } else { 1 } }
+
+fn compare_decimals(a: Decimal, b: Decimal) -> i64 {
+    let side = sign(a)
+    if side != sign(b) { return if side < sign(b) { -1 } else { 1 } }
+    let size: i64 = if a.point != b.point {
+        if a.point < b.point { -1 } else { 1 }
+    } else {
+        match a.digits.cmp(b.digits) {
+            .Less => -1
+            .Equal => 0
+            .Greater => 1
+        }
+    }
+    size * side
+}

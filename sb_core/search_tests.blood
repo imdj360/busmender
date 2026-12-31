@@ -1,0 +1,209 @@
+namespace sb_core
+
+fn order() -> ServiceBusMessage {
+    ServiceBusMessage {
+        sequence_number: 42
+        message_id: "ord-1"
+        correlation_id: "Corr-9"
+        session_id: "s-7"
+        subject: "OrderCreated"
+        delivery_count: 10
+        dead_letter_reason: "Timed out"
+        dead_letter_error_description: "No answer from billing"
+        props: [MessageProp { key: "tenant", value: "acme" }, MessageProp { key: "Region", value: "" }, MessageProp { key: "total", value: "5" }]
+        body: r#"{"total":150,"price":1.50,"balance":-20,"big":9007199254740993,"sci":1.5e3,"zip":"007","qty":"10","paid":true,"note":null,"empty":"","tags":["a","b"],"order":{"lines":[{"sku":"X-1","n":2},{"sku":"Y-2"}]},"Name":"Zoë","prénom":"Åsa","id":"body-id","a.b":"dot","dup":1,"dup":2,"esc":"say \"hi\"\n","obj":{}}"#
+    }
+}
+
+fn hit(query: str) -> bool { message_matches(order(), query) }
+
+test "message fields are looked up by name, ignoring case" {
+    for q in ["id=ord-1", "ID=ORD-1", "correlation=corr-9", "session=s-7", "subject=ordercreated", "error~billing", "type=application/json", "tries=10", "Seq=42"] {
+        assert condition_count(q) == 1
+        assert hit(q)
+    }
+    assert !hit("id=ord")
+    assert !hit("seq=4")
+    assert !hit("id=body-id")
+    assert hit("body.id=body-id")
+}
+
+test "every condition must be met" {
+    assert condition_count("tenant=acme  total>4") == 2
+    assert hit("tenant=acme  total>4")
+    assert !hit("tenant=acme total>100")
+    assert !hit("tenant=globex total>4")
+}
+
+test "a quoted value may hold spaces" {
+    assert hit("reason=\"Timed out\"")
+    assert hit("reason=\"timed OUT\" tries>=10")
+    assert !hit("reason=\"Timed\"")
+    assert hit("reason~\"med o\"")
+    assert condition_count("reason=\"Timed out\" tries>=10") == 2
+}
+
+test "a custom property comes before the body, and each can be asked for" {
+    assert hit("total=5")
+    assert !hit("total=150")
+    assert hit("prop.total=5")
+    assert hit("body.total=150")
+    assert !hit("body.total=5")
+    assert !hit("prop.price=1.5")
+    assert hit("TENANT=Acme")
+    assert hit("region=\"\"")
+    assert !hit("body.tenant=acme")
+    assert !hit("prop.id=ord-1")
+}
+
+test "numbers are compared as numbers" {
+    assert hit("body.total>9")
+    assert hit("qty>9")
+    assert hit("qty<10.5")
+    assert hit("price=1.5")
+    assert hit("price=1.500")
+    assert !hit("price!=1.5")
+    assert hit("balance<-3")
+    assert hit("balance>-100")
+    assert !hit("balance>0")
+    assert hit("balance=-20.0")
+    assert !hit("balance=20")
+    assert hit("tries<=10")
+    assert hit("tries>=10")
+    assert !hit("tries<10")
+    assert !hit("tries>10")
+    assert hit("sci=1500")
+    assert hit("sci>1499.999")
+    assert hit("body.total>-1")
+}
+
+test "long numbers keep every digit" {
+    assert hit("big=9007199254740993")
+    assert !hit("big=9007199254740992")
+    assert hit("big>9007199254740992")
+    assert hit("big<9007199254740994")
+}
+
+test "what is not a number is compared as text, and has no order" {
+    assert hit("zip=007")
+    assert !hit("zip=7")
+    assert !hit("zip>1")
+    assert !hit("subject>1")
+    assert !hit("subject<1")
+    assert !hit("total>abc")
+    assert !hit("missing>1")
+    assert !hit("missing<1")
+}
+
+test "not equal is also true without the name" {
+    assert hit("missing!=1")
+    assert hit("tenant!=globex")
+    assert !hit("tenant!=ACME")
+    assert hit("note!=x")
+    assert hit("tags!=a")
+    assert !hit("missing=1")
+    assert !hit("missing~1")
+}
+
+test "nested paths and array indexes" {
+    assert hit("order.lines[0].sku=x-1")
+    assert hit("order.lines[1].sku=Y-2")
+    assert hit("body.order.lines[0].n=2")
+    assert hit("tags[1]=b")
+    assert !hit("tags[2]=b")
+    assert hit("tags[2]=\"\"")
+    assert !hit("tags[99999999999999999999999]=a")
+    assert !hit("order.lines[1].n=2")
+    assert !hit("order[0]=1")
+    assert !hit("tags.a=a")
+    for q in ["tags[=a", "tags[x]=a", "order..lines=1", "order.=1", "tags[1]x=b", "]=1"] {
+        assert condition_count(q) == 1
+        assert !hit(q)
+    }
+    assert message_matches(.{ sequence_number: 1, body: "[{\"sku\":\"Q\"}]" }, "[0].sku=q")
+}
+
+test "JSON field names keep their case" {
+    assert hit("Name=zoë")
+    assert !hit("name=zoë")
+    assert hit("prénom=Åsa")
+    assert hit("Name~oë")
+    assert !hit("a.b=dot")
+    assert hit("dup=2")
+    assert hit("esc~say")
+    assert !hit("esc=say")
+}
+
+test "true, false, null, objects and arrays" {
+    assert hit("paid=true")
+    assert hit("paid=TRUE")
+    assert hit("note=\"\"")
+    assert !hit("note=null")
+    assert !hit("note~null")
+    assert !hit("note!=\"\"")
+    assert hit("empty=\"\"")
+    assert !hit("tags=\"\"")
+    assert !hit("order=\"\"")
+    assert !hit("obj=\"\"")
+    assert !hit("tags~a")
+    assert !hit("order~sku")
+}
+
+test "an empty quoted value means empty or missing" {
+    assert hit("missing=\"\"")
+    assert !hit("subject=\"\"")
+    assert hit("subject!=\"\"")
+    assert message_matches(.{ sequence_number: 1 }, "subject=\"\" reason=\"\" anything=\"\"")
+}
+
+test "a body that is not JSON has no JSON fields" {
+    for body in ["total=150", "{\"total\":150", "{\"total\":150} x", "{\"total\":150,}", "", "150"] {
+        let m = ServiceBusMessage { sequence_number: 1, body: body.clone() }
+        assert !message_matches(m, "total=150")
+        assert message_matches(m, "total!=150")
+    }
+    let binary = ServiceBusMessage { sequence_number: 1, body: "{\"total\":150}", body_format: .Binary }
+    assert !message_matches(binary, "total=150")
+    assert message_matches(.{ sequence_number: 1, body: " {\"total\":150}\r\n" }, "total=150")
+}
+
+test "text that is not made of conditions is looked for as before" {
+    let texts = [
+        "http://x=1", "dGVzdA==", "dGVzdGU=", "a=", "=a", "a =1", "a= 1", "a = 1", "total>", "total>=", "a<>1", "tenant==acme",
+        "a!b", "x>=<", "tenant=acme extra", "reason=\"Timed", "reason=\"Timed\"out", "path/x=1", "?id=1", "é€=1", "plain words", "a=1 b=",
+    ]
+    for t in texts {
+        assert condition_count(t) == 0
+        assert message_matches(.{ sequence_number: 1, body: "see $t here" }, t)
+        assert !message_matches(.{ sequence_number: 1, body: "nothing", props: [MessageProp { key: "a", value: "1" }] }, t)
+    }
+}
+
+test "a query in quotes is plain text" {
+    assert condition_count("\"tenant=acme\"") == 0
+    assert !hit("\"tenant=acme\"")
+    assert message_matches(.{ sequence_number: 1, body: "set TENANT=acme" }, "\"tenant=acme\"")
+    assert message_matches(.{ sequence_number: 1, body: "reason=\"Timed out\"" }, "\"reason=\"Timed out\"\"")
+    assert message_matches(.{ sequence_number: 1, body: "a b" }, "\"a b\"")
+    assert !message_matches(.{ sequence_number: 1, body: "ab" }, "\" ab\"")
+    assert !message_matches(.{ sequence_number: 1 }, "\"")
+}
+
+test "a filter keeps only the messages that meet the conditions, in order" {
+    let msgs: Vec<ServiceBusMessage> = []
+    for i in 1..6u64 { msgs.push(.{ sequence_number: i, body: "{\"total\":${i * 50}}" }) }
+    let out = filter_messages(msgs, "total>100 total!=200")
+    assert out.len() == 2 && out[0].sequence_number == 3 && out[1].sequence_number == 5
+    assert filter_messages(msgs, "  ").len() == 5
+}
+
+test "property: a search never traps on arbitrary input" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let pieces = ["a", "b", "body.", "prop.", "1", "0", "-", ".", "[", "]", "=", "!", "<", ">", "~", "\"", " ", "é", "€", "{", "}", ":", ","]
+    let query: str = ""
+    for _i in 0..random.pick(32) { query.push(pieces[random.pick(pieces.len())].clone()) }
+    let body: str = ""
+    for _i in 0..random.pick(32) { body.push(pieces[random.pick(pieces.len())].clone()) }
+    let _ = message_matches(.{ sequence_number: 1, body }, query)
+    assert condition_count(query) <= 32
+}

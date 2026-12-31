@@ -36,6 +36,7 @@ const HELP: str = """
     Options:
       --json               Print JSON, with whole messages
       --filter <text>      list, peek: only what contains the text
+                           peek: or meets conditions, such as 'tenant=acme total>100'
       --dlq                peek, move: dead letters instead of active messages
       --from <sequence>    peek: start at this sequence number
       --max <number>       peek, reasons: messages to read (default 50 and 500, at most 5000)
@@ -44,7 +45,7 @@ const HELP: str = """
     replay, purge, move, cancel, delete and delete-filter only tell what they would do, until you add --yes:
       --seq <n,n,...>      replay: the dead letters with these sequence numbers
       --reason <text>      replay: those that failed for this reason, as 'reasons' prints it
-      --all                replay: all of them, up to the first 500
+      --all                replay: all of them, up to the first 5000
       --first <number>     replay: only this many of them, to see first whether they fail again
       --active             purge: the active messages instead, but none that arrives later
       --seq <n,n,...>      purge: only the messages with these sequence numbers
