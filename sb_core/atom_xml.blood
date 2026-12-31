@@ -24,6 +24,7 @@ pub fn parse_atom_entities(
     let requires_session: bool = false
     let duplicate_detection: DuplicateDetection = .Unknown
     let max_size_mb: u64 = 1024
+    let status: str = ""
 
     loop {
         let step = scanner.next() catch {
@@ -46,6 +47,7 @@ pub fn parse_atom_entities(
                             requires_session = false
                             duplicate_detection = .Unknown
                             max_size_mb = 1024
+                            status = ""
                         } else if in_entry {
                             cur_tag = name
                             cur_text = ""
@@ -81,6 +83,7 @@ pub fn parse_atom_entities(
                                     requires_session
                                     duplicate_detection
                                     max_size_mb
+                                    status: status.clone()
                                 })
                             }
                             in_entry = false
@@ -90,6 +93,7 @@ pub fn parse_atom_entities(
                             let val = cur_text.trim()
                             match cur_tag {
                                 "title" => title = val.clone()
+                                "Status" => status = val.clone()
                                 "ActiveMessageCount" => active_count = std.num.parse_u64(val) ?? 0
                                 "DeadLetterMessageCount" => dlq_count = std.num.parse_u64(val) ?? 0
                                 "ScheduledMessageCount" => scheduled_count = std.num.parse_u64(val) ?? 0

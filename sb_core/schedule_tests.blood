@@ -27,3 +27,48 @@ test "a send time that could surprise is refused" {
     assert time_error("99999999999999999999d").contains("30m, 2h or 1d")
     for text in ["", "h", "-2h", "2w", "é", "tomorrow", "2h30m"] { assert time_error(text).contains("30m, 2h or 1d") }
 }
+
+fn scheduled_at(seq: u64, due: str) -> ScheduledAt { ScheduledAt { seq, due: due.clone() } }
+
+test "the scheduled messages of a queue are found with their first and last time" {
+    let store = MemStore.seeded()
+    let _ = store.schedule("orders", MessageDraft { body: "a" }, 1_900_000_000_000)?
+    let _ = store.schedule("orders", MessageDraft { body: "b" }, 1_800_000_000_000)?
+    provide { MemRead(store) } {
+        let l = find_scheduled("orders")?
+        assert l.seqs.len() == 3 && !l.more
+        assert l.first_due == "2027-01-02T09:00:00Z" && l.last_due == utc_text(1_900_000_000_000)
+        assert find_scheduled("payments")?.seqs.is_empty()
+    }
+}
+
+test "scheduled messages are found beyond one page" {
+    let store = MemStore.seeded()
+    for b in mut store.buckets {
+        if b.entity.path != "payments" { continue }
+        b.active = []
+        for i in 0..1200u64 {
+            b.active.push(ServiceBusMessage { sequence_number: 1 + i, scheduled_for_utc: if i % 2 == 0 { "" } else { "2030-01-01T00:00:00Z" } })
+        }
+    }
+    provide { MemRead(store) } {
+        assert find_scheduled("payments")?.seqs.len() == 600
+    }
+}
+
+test "at most 5000 scheduled messages are taken, and the rest is told" {
+    let l = ScheduledList {}
+    let many: Vec<ScheduledAt> = []
+    for i in 0..5000u64 { many.push(scheduled_at(i, "2030-01-01T00:00:00Z")) }
+    l.add(many)
+    assert l.seqs.len() == 5000 && !l.more
+    l.add([scheduled_at(9000, "2040-01-01T00:00:00Z")])
+    assert l.seqs.len() == 5000 && l.more && l.last_due == "2030-01-01T00:00:00Z"
+}
+
+test "a topic cannot be searched for scheduled messages" {
+    let entities: Vec<EntityInfo> = [EntityInfo { kind: .Topic, name: "events", path: "events" }, EntityInfo { kind: .Queue, name: "orders", path: "orders" }]
+    assert cancel_all_problem("orders", entities) == ""
+    assert cancel_all_problem("Events", entities).contains("busmender cancel Events --seq")
+    assert cancel_all_problem("events/Subscriptions/a", []).contains("cancel events --seq")
+}

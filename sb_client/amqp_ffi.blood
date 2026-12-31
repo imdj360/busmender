@@ -367,7 +367,7 @@ pub fn amqp_cancel_scheduled(
     }
     let msg = std.text.from_utf8_slice(err_buf.view_of()[0..err_len.to_u64()]) ?? "cancelling failed"
     let report = sb_core.CancelReport {}
-    if rc != 0 { report.stopped = msg } else { report.refusal = without_tracking(msg) }
+    if rc != 0 { report.stopped = without_tracking(msg) } else { report.refusal = without_tracking(msg) }
     for i in 0..seqs.len() {
         match results[i] {
             RESULT_DONE => report.cancelled.push(seqs[i])

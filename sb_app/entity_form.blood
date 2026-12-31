@@ -7,6 +7,8 @@ pub enum EntityField {
     Lock
     Ttl
     MaxDelivery
+    ForwardTo
+    ForwardDead
 }
 
 @derive(Copy, Eq, Hash)
@@ -30,6 +32,13 @@ pub struct EntityForm {
     dead_letter_expired: bool = false
     sessions: bool = false
     duplicate_detection: bool = false
+    status: str = ""
+    forward_to: str = ""
+    forward_dead: str = ""
+    /// Whether this new entity started from the settings of another one.
+    copied: bool = false
+    /// Settings that are sent along with a new entity but not shown.
+    extra: Vec<sb_core.EntitySetting> = []
     /// The settings as they were read, to find out what the user changed.
     before: Vec<sb_core.EntitySetting> = []
     /// Tells the answer for this dialog from late ones for earlier dialogs.
@@ -98,6 +107,14 @@ priv fn AppState.fill_entity_form(mut s: AppState, settings: Vec<sb_core.EntityS
     }
     let f = s.entity_form.clone()
     f.loading = false
+    f.show(settings)
+    s.entity_form = f
+}
+
+fn EntityForm.show(mut f: EntityForm, settings: Vec<sb_core.EntitySetting>) {
+    f.status = value_of(settings, "Status")
+    f.forward_to = value_of(settings, "ForwardTo")
+    f.forward_dead = value_of(settings, "ForwardDeadLetteredMessagesTo")
     f.lock = sb_core.duration_text(value_of(settings, "LockDuration"))
     f.ttl = sb_core.duration_text(value_of(settings, "DefaultMessageTimeToLive"))
     f.max_delivery = value_of(settings, "MaxDeliveryCount")
@@ -105,7 +122,6 @@ priv fn AppState.fill_entity_form(mut s: AppState, settings: Vec<sb_core.EntityS
     f.sessions = value_of(settings, "RequiresSession") == "true"
     f.duplicate_detection = value_of(settings, "RequiresDuplicateDetection") == "true"
     f.before = settings.clone()
-    s.entity_form = f
 }
 
 priv fn value_of(settings: Vec<sb_core.EntitySetting>, name: str) -> str {
@@ -120,6 +136,8 @@ fn EntityForm.set_field(mut f: EntityForm, field: EntityField, text: str) {
         .Lock => f.lock = text.clone()
         .Ttl => f.ttl = text.clone()
         .MaxDelivery => f.max_delivery = text.clone()
+        .ForwardTo => f.forward_to = text.clone()
+        .ForwardDead => f.forward_dead = text.clone()
     }
 }
 
@@ -153,14 +171,18 @@ priv fn EntityForm.changes(f: EntityForm) -> Vec<sb_core.EntitySetting> fails { 
     if f.is_new() && f.duplicate_detection && f.kind != .Subscription { out.push(sb_core.EntitySetting { name: "RequiresDuplicateDetection", value: "true" }) }
     if f.is_new() && f.sessions && has_receivers { out.push(sb_core.EntitySetting { name: "RequiresSession", value: "true" }) }
     if !f.is_new() || !f.ttl.trim().is_empty() { f.add_duration(mut out, "DefaultMessageTimeToLive", "Time to live", f.ttl)? }
+    if !f.is_new() && f.status != value_of(f.before, "Status") { out.push(sb_core.EntitySetting { name: "Status", value: f.status.clone() }) }
+    for x in f.extra { out.push(x.clone()) }
     if !has_receivers { return out }
+    f.add_forwarding(mut out, "ForwardTo", f.forward_to)?
+    f.add_forwarding(mut out, "ForwardDeadLetteredMessagesTo", f.forward_dead)?
     let expired = "${f.dead_letter_expired}"
-    if value_of(f.before, "DeadLetteringOnMessageExpiration") != expired {
+    if f.is_new() || value_of(f.before, "DeadLetteringOnMessageExpiration") != expired {
         out.push(sb_core.EntitySetting { name: "DeadLetteringOnMessageExpiration", value: expired })
     }
     let max = std.num.parse_u64(f.max_delivery.trim()) ?? 0
     if max == 0 { fail FormError { detail: "Max deliveries must be a number, 1 or higher" } }
-    if value_of(f.before, "MaxDeliveryCount") != "$max" {
+    if f.is_new() || value_of(f.before, "MaxDeliveryCount") != "$max" {
         out.push(sb_core.EntitySetting { name: "MaxDeliveryCount", value: "$max" })
     }
     out
@@ -169,11 +191,27 @@ priv fn EntityForm.changes(f: EntityForm) -> Vec<sb_core.EntitySetting> fails { 
 priv fn EntityForm.add_duration(f: EntityForm, mut out: Vec<sb_core.EntitySetting>, name: str, label: str, typed: str) fails { FormError } {
     let old = value_of(f.before, name)
     // Compared as text, as not every duration that Azure returns can be typed.
-    if !old.is_empty() && sb_core.duration_text(old) == typed.trim() { return }
+    if !old.is_empty() && sb_core.duration_text(old) == typed.trim() {
+        if f.is_new() { out.push(sb_core.EntitySetting { name: name.clone(), value: old }) }
+        return
+    }
     let .Some(value) = sb_core.duration_iso(typed) else {
         fail FormError { detail: "$label must be a time such as 30s, 5m or 1d 12h" }
     }
-    if value != old { out.push(sb_core.EntitySetting { name: name.clone(), value }) }
+    if f.is_new() || value != old { out.push(sb_core.EntitySetting { name: name.clone(), value }) }
+}
+
+priv fn EntityForm.add_forwarding(f: EntityForm, mut out: Vec<sb_core.EntitySetting>, name: str, typed: str) fails { FormError } {
+    let target = sb_core.trim_entity_path(typed)
+    let old = if f.is_new() { "" } else { value_of(f.before, name) }
+    if target == old { return }
+    if !target.is_empty() {
+        if !sb_core.is_entity_path(target) { fail FormError { detail: "Forward to the name of a queue or topic of this namespace" } }
+        if std.text.eq_ignore_ascii_case(target, f.target()?) {
+            fail FormError { detail: "${if f.kind == .Queue { "A queue" } else { "A subscription" }} cannot forward to itself" }
+        }
+    }
+    out.push(sb_core.EntitySetting { name: name.clone(), value: target })
 }
 
 fn AppState.submit_entity(mut s: AppState) {

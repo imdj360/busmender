@@ -75,6 +75,7 @@ fn draw_queue_bar(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look } {
             v.text("ent_title", if name.is_empty() { "No queue open" } else { fit_text(mut v, name, font_semibold(15.0), name_w) }, text_style(mut v, col_text(), font_semibold(15.0)))
             if !note.is_empty() { v.text("ent_note", fit_text(mut v, note, font_regular(11.0), name_w), note_st) }
         }
+        if info is .Some(e) { draw_status_mark(mut v, "ent_mark", e.status) }
         v.spacer("qb_gap", ui.Sizing.fixed(6.0), .Hug)
         v.row("subq_tabs", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: segments_style(mut v) }) { mut v =>
             v.button_styled("tab_active", "Waiting $waiting", segment_style(mut v, !s.sub_queue.is_dlq()), .SelectSubQueue { sq: .Active })
@@ -120,6 +121,10 @@ fn draw_menu(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             draw_menu_item(mut v, "btn_move", all, if s.can_write() { col_text() } else { col_text_muted() }, .AskMove)
             let what = if s.sub_queue.is_dlq() { "Delete All Failed…" } else { "Delete All Waiting…" }
             draw_menu_item(mut v, "btn_purge", what, if s.can_write() { col_red() } else { col_text_muted() }, .AskPurge)
+            if s.selected_entity_info() is .Some(e) && e.kind == .Queue {
+                let some = s.can_write() && !s.has_nothing_scheduled()
+                draw_menu_item(mut v, "btn_cancel_all", "Cancel All Scheduled…", if some { col_red() } else { col_text_muted() }, .CancelAll { act: .Ask })
+            }
         }
     }
 }

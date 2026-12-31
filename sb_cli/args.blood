@@ -58,6 +58,8 @@ pub enum Command {
     Send { entity: str, draft: sb_core.MessageDraft, at: Option<str> }
     /// Cancels scheduled messages. Without `confirmed`, only tells what it would do.
     Cancel { entity: str, seqs: Vec<u64>, confirmed: bool }
+    /// Cancels every scheduled message of a queue. Without `confirmed`, only tells what it would do.
+    CancelAll { entity: str, confirmed: bool }
     /// The filters of a subscription.
     Filters { entity: str }
     AddFilter { entity: str, name: str, filter: sb_core.RuleFilter, action: str }
@@ -67,9 +69,16 @@ pub enum Command {
     DeleteFilter { entity: str, name: str, confirmed: bool }
     /// Deletes a queue, topic or subscription. Without `confirmed`, only tells what it would do.
     Delete { entity: str, confirmed: bool }
+    /// The settings of a queue, topic or subscription.
+    Settings { entity: str }
+    /// Without `confirmed`, only tells what it would do.
+    ChangeSettings { entity: str, changes: Vec<sb_core.EntitySetting>, confirmed: bool }
+    /// Creates `path` with the settings of `like`.
+    Create { path: str, like: str }
     /// Serves the read commands to an AI assistant until standard input closes, and also replay and
-    /// send when `allow_changes` is set.
-    Mcp { allow_changes: bool }
+    /// send and move when `allow_changes` is set, and delete chosen and scheduled ones when
+    /// `allow_deletes` is set.
+    Mcp { allow_changes: bool, allow_deletes: bool }
 }
 
 @derive(Eq)
@@ -89,12 +98,12 @@ pub struct UsageError {
 }
 
 const MAX_MESSAGES: u64 = 5000
-const FLAGS: [str; 10] = ["--new-ids", "--help", "--json", "--demo", "--emulator", "--dlq", "--active", "--all", "--yes", "--allow-changes"]
+const FLAGS: [str; 11] = ["--new-ids", "--help", "--json", "--demo", "--emulator", "--dlq", "--active", "--all", "--yes", "--allow-changes", "--allow-deletes"]
 
 /// Whether running `c` changes entities or filters.
 pub fn Command.manages(c: Command) -> bool {
     match c {
-        .AddFilter { .. } | .ChangeFilter { .. } | .DeleteFilter { confirmed: true, .. } | .Delete { confirmed: true, .. } => true
+        .AddFilter { .. } | .ChangeFilter { .. } | .DeleteFilter { confirmed: true, .. } | .Delete { confirmed: true, .. } | .ChangeSettings { confirmed: true, .. } | .Create { .. } => true
         _ => false
     }
 }
@@ -102,7 +111,7 @@ pub fn Command.manages(c: Command) -> bool {
 /// Whether running `c` sends or removes messages.
 pub fn Command.changes(c: Command) -> bool {
     match c {
-        .Send { .. } | .Import { confirmed: true, .. } | .Replay { confirmed: true, .. } | .Purge { confirmed: true, .. } | .Move { confirmed: true, .. } | .CopyAcross { confirmed: true, .. } | .Cancel { confirmed: true, .. } => true
+        .Send { .. } | .Import { confirmed: true, .. } | .Replay { confirmed: true, .. } | .Purge { confirmed: true, .. } | .Move { confirmed: true, .. } | .CopyAcross { confirmed: true, .. } | .Cancel { confirmed: true, .. } | .CancelAll { confirmed: true, .. } => true
         _ => false
     }
 }
@@ -126,6 +135,7 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let new_ids = false
     let confirmed = false
     let allow_changes = false
+    let allow_deletes = false
     let draft = sb_core.MessageDraft {}
     let at: Option<str> = .None
     let destinations: Vec<Destination> = []
@@ -133,6 +143,8 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     let sql: Option<str> = .None
     let conditions: Vec<sb_core.MessageProp> = []
     let action: Option<str> = .None
+    let changes: Vec<sb_core.EntitySetting> = []
+    let like = ""
 
     if args.is_empty() { return Invocation { command: .Help } }
     refuse_connection_strings(args)?
@@ -205,6 +217,10 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             "--file" => { file = value_of(args, a, inline, mut i)? }
             "--new-ids" => { new_ids = true }
             "--allow-changes" => { allow_changes = true }
+            "--allow-deletes" => {
+                allow_changes = true
+                allow_deletes = true
+            }
             "--body" => { draft.body = value_of(args, a, inline, mut i)? }
             "--at" => { at = .Some(value_of(args, a, inline, mut i)?) }
             "--name" => { filter_name = value_of(args, a, inline, mut i)? }
@@ -214,6 +230,10 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
                 conditions.push(sb_core.parse_condition(typed) catch { e => fail UsageError { detail: "--match: ${sb_core.error_text(e)}" } })
             }
             "--action" => { action = .Some(value_of(args, a, inline, mut i)?) }
+            "--status" | "--forward-to" | "--forward-dead-letters-to" | "--lock" | "--expire" | "--max-deliveries" => {
+                changes.push(setting_change(a, value_of(args, a, inline, mut i)?)?)
+            }
+            "--like" => { like = sb_core.trim_entity_path(value_of(args, a, inline, mut i)?) }
             "--id" => { draft.message_id = value_of(args, a, inline, mut i)? }
             "--correlation-id" => { draft.correlation_id = value_of(args, a, inline, mut i)? }
             "--session" => { draft.session_id = value_of(args, a, inline, mut i)? }
@@ -241,8 +261,8 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             Command.Saved
         }
         "mcp" => {
-            options = ["--demo", "--emulator", "--saved", "--allow-changes"]
-            Command.Mcp { allow_changes }
+            options = ["--demo", "--emulator", "--saved", "--allow-changes", "--allow-deletes"]
+            Command.Mcp { allow_changes, allow_deletes }
         }
         "list" => {
             options.push("--filter")
@@ -314,14 +334,16 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
         }
         "cancel" => {
             max_words = 2
-            for o in ["--seq", "--yes"] { options.push(o.clone()) }
+            for o in ["--seq", "--all", "--yes"] { options.push(o.clone()) }
             let seqs: Vec<u64> = []
             for p in picks { if p is .Sequences { list } { seqs = list.clone() } }
-            if picks.len() > 1 { fail UsageError { detail: "--seq can be given once; separate the numbers with commas" } }
-            if seqs.is_empty() && !given.contains("--all") && !given.contains("--reason") {
-                fail UsageError { detail: "--seq is missing; it takes the numbers of the scheduled messages to cancel" }
+            let all = given.contains("--all")
+            if all && given.contains("--seq") { fail UsageError { detail: "choose one of --seq and --all" } }
+            if picks.len() > 1 && !all { fail UsageError { detail: "--seq can be given once; separate the numbers with commas" } }
+            if seqs.is_empty() && !all && !given.contains("--reason") {
+                fail UsageError { detail: "--seq is missing; it takes the numbers of the scheduled messages to cancel, or use --all" }
             }
-            Command.Cancel { entity, seqs, confirmed }
+            if all { Command.CancelAll { entity, confirmed } } else { Command.Cancel { entity, seqs, confirmed } }
         }
         "filters" => {
             max_words = 2
@@ -353,6 +375,24 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             if entity.is_empty() { fail UsageError { detail: "name the queue, topic or subscription to delete" } }
             Command.Delete { entity, confirmed }
         }
+        "settings" => {
+            max_words = 2
+            Command.Settings { entity }
+        }
+        "change-settings" => {
+            max_words = 2
+            for o in ["--status", "--forward-to", "--forward-dead-letters-to", "--lock", "--expire", "--max-deliveries", "--yes"] { options.push(o.clone()) }
+            if changes.is_empty() { fail UsageError { detail: "say what to change with --status, --forward-to, --forward-dead-letters-to, --lock, --expire or --max-deliveries" } }
+            Command.ChangeSettings { entity, changes, confirmed }
+        }
+        "create" => {
+            max_words = 2
+            options.push("--like")
+            if like.is_empty() { fail UsageError { detail: "--like is missing; it takes the queue, topic or subscription to copy the settings of" } }
+            if entity.is_empty() { fail UsageError { detail: "name the new queue, topic or subscription" } }
+            if !sb_core.is_entity_path(entity) { fail UsageError { detail: "a name can only have letters, digits, and . _ - /" } }
+            Command.Create { path: entity, like }
+        }
         _ => fail UsageError { detail: "unknown command '$name'" }
     }
     if words.len() > max_words { fail UsageError { detail: "unexpected '${words[max_words]}'" } }
@@ -361,6 +401,28 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
     }
     if source == .Demo && (command.changes() || command.manages() || allow_changes) { fail UsageError { detail: "the demo data cannot be changed from here" } }
     Invocation { command, source, json }
+}
+
+/// The setting that `option` asks for, as Azure calls it.
+priv fn setting_change(option: str, typed: str) -> sb_core.EntitySetting fails { UsageError } {
+    let (name, value) = match option {
+        "--status" => ("Status", status_of_word(typed) ?? fail UsageError { detail: "--status is one of active, paused, no-sending and no-receiving" })
+        "--forward-to" | "--forward-dead-letters-to" => {
+            let target = if typed == "none" { "" } else { sb_core.trim_entity_path(typed) }
+            if typed != "none" && !sb_core.is_entity_path(target) { fail UsageError { detail: "$option takes the name of a queue or topic, or none" } }
+            (if option == "--forward-to" { "ForwardTo" } else { "ForwardDeadLetteredMessagesTo" }, target)
+        }
+        "--lock" | "--expire" => {
+            let value = sb_core.duration_iso(typed) ?? fail UsageError { detail: "$option takes a time such as 30s, 5m or 14d" }
+            (if option == "--lock" { "LockDuration" } else { "DefaultMessageTimeToLive" }, value)
+        }
+        _ => {
+            let count = std.num.parse_u64(typed) catch { Malformed | std.Overflow => 0 }
+            if count == 0 { fail UsageError { detail: "--max-deliveries needs a number from 1" } }
+            ("MaxDeliveryCount", "$count")
+        }
+    }
+    sb_core.EntitySetting { name: name.clone(), value }
 }
 
 /// Refuses a connection string given to `copy`, before any message could repeat it.
@@ -435,7 +497,10 @@ pub fn with_entity(command: Command, fallback: str) -> Command fails { UsageErro
         .CopyAcross { entity, sub_queue, seqs, target, to, confirmed } => .CopyAcross { entity: entity_or(entity, fallback)?, sub_queue, seqs: seqs.clone(), target: target.clone(), to: to.clone(), confirmed }
         .Send { entity, draft, at } => .Send { entity: entity_or(entity, fallback)?, draft: draft.clone(), at: at.clone() }
         .Cancel { entity, seqs, confirmed } => .Cancel { entity: entity_or(entity, fallback)?, seqs: seqs.clone(), confirmed }
+        .CancelAll { entity, confirmed } => .CancelAll { entity: entity_or(entity, fallback)?, confirmed }
         .Filters { entity } => .Filters { entity: entity_or(entity, fallback)? }
+        .Settings { entity } => .Settings { entity: entity_or(entity, fallback)? }
+        .ChangeSettings { entity, changes, confirmed } => .ChangeSettings { entity: entity_or(entity, fallback)?, changes: changes.clone(), confirmed }
         .AddFilter { entity, name, filter, action } => .AddFilter { entity: entity_or(entity, fallback)?, name: name.clone(), filter: filter.clone(), action: action.clone() }
         .ChangeFilter { entity, name, filter, action } => .ChangeFilter { entity: entity_or(entity, fallback)?, name: name.clone(), filter: filter.clone(), action: action.clone() }
         .DeleteFilter { entity, name, confirmed } => .DeleteFilter { entity: entity_or(entity, fallback)?, name: name.clone(), confirmed }

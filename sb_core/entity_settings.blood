@@ -12,14 +12,26 @@ const FOREVER: str = "P10675199DT2H48M5.4775807S"
 const MAX_DAYS: u64 = 10_675_198
 const MANAGEMENT_NS: str = "http://schemas.microsoft.com/netservices/2010/10/servicebus/connect"
 
-/// The settings that BusMender shows, in the order that Azure expects them.
+/// The settings that BusMender reads and writes, in the order that Azure expects them.
 priv fn known_settings(kind: EntityKind) -> Vec<str> {
     match kind {
-        .Queue => ["LockDuration", "RequiresDuplicateDetection", "RequiresSession", "DefaultMessageTimeToLive", "DeadLetteringOnMessageExpiration", "MaxDeliveryCount"]
-        .Topic => ["DefaultMessageTimeToLive", "RequiresDuplicateDetection"]
-        .Subscription => ["LockDuration", "RequiresSession", "DefaultMessageTimeToLive", "DeadLetteringOnMessageExpiration", "MaxDeliveryCount"]
+        .Queue => ["LockDuration", "MaxSizeInMegabytes", "RequiresDuplicateDetection", "RequiresSession", "DefaultMessageTimeToLive", "DeadLetteringOnMessageExpiration", "DuplicateDetectionHistoryTimeWindow", "MaxDeliveryCount", "EnableBatchedOperations", "Status", "ForwardTo", "UserMetadata", "AutoDeleteOnIdle", "EnablePartitioning", "ForwardDeadLetteredMessagesTo", "MaxMessageSizeInKilobytes"]
+        .Topic => ["DefaultMessageTimeToLive", "MaxSizeInMegabytes", "RequiresDuplicateDetection", "DuplicateDetectionHistoryTimeWindow", "EnableBatchedOperations", "Status", "UserMetadata", "AutoDeleteOnIdle", "EnablePartitioning", "MaxMessageSizeInKilobytes"]
+        .Subscription => ["LockDuration", "RequiresSession", "DefaultMessageTimeToLive", "DeadLetteringOnMessageExpiration", "DeadLetteringOnFilterEvaluationExceptions", "MaxDeliveryCount", "EnableBatchedOperations", "Status", "ForwardTo", "UserMetadata", "AutoDeleteOnIdle", "ForwardDeadLetteredMessagesTo"]
     }
 }
+
+/// Every element of a description, in Azure's order, which it insists on.
+priv fn schema_order(kind: EntityKind) -> Vec<str> {
+    match kind {
+        .Queue => ["LockDuration", "MaxSizeInMegabytes", "RequiresDuplicateDetection", "RequiresSession", "DefaultMessageTimeToLive", "DeadLetteringOnMessageExpiration", "DuplicateDetectionHistoryTimeWindow", "MaxDeliveryCount", "EnableBatchedOperations", "SizeInBytes", "MessageCount", "IsAnonymousAccessible", "AuthorizationRules", "Status", "ForwardTo", "UserMetadata", "CreatedAt", "UpdatedAt", "AccessedAt", "SupportOrdering", "CountDetails", "AutoDeleteOnIdle", "EnablePartitioning", "EntityAvailabilityStatus", "ForwardDeadLetteredMessagesTo", "EnableExpress", "MaxMessageSizeInKilobytes"]
+        .Topic => ["DefaultMessageTimeToLive", "MaxSizeInMegabytes", "RequiresDuplicateDetection", "DuplicateDetectionHistoryTimeWindow", "EnableBatchedOperations", "SizeInBytes", "FilteringMessagesBeforePublishing", "IsAnonymousAccessible", "AuthorizationRules", "Status", "CreatedAt", "UpdatedAt", "AccessedAt", "UserMetadata", "SupportOrdering", "CountDetails", "SubscriptionCount", "AutoDeleteOnIdle", "EnablePartitioning", "EnableSubscriptionPartitioning", "EntityAvailabilityStatus", "EnableExpress", "MaxMessageSizeInKilobytes"]
+        .Subscription => ["LockDuration", "RequiresSession", "DefaultMessageTimeToLive", "DeadLetteringOnMessageExpiration", "DeadLetteringOnFilterEvaluationExceptions", "DefaultRuleDescription", "MessageCount", "MaxDeliveryCount", "EnableBatchedOperations", "Status", "ForwardTo", "CreatedAt", "UpdatedAt", "AccessedAt", "UserMetadata", "CountDetails", "AutoDeleteOnIdle", "EntityAvailabilityStatus", "ForwardDeadLetteredMessagesTo"]
+    }
+}
+
+/// Whether the setting names where an entity passes its messages on to.
+pub fn is_forwarding(name: str) -> bool { name == "ForwardTo" || name == "ForwardDeadLetteredMessagesTo" }
 
 /// `PT1H30M` as `1h 30m`. What cannot be shown exactly stays as it is.
 pub fn duration_text(iso: str) -> str {
@@ -86,7 +98,7 @@ pub fn setting_value(entry: str, name: str) -> Option<str> {
     .Some(decoded(entry[from..to].clone()))
 }
 
-fn decoded(text: str) -> str { xml.decode(std.bytes.of_str(text).view_of()) }
+pub fn decoded(text: str) -> str { xml.decode(std.bytes.of_str(text).view_of()) }
 
 /// Everything between `<name>` and `</name>` as it is written, or an empty text.
 fn setting_text(entry: str, name: str) -> str {
@@ -94,27 +106,100 @@ fn setting_text(entry: str, name: str) -> str {
     entry[from..to].clone()
 }
 
-/// The settings that BusMender shows, as far as `entry` has them.
+/// The settings that BusMender knows, as far as `entry` has them.
 pub fn parse_settings(entry: str) -> Vec<EntitySetting> {
     let out: Vec<EntitySetting> = []
-    for name in known_settings(.Queue) {
-        if setting_value(entry, name) is .Some(value) { out.push(EntitySetting { name: name.clone(), value }) }
+    for name in known_settings(described_kind(entry)) {
+        // The user's own text is kept as it is written, to send it back unchanged.
+        let value: Option<str> = if name == "UserMetadata" {
+            let text = setting_text(entry, name)
+            if text.is_empty() { .None } else { .Some(text) }
+        } else {
+            setting_value(entry, name)
+        }
+        if value is .Some(found) { out.push(EntitySetting { name: name.clone(), value: found.clone() }) }
     }
     out
 }
 
+priv fn described_kind(entry: str) -> EntityKind {
+    if entry.contains("<SubscriptionDescription") { return .Subscription }
+    if entry.contains("<TopicDescription") { return .Topic }
+    .Queue
+}
+
 /// Azure replaces the whole description on an update, so `entry` must be what it returned:
 /// everything except `changes` is sent back unchanged, including settings unknown to BusMender.
+/// Status and forwarding are added when missing, and an empty forwarding removes it.
 pub fn change_settings(entry: str, changes: Vec<EntitySetting>) -> str fails { SbError } {
     let out = entry.clone()
+    let kind = described_kind(entry)
     for c in changes {
         check_setting(c)?
-        let .Some((from, to)) = setting_range(out, c.name) else {
-            fail SbError.Protocol { detail: "Service Bus did not return the setting ${c.name}" }
+        let forwards = is_forwarding(c.name)
+        if !forwards && c.name != "Status" {
+            let .Some((from, to)) = setting_range(out, c.name) else { fail missing_setting(c.name) }
+            out = "${out[0..from]}${c.value}${out[to..]}"
+            continue
         }
-        out = "${out[0..from]}${c.value}${out[to..]}"
+        let element = if c.value.is_empty() { "" } else { "<${c.name}>${c.value}</${c.name}>" }
+        if element_span(out, c.name) is .Some((from, to)) {
+            out = "${out[0..from]}$element${out[to..]}"
+        } else if !element.is_empty() {
+            let .Some(at) = insert_at(out, kind, c.name) else { fail missing_setting(c.name) }
+            out = "${out[0..at]}$element${out[at..]}"
+        }
     }
     out
+}
+
+priv fn missing_setting(name: str) -> SbError {
+    SbError.Protocol { detail: "Service Bus did not return the setting $name" }
+}
+
+/// Behind the last element that Azure wants before `name`, or else at the start of the description.
+priv fn insert_at(entry: str, kind: EntityKind, name: str) -> Option<u64> {
+    let order = schema_order(kind)
+    if !order.contains(name) { return .None }
+    let at: u64 = 0
+    for earlier in order {
+        if earlier == name { break }
+        if element_span(entry, earlier) is .Some((_, to)) { at = to }
+    }
+    if at > 0 { return .Some(at) }
+    let tag = entry.find("<${description_tag(kind)}") catch { NotFound => return .None }
+    let close = entry[tag..].find(">") catch { NotFound => return .None }
+    .Some(tag + close + 1)
+}
+
+priv fn description_tag(kind: EntityKind) -> str {
+    match kind {
+        .Queue => "QueueDescription"
+        .Topic => "TopicDescription"
+        .Subscription => "SubscriptionDescription"
+    }
+}
+
+/// From `<name` to the end of its closing tag, also for an empty `<name />`.
+priv fn element_span(entry: str, name: str) -> Option<(u64, u64)> {
+    let open = "<$name"
+    let from: u64 = 0
+    loop {
+        let found = entry[from..].find(open) catch { NotFound => return .None }
+        let at = from + found
+        let after = at + open.len()
+        from = after
+        if after >= entry.len() { return .None }
+        let next = entry.byte(after)
+        // Another element whose name starts the same.
+        if next != '>' && next != ' ' && next != '/' { continue }
+        let close = entry[after..].find(">") catch { NotFound => return .None }
+        let end = after + close + 1
+        if entry.byte(end - 2) == '/' { return .Some((at, end)) }
+        let closing = "</$name>"
+        let len = entry[end..].find(closing) catch { NotFound => return .None }
+        return .Some((at, end + len + closing.len()))
+    }
 }
 
 /// The description of a new entity. Azure chooses what `settings` leaves out.
@@ -122,13 +207,9 @@ pub fn entity_entry(kind: EntityKind, settings: Vec<EntitySetting>) -> str fails
     for s in settings { check_setting(s)? }
     let inner = ""
     for name in known_settings(kind) {
-        for s in settings { if s.name == name { inner.push("<$name>${s.value}</$name>") } }
+        for s in settings { if s.name == name && !s.value.is_empty() { inner.push("<$name>${s.value}</$name>") } }
     }
-    let tag = match kind {
-        .Queue => "QueueDescription"
-        .Topic => "TopicDescription"
-        .Subscription => "SubscriptionDescription"
-    }
+    let tag = description_tag(kind)
     "<entry xmlns=\"http://www.w3.org/2005/Atom\"><content type=\"application/xml\"><$tag xmlns=\"$MANAGEMENT_NS\">$inner</$tag></content></entry>"
 }
 
@@ -142,9 +223,13 @@ priv fn setting_range(entry: str, name: str) -> Option<(u64, u64)> {
 }
 
 priv fn check_setting(s: EntitySetting) fails { SbError } {
-    if !known_settings(.Queue).contains(s.name) || s.value.is_empty() || !has_only(s.value, ".") {
-        fail SbError.Protocol { detail: "invalid value for the setting ${s.name}" }
+    let valid = match s.name {
+        "Status" => statuses(.Queue).contains(s.value)
+        "ForwardTo" | "ForwardDeadLetteredMessagesTo" => s.value.is_empty() || has_only(s.value, "._-/:")
+        "UserMetadata" => !s.value.is_empty() && !s.value.contains("<")
+        _ => (known_settings(.Queue).contains(s.name) || s.name == "DeadLetteringOnFilterEvaluationExceptions") && !s.value.is_empty() && has_only(s.value, ".")
     }
+    if !valid { fail SbError.Protocol { detail: "invalid value for the setting ${s.name}" } }
 }
 
 /// Whether `path` can name an entity, and is safe to use in a URL.
@@ -169,13 +254,15 @@ fn has_only(text: str, others: str) -> bool {
     true
 }
 
-/// What Azure chooses for settings that are left out.
+/// What Azure chooses for settings that are left out; empty for those that the demo leaves out.
 priv fn default_setting(name: str) -> str {
     match name {
         "LockDuration" => "PT1M"
         "DefaultMessageTimeToLive" => FOREVER.clone()
         "MaxDeliveryCount" => "10"
-        _ => "false"
+        "Status" => "Active"
+        "DeadLetteringOnMessageExpiration" | "RequiresSession" | "RequiresDuplicateDetection" => "false"
+        _ => ""
     }
 }
 
@@ -189,26 +276,52 @@ pub fn MemStore.create_entity(mut s: MemStore, kind: EntityKind, path: str, sett
         for b in s.buckets { if b.entity.kind == .Topic && b.entity.path == topic { known = true } }
         if !known { fail SbError.EntityNotFound { path: topic } }
     }
+    let kept = settings.filter { x => known_settings(kind).contains(x.name) && !x.value.is_empty() }
+    s.check_demo_settings(kind, path, with_setting_of(kept, "RequiresSession") == "true", kept)?
     let name = if kind == .Subscription { path[(topic.len() + "/Subscriptions/".len())..].clone() } else { path.clone() }
     s.buckets.push(DemoBucket {
         entity: EntityInfo { kind, name, path: path.clone(), parent_topic: if kind == .Subscription { topic } else { "" }, duplicate_detection: .Off }
         rules: if kind == .Subscription { [default_rule()] } else { [] }
     })
-    s.update_entity(path, settings)?
+    s.update_entity(path, kept)?
 }
 
 pub fn MemStore.update_entity(mut s: MemStore, path: str, changes: Vec<EntitySetting>) fails { SbError } {
-    for b in mut s.buckets {
-        if b.entity.path != path { continue }
-        for c in changes {
-            check_setting(c)?
-            b.settings = with_setting(b.settings, c)
-            if c.name == "RequiresSession" { b.entity.requires_session = c.value == "true" }
-            if c.name == "RequiresDuplicateDetection" { b.entity.duplicate_detection = if c.value == "true" { .On } else { .Off } }
+    for i in 0..s.buckets.len() {
+        if s.buckets[i].entity.path != path { continue }
+        s.check_demo_settings(s.buckets[i].entity.kind, path, s.buckets[i].entity.requires_session || with_setting_of(changes, "RequiresSession") == "true", changes)?
+        for b in mut s.buckets {
+            if b.entity.path != path { continue }
+            for c in changes {
+                b.settings = with_setting(b.settings, c)
+                if c.name == "RequiresSession" { b.entity.requires_session = c.value == "true" }
+                if c.name == "RequiresDuplicateDetection" { b.entity.duplicate_detection = if c.value == "true" { .On } else { .Off } }
+                if c.name == "Status" { b.entity.status = if c.value == "Active" { "" } else { c.value.clone() } }
+            }
         }
         return
     }
     fail SbError.EntityNotFound { path: path.clone() }
+}
+
+priv fn with_setting_of(settings: Vec<EntitySetting>, name: str) -> str {
+    for s in settings { if s.name == name { return s.value.clone() } }
+    ""
+}
+
+/// Refuses what Azure refuses.
+priv fn MemStore.check_demo_settings(s: MemStore, kind: EntityKind, path: str, sessions: bool, changes: Vec<EntitySetting>) fails { SbError } {
+    for c in changes {
+        check_setting(c)?
+        if c.name == "Status" && !statuses(kind).contains(c.value) { fail SbError.Refused { detail: "$path cannot have the status ${c.value}" } }
+        if !is_forwarding(c.name) || c.value.is_empty() { continue }
+        if kind == .Topic { fail SbError.Refused { detail: "a topic cannot forward messages" } }
+        if sessions && c.name == "ForwardTo" { fail SbError.Refused { detail: "an entity with sessions cannot forward messages" } }
+        if std.text.eq_ignore_ascii_case(c.value, path) { fail SbError.Refused { detail: "$path cannot forward to itself" } }
+        let found = false
+        for b in s.buckets { if b.entity.kind != .Subscription && std.text.eq_ignore_ascii_case(b.entity.path, c.value) { found = true } }
+        if !found { fail SbError.Refused { detail: "there is no queue or topic '${c.value}' to forward to" } }
+    }
 }
 
 priv fn with_setting(settings: Vec<EntitySetting>, change: EntitySetting) -> Vec<EntitySetting> {
@@ -228,7 +341,7 @@ pub fn MemStore.entity_settings(s: MemStore, path: str) -> Vec<EntitySetting> fa
                 _ => default_setting(name)
             }
             for set in b.settings { if set.name == name { value = set.value.clone() } }
-            out.push(EntitySetting { name: name.clone(), value })
+            if !value.is_empty() { out.push(EntitySetting { name: name.clone(), value }) }
         }
         return out
     }

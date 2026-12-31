@@ -1,0 +1,66 @@
+namespace sb_app
+
+/// What the settings dialog does besides the fields and switches: the status, and copying.
+pub enum EntityExtraAct {
+    SetStatus { status: str }
+    /// Opens the dialog for a new entity with the settings of this one.
+    NewLike
+}
+
+fn AppState.entity_extra(mut s: AppState, move act: EntityExtraAct) {
+    match move act {
+        .SetStatus { status } => s.entity_form.status = status.clone()
+        .NewLike => s.new_like()
+    }
+}
+
+priv fn AppState.new_like(mut s: AppState) {
+    let old = s.entity_form.clone()
+    if s.read_only || old.is_new() || old.loading { return }
+    let topic = if old.kind == .Subscription { sb_core.send_target(old.path) } else { "" }
+    let f = EntityForm { kind: old.kind, topic, copied: true, extra: sb_core.hidden_settings(old.before), read_id: old.read_id }
+    f.show(sb_core.settings_for_copy(old.before))
+    s.entity_form = f
+}
+
+/// What a new entity takes over, or leaves behind, that the dialog does not show.
+pub fn AppState.copy_note(s: AppState) -> str {
+    let f = s.entity_form
+    if !f.copied { return "" }
+    let hidden = if f.extra.is_empty() { "" } else { "Also copied: settings that BusMender does not show, such as the size limit." }
+    if f.kind != .Subscription { return hidden }
+    let filters = "The filters of the subscription are not copied."
+    if hidden.is_empty() { filters } else { "$hidden $filters" }
+}
+
+/// `error` of a read, with the pause that explains it.
+pub fn AppState.paused_note(s: AppState, error: str) -> str {
+    if s.selected_entity_info() is .Some(e) && e.status == "Disabled" { return "$error (${e.path} is paused)" }
+    error.clone()
+}
+
+/// The small word behind the name of an entity that does not fully work.
+fn draw_status_mark(mut v: ui.View<Msg>, key: str, status: str) needs { Look } {
+    let mark = sb_core.status_mark(status)
+    if !mark.is_empty() { v.text(key, mark, text_style(mut v, col_alert(), font_medium(10.5))) }
+}
+
+fn draw_entity_status(mut v: ui.View<Msg>, f: EntityForm) needs { Look } {
+    v.row("ef_status", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text("l", "Status", text_style(mut v, col_text_secondary(), font_medium(11.5)))
+        for status in sb_core.statuses(f.kind) {
+            v.button_styled("ef_st_$status", sb_core.status_word(status), kind_style(mut v, f.status == status), .EntityExtra { act: .SetStatus { status: status.clone() } })
+        }
+    }
+}
+
+fn draw_entity_forwarding(mut v: ui.View<Msg>, f: EntityForm) needs { Look } {
+    v.row("ef_forward", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        draw_entity_field(mut v, FieldLabel { label: "Forward messages to", hint: "none" }, f.forward_to, .ForwardTo)
+        draw_entity_field(mut v, FieldLabel { label: "Forward failed messages to", hint: "none" }, f.forward_dead, .ForwardDead)
+    }
+    if !f.forward_to.trim().is_empty() {
+        let what = if f.kind == .Queue { "queue" } else { "subscription" }
+        v.text("ef_passed", "Messages are passed on at once, so this $what stays empty.", text_style(mut v, col_text_muted(), font_regular(12.0)))
+    }
+}

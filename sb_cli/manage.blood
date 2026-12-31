@@ -100,6 +100,8 @@ pub fn run_manage(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
             sb_core.ServiceBusAdmin.delete_entity(entity)?
             Output { text: if call.json { managed_json("deleted", entity, "") } else { "Deleted ${printable(entity)}." } }
         }
+        .ChangeSettings { entity, changes, confirmed: true } => change_entity_settings(entity, changes, call.json)?
+        .Create { path, like } => create_like(path, like, call.json)?
         _ => Output { text: "" }
     }
 }

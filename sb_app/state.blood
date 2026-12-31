@@ -33,6 +33,7 @@ pub enum ModalKind {
     DeleteMessages
     Import
     CopyAcross
+    CancelAll
 }
 
 /// What the send dialog does when submitted.
@@ -157,6 +158,7 @@ pub enum Msg {
     SetEntityField { field: EntityField, text: str }
     ToggleEntityOption { option: EntityOption }
     SubmitEntity
+    EntityExtra { act: EntityExtraAct }
     OpenRules { path: str }
     NewRule
     EditRule { name: str }
@@ -172,6 +174,7 @@ pub enum Msg {
     ConfirmDelete
     InNamespace { id: u64, act: NamespaceAct }
     Import { act: ImportAct }
+    CancelAll { act: CancelAllAct }
     Quit
 }
 
@@ -293,6 +296,12 @@ pub struct AppState {
     /// The import that is running, or shown in the dialog that reads its file.
     importing: Import = Import {}
     pending_import: Option<sb_client.ImportBatch> = .None
+    /// The cancelling of all scheduled messages that is running, or shown in the dialog that asks whether to.
+    cancel_all: CancelAll = CancelAll {}
+    pending_cancel_all: Option<sb_client.CancelBatch> = .None
+    last_scan_id: u64 = 0
+    /// Searches for scheduled messages without an answer, also those of earlier dialogs.
+    scans_running: u32 = 0
     pending_settings: Option<sb_client.SettingsRequest> = .None
     pending_rules: Option<sb_client.SettingsRequest> = .None
     reads_running: u32 = 0
@@ -688,7 +697,7 @@ fn AppState.send_in_demo(mut s: AppState, due_ms: u64) -> u64 fails { sb_core.Sb
 }
 
 fn AppState.write_is_busy(s: AppState) -> bool {
-    s.group.paused || s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_delete is .Some(_) || s.pending_move is .Some(_) || s.pending_across is .Some(_) || s.pending_change is .Some(_) || s.pending_import is .Some(_)
+    s.group.paused || s.write_running || s.pending_write is .Some(_) || s.pending_purge is .Some(_) || s.pending_delete is .Some(_) || s.pending_move is .Some(_) || s.pending_across is .Some(_) || s.pending_change is .Some(_) || s.pending_import is .Some(_) || s.pending_cancel_all is .Some(_)
 }
 
 /// Reports and returns true while an earlier change is unfinished.
@@ -1062,6 +1071,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SetEntityField { field, text } => { s.entity_form.set_field(field, text) }
         .ToggleEntityOption { option } => { s.entity_form.toggle(option) }
         .SubmitEntity => { s.submit_entity() }
+        .EntityExtra { act } => { s.entity_extra(move act) }
         .OpenRules { path } => { s.open_rules(path) }
         .NewRule => { s.new_rule() }
         .EditRule { name } => { s.edit_rule(name) }
@@ -1078,6 +1088,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SetDeleteName { text } => { s.deletion.typed = text }
         .ConfirmDelete => { s.confirm_delete() }
         .Import { act } => { s.on_import(move act) }
+        .CancelAll { act } => { s.on_cancel_all(move act) }
         .Quit => {
             cmds.quit()
         }

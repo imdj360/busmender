@@ -18,13 +18,19 @@ const HELP: str = """
       copy [entity]        Copy chosen messages to another namespace; the originals stay
       send [entity]        Send a message, now or later
       import [entity]      Send the messages of a file that was exported, or that 'peek --json' printed
-      cancel [entity]      Cancel scheduled messages
+      cancel [entity]      Cancel scheduled messages, by number or all of a queue
       filters [entity]     Filters of a subscription, which choose the messages it receives
       add-filter, change-filter, delete-filter [entity]
       delete <entity>      Permanently delete a queue, topic or subscription
+      settings [entity]    Settings of a queue, topic or subscription
+      change-settings [entity]
+                           Pause it, forward its messages, or change how long it keeps them
+      create <path>        A new queue, topic or subscription with the settings of another one
       saved                Names of the connections saved by the app
       mcp                  Let an AI assistant use list, peek, reasons and trace (MCP over standard input)
-                           --allow-changes also lets it replay dead letters and send
+                           --allow-changes also lets it replay dead letters, send and move
+                           --allow-deletes also lets it delete chosen messages and cancel
+                           scheduled ones, which cannot be undone; it includes --allow-changes
 
     Where to read from (default: the connection string in BUSMENDER_CONNECTION_STRING):
       --saved <name>       A connection saved in the macOS Keychain
@@ -53,6 +59,8 @@ const HELP: str = """
       --seq <n,n,...>      purge: only the messages with these sequence numbers
       --to <entity>        move: the queue or topic to move the messages to
       --seq <n,n,...>      cancel: the scheduled messages with these sequence numbers
+      --all                cancel: every scheduled message of a queue, up to 5000. Azure does not
+                           list those of a topic
       --seq <n,n,...>      copy: the messages with these sequence numbers
       --to <entity>        copy: the queue or topic of the other namespace, with one of these:
       --to-saved <name>    A connection saved in the macOS Keychain
@@ -65,6 +73,20 @@ const HELP: str = """
       --file <path>        The JSON file; --file - reads it from standard input
       --new-ids            Give the messages new IDs, as happens anyway where repeated ones may be
                            discarded
+
+    change-settings also only tells what would change, until you add --yes:
+      --status <word>      active, paused, no-sending or no-receiving
+      --forward-to <entity>
+                           Pass messages on to this queue or topic; none stops that
+      --forward-dead-letters-to <entity>
+                           The same for dead letters
+      --lock <time>        How long a receiver holds a message, such as 30s or 1m
+      --expire <time>      How long a message is kept, such as 14d, or never
+      --max-deliveries <number>
+
+    create does not ask:
+      --like <entity>      Where to take the settings from. Filters of a subscription are not copied.
+                           A subscription is named as <topic>/Subscriptions/<name>
 
     send does not ask:
       --body <text>        The message; '--body -' reads it from standard input
@@ -136,9 +158,11 @@ pub fn main() -> u8 {
                         provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } { run_change(read) catch { e => fail failed(e) } }
                     } else if call.command.manages() {
                         provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerAdmin(cfg.clone()) } { run_manage(read) catch { e => fail failed(e) } }
-                    } else if call.command is .Mcp { allow_changes } {
+                    } else if call.command is .Mcp { allow_changes, allow_deletes } {
                         if cfg.mode == .Demo {
                             provide { sb_core.MemRead(sb_core.MemStore.seeded()) } { serve_mcp(cfg.entity_path, true)? }
+                        } else if allow_deletes {
+                            provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } { serve_mcp_with_deletes(cfg.entity_path, cfg.mode == .AzureCloud)? }
                         } else if allow_changes {
                             provide { sb_client.BrokerRead(cfg.clone()), sb_client.BrokerWrite(cfg.clone()) } { serve_mcp_with_changes(cfg.entity_path, cfg.mode == .AzureCloud)? }
                         } else {

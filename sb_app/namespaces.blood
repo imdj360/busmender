@@ -209,6 +209,7 @@ fn AppState.stop_changes_in(mut s: AppState, cfg: sb_core.ConnectionConfig) {
     if s.moving.running && s.moving.config == cfg { s.stop_move() }
     if s.importing.running && s.importing.config == cfg { s.stop_import() }
     if s.across.running && (s.across.source == cfg || s.across.target_config == cfg) { s.stop_across() }
+    if s.cancel_all.running && s.cancel_all.config == cfg { s.stop_cancel_all() }
 }
 
 priv fn AppState.list_later(mut s: AppState, id: u64) {

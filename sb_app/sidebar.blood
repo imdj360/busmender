@@ -137,6 +137,7 @@ priv fn draw_entities(s: AppState, n: Section, entities: Vec<sb_core.EntityInfo>
                     v.on_click(.InNamespace { id: n.id, act: .ToggleTopic { name: t_name.clone() } })
                     v.text("t_arrow", if open { "▾" } else { "▸" }, topic_st)
                     v.text("t_lbl", t_name, topic_st)
+                    draw_status_mark(mut v, "t_mark", e.status)
                 }
                 v.button_styled("t_settings", "Settings", quiet_button_style(mut v, true), .InNamespace { id: n.id, act: .Settings { path: e.path.clone() } })
             }
@@ -212,6 +213,7 @@ priv fn draw_entity_row(
         if e.requires_session {
             v.text("e_sess", "S", sess_st)
         }
+        draw_status_mark(mut v, "e_mark", e.status)
         v.spacer("e_sp", .Fill, .Hug)
         if e.active_count > 0 {
             draw_count(mut v, "e_act", "${e.active_count}", false)

@@ -8,7 +8,7 @@ const MAX_RECOUNTS: u64 = 10
 /// hangs does not block the namespace in use.
 const MAX_LISTINGS: u32 = 2
 /// Threads needed to run every job at once; writes run one at a time.
-pub const LIVE_WORKERS: u32 = MAX_READS + MAX_LISTINGS + MAX_TRACES + 1
+pub const LIVE_WORKERS: u32 = MAX_READS + MAX_LISTINGS + MAX_TRACES + MAX_SCANS + 1
 
 /// What to read from the live namespace next.
 @derive(Copy, Eq, Hash)
@@ -65,6 +65,13 @@ pub fn AppState.take_live_job(mut s: AppState) -> Option<sb_client.LiveJob> {
         s.write_running = true
         return .Some(.Manage { change })
     }
+    if s.pending_cancel_all is .Some(c) {
+        let batch = c.clone()
+        s.pending_cancel_all = .None
+        s.write_running = true
+        return .Some(.CancelScheduled { batch })
+    }
+    if s.take_scan_job() is .Some(job) { return .Some(job) }
     if s.pending_check is .Some(c) && s.reads_running < MAX_READS {
         let request = c.clone()
         s.pending_check = .None
@@ -115,11 +122,16 @@ pub fn AppState.is_loading(s: AppState) -> bool {
 }
 
 pub fn AppState.is_working(s: AppState) -> bool {
-    s.reads_running > 0 || s.listings_running > 0 || s.traces_running > 0 || s.write_running
+    s.reads_running > 0 || s.listings_running > 0 || s.traces_running > 0 || s.scans_running > 0 || s.write_running
 }
 
 pub fn AppState.apply_live_result(mut s: AppState, result: sb_client.LiveResult) {
     match result {
+        .CancelScheduled { batch, report } => {
+            s.apply_cancel_batch(batch, report)
+            s.name_status(batch.config)
+        }
+        .FindScheduled { request, page, error } => s.apply_scheduled_page(request, page, error)
         .FollowCopies { request, report, error } => {
             s.reads_running -= 1
             s.apply_check(request.id, report, error)
@@ -181,7 +193,7 @@ priv fn AppState.apply_read(mut s: AppState, r: sb_client.ReadResult) {
         }
     }
     if !r.error.is_empty() {
-        s.status_text = r.error.clone()
+        s.status_text = s.paused_note(r.error)
         s.status_is_error = true
         if r.sign_in is .Some(help) { s.offer_sign_in(help) }
         return

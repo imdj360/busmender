@@ -1,0 +1,50 @@
+namespace sb_cli
+
+/// The scheduled messages of `entity`, which must be a queue.
+priv fn scheduled_of(entity: str) -> sb_core.ScheduledList needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    // A key for one entity may not list the others.
+    let listed: Vec<sb_core.EntityInfo> = []
+    if (try sb_core.ServiceBusRead.list_entities()) is .Ok(list) { listed = list }
+    let problem = sb_core.cancel_all_problem(entity, listed)
+    if !problem.is_empty() { fail sb_core.SbError.Unsupported { detail: problem } }
+    sb_core.find_scheduled(entity)?
+}
+
+fn preview_cancel_all(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let found = scheduled_of(entity)?
+    let n = found.seqs.len()
+    let note = if n == 0 { "" } else { ASK_CONFIRMATION.clone() }
+    if json { return Output { text: result_json("wouldCancel", n, [], [], found.more, ""), note } }
+    if n == 0 { return Output { text: "${printable(entity)} has no scheduled messages." } }
+    let due = if n == 1 { "due at ${found.first_due}" } else { "due from ${found.first_due} to ${found.last_due}" }
+    let text = "Would cancel ${scheduled_count(n)} on ${printable(entity)}, $due. This deletes them for good."
+    if found.more { text = "$text\nMore than ${sb_core.CANCEL_ALL_MAX} are scheduled. The rest stay; run it again for them." }
+    Output { text, note }
+}
+
+fn cancel_all(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite } fails { sb_core.SbError } {
+    let found = scheduled_of(entity)?
+    let total = found.seqs.len()
+    let cancelled: u64 = 0
+    let delivered: Vec<u64> = []
+    let stopped = ""
+    let first: u64 = 0
+    while first < total && stopped.is_empty() {
+        let end = std.num.min(first + sb_core.CANCEL_BATCH, total)
+        let r = sb_core.ServiceBusWrite.cancel_scheduled(entity, found.seqs.slice(first, end)) catch {
+            e => sb_core.CancelReport { stopped: sb_core.error_text(e) }
+        }
+        first = end
+        cancelled += r.cancelled.len()
+        for seq in r.refused { delivered.push(seq) }
+        stopped = if r.uncertain == 0 { r.stopped.clone() } else { "message #${r.uncertain} may or may not be cancelled: ${r.stopped}" }
+    }
+    let failed = !stopped.is_empty()
+    if json { return Output { text: result_json("cancelled", cancelled, [], delivered, found.more, stopped), failed } }
+    if total == 0 { return Output { text: "${printable(entity)} has no scheduled messages." } }
+    let notes: Vec<str> = []
+    if !delivered.is_empty() { notes.push("${delivered.len()} had already been delivered.") }
+    if failed { notes.push("Stopped early: ${printable(stopped)}") }
+    if found.more && !failed { notes.push("More are scheduled. Run it again for the rest.") }
+    Output { text: "Cancelled $cancelled of ${scheduled_count(total)} on ${printable(entity)}.", note: lines(notes), failed }
+}

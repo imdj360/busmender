@@ -393,6 +393,7 @@ pub fn MemStore.peek(
 ) -> Vec<ServiceBusMessage> fails { SbError } {
     for b in s.buckets {
         if b.entity.path == entity_path {
+            if b.entity.status == "Disabled" { fail SbError.Refused { detail: "$entity_path is paused, so its messages cannot be read" } }
             let src = match sub_queue {
                 .Active => b.active
                 .DeadLetter => b.dlq
@@ -466,33 +467,66 @@ pub fn MemStore.cancel_scheduled(mut s: MemStore, target_path: str, seq: u64) fa
 
 /// Enqueues `msg` on a queue, or on every subscription of a topic, like the real service.
 priv fn MemStore.deliver(mut s: MemStore, target_path: str, msg: ServiceBusMessage) -> u64 fails { SbError } {
-    let last_seq: u64 = 0
     let known = false
-    for b in mut s.buckets {
-        let is_target = b.entity.path == target_path
-        if is_target && b.entity.kind == .Subscription {
+    for b in s.buckets {
+        if b.entity.path != target_path { continue }
+        if b.entity.kind == .Subscription {
             fail SbError.Protocol { detail: "cannot send to a subscription; send to its topic instead" }
         }
-        if is_target { known = true }
-        let receives = (is_target && b.entity.kind == .Queue)
-            || (b.entity.kind == .Subscription && b.entity.parent_topic == target_path)
-        if !receives { continue }
-        let copy = msg.clone()
-        copy.sequence_number = b.next_seq
-        copy.delivery_count = 0
-        copy.enqueued_time_utc = "2026-12-30T16:00:00Z"
-        copy.dead_letter_reason = ""
-        copy.dead_letter_error_description = ""
-        if copy.message_id.is_empty() { copy.message_id = "msg-${b.next_seq}" }
-        last_seq = b.next_seq
-        b.next_seq += 1
-        b.active.push(copy)
-        b.entity.active_count = b.active.len()
+        if b.entity.status == "Disabled" || b.entity.status == "SendDisabled" { fail SbError.Refused { detail: "$target_path does not take new messages" } }
+        known = true
     }
     if !known {
         fail SbError.EntityNotFound { path: target_path.clone() }
     }
+    let last_seq: u64 = 0
+    for at in s.destinations(target_path, 0) {
+        for b in mut s.buckets {
+            if b.entity.path != at { continue }
+            let copy = msg.clone()
+            copy.sequence_number = b.next_seq
+            copy.delivery_count = 0
+            copy.enqueued_time_utc = "2026-12-30T16:00:00Z"
+            copy.dead_letter_reason = ""
+            copy.dead_letter_error_description = ""
+            if copy.message_id.is_empty() { copy.message_id = "msg-${b.next_seq}" }
+            last_seq = b.next_seq
+            b.next_seq += 1
+            b.active.push(copy)
+            b.entity.active_count = b.active.len()
+        }
+    }
     last_seq
+}
+
+/// The most times that Azure passes a message on.
+const MAX_HOPS: u32 = 4
+
+/// Where a message sent to `target` ends up.
+priv fn MemStore.destinations(s: MemStore, target: str, hops: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in s.buckets {
+        let receives = (b.entity.path == target && b.entity.kind == .Queue)
+            || (b.entity.kind == .Subscription && b.entity.parent_topic == target)
+        if !receives { continue }
+        let next = ""
+        for x in b.settings { if x.name == "ForwardTo" { next = x.value.clone() } }
+        if next.is_empty() || hops == MAX_HOPS || !s.buckets.any({ other => other.entity.path == next }) {
+            out.push(b.entity.path.clone())
+            continue
+        }
+        for p in s.destinations(next, hops + 1) { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Fails when nothing can be taken out of `path`.
+priv fn MemStore.check_receives(s: MemStore, path: str) fails { SbError } {
+    for b in s.buckets {
+        if b.entity.path == path && (b.entity.status == "Disabled" || b.entity.status == "ReceiveDisabled") {
+            fail SbError.Refused { detail: "$path does not give out messages" }
+        }
+    }
 }
 
 /// Sends a changed copy of an active message and leaves the original in place.
@@ -528,6 +562,7 @@ pub fn MemStore.replay_dlq(
     seq: u64,
     modified: Option<MessageDraft>,
 ) -> u64 fails { SbError } {
+    s.check_receives(entity_path)?
     let copy = s.stored(entity_path, .DeadLetter, seq)?
     if modified is .Some(d) { apply_change(mut copy, d) }
     let new_seq = s.deliver(target_path, copy)?
@@ -561,6 +596,7 @@ priv fn MemStore.stored(s: MemStore, entity_path: str, sub_queue: SubQueue, seq:
 
 /// Deletes the oldest messages, or all of them when `max_count` is 0. Scheduled ones stay.
 pub fn MemStore.purge(mut s: MemStore, entity_path: str, sub_queue: SubQueue, max_count: u32) -> u32 fails { SbError } {
+    s.check_receives(entity_path)?
     for b in mut s.buckets {
         if b.entity.path == entity_path {
             let kept: Vec<ServiceBusMessage> = []
@@ -586,6 +622,7 @@ pub fn MemStore.purge(mut s: MemStore, entity_path: str, sub_queue: SubQueue, ma
 }
 
 pub fn MemStore.delete_messages(mut s: MemStore, entity_path: str, sub_queue: SubQueue, seqs: Vec<u64>) -> DeleteReport fails { SbError } {
+    s.check_receives(entity_path)?
     for b in mut s.buckets {
         if b.entity.path != entity_path { continue }
         let report = DeleteReport {}
@@ -609,6 +646,7 @@ pub fn MemStore.delete_messages(mut s: MemStore, entity_path: str, sub_queue: Su
 
 /// Moves the oldest messages, up to `max_count`. Scheduled ones stay.
 pub fn MemStore.move_messages(mut s: MemStore, entity_path: str, sub_queue: SubQueue, target_path: str, max_count: u32) -> u32 fails { SbError } {
+    s.check_receives(entity_path)?
     let moved: u32 = 0
     for m in s.peek(entity_path, sub_queue, 0, std.u32.MAX)? {
         if moved == max_count { break }

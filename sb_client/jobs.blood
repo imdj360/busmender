@@ -146,8 +146,10 @@ pub struct EntityChange {
 }
 
 pub enum LiveJob {
+    CancelScheduled { batch: CancelBatch }
     CopyAcross { batch: AcrossBatch }
     Delete { batch: DeleteBatch }
+    FindScheduled { request: ScheduledRequest }
     FollowCopies { request: CopyCheck }
     Import { batch: ImportBatch }
     Manage { change: EntityChange }
@@ -163,6 +165,8 @@ pub enum LiveJob {
 }
 
 pub enum LiveResult {
+    CancelScheduled { batch: CancelBatch, report: sb_core.CancelReport }
+    FindScheduled { request: ScheduledRequest, page: sb_core.ScheduledPage, error: str }
     CopyAcross { batch: AcrossBatch, report: sb_core.CopyAcrossReport }
     Delete { batch: DeleteBatch, report: sb_core.DeleteReport }
     FollowCopies { request: CopyCheck, report: sb_core.CopyReport, error: str }
@@ -183,6 +187,12 @@ pub enum LiveResult {
 /// Runs a job on the calling thread, which blocks until the network answers or times out.
 pub fn run_live_job(job: LiveJob) -> LiveResult needs { AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, AccessTokens } {
     match job {
+        .CancelScheduled { batch } => {
+            provide { BrokerWrite(batch.config.clone()) } { run_cancel_batch(batch) }
+        }
+        .FindScheduled { request } => {
+            provide { BrokerRead(request.config.clone()) } { run_find_scheduled(request) }
+        }
         .Read { request } => {
             provide { BrokerRead(request.config.clone()) } {
                 .Read { result: run_read(request) }

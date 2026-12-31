@@ -290,6 +290,7 @@ typedef struct sb_amqp_ctx {
     uint64_t sent_count;  // Names the deliveries of sb_send_encoded.
     bool failed;
     bool busy;
+    int64_t status;  // Of the last answer to a management request.
     char err[512];
 } sb_amqp_ctx;
 
@@ -1895,6 +1896,7 @@ static pn_message_t *sb_manage(
             bool decoded = raw.start && pn_message_decode(resp, raw.start, len) == 0;
             free((void *)raw.start);
             int64_t status = decoded ? sb_response_status(resp) : 0;
+            ctx->status = status;
             pn_link_close(tx);
             pn_link_close(rx);
             if (status >= 200 && status < 300) return resp;
@@ -2071,11 +2073,13 @@ int32_t sb_amqp_cancel_scheduled(
         pn_message_free(req);
         if (resp) {
             results[i] = SB_CANCEL_DONE;
-        } else if (refused) {
+        // Only "not found" says that this message is gone; anything else, such as throttling or a
+        // missing permission, would be the same for the next one.
+        } else if (refused && ctx.status == 404) {
             results[i] = SB_CANCEL_REFUSED;
             if (!detail[0]) snprintf(detail, sizeof(detail), "%s", ctx.err);
         } else {
-            if (sent) results[i] = SB_CANCEL_UNCERTAIN;
+            if (sent && !refused) results[i] = SB_CANCEL_UNCERTAIN;
             stopped = true;
         }
         pn_message_free(resp);

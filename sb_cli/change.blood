@@ -264,7 +264,7 @@ priv fn cancelled(target: str, wanted: u64, r: sb_core.CancelReport, json: bool)
     Output { text: "Cancelled $n of ${scheduled_count(wanted)} on ${printable(target)}.", note: lines(notes), failed }
 }
 
-priv fn scheduled_count(n: u64) -> str { if n == 1 { "1 scheduled message" } else { "$n scheduled messages" } }
+fn scheduled_count(n: u64) -> str { if n == 1 { "1 scheduled message" } else { "$n scheduled messages" } }
 
 /// Runs a command for which `Command.changes` holds.
 pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite, std.sys.Clock } fails { sb_core.SbError } {
@@ -278,6 +278,7 @@ pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
             let target = sb_core.send_target(entity)
             cancelled(target, seqs.len(), sb_core.ServiceBusWrite.cancel_scheduled(target, seqs)?, call.json)
         }
+        .CancelAll { entity, confirmed: true } => cancel_all(entity, call.json)?
         .Send { entity, draft, .. } => {
             let target = sb_core.send_target(entity)
             sb_core.ServiceBusWrite.send(target, draft)?

@@ -42,12 +42,12 @@ enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 
        FLAG_BINARY_BODY = 32, FLAG_LIST_BODY = 64, FLAG_LONG_DESCRIPTION = 128, FLAG_ALTERNATE_STATUS = 256,
        FLAG_SLOW_RELEASES = 512, FLAG_SHORT_PEEKS = 1024, FLAG_PAUSING = 2048, FLAG_SECOND_SCHEDULED = 4096,
        FLAG_REJECT_THIRD = 8192, FLAG_STALLING = 16384,
-       FLAG_TRICKLED_RELEASES = 32768, FLAG_IDLE_LIMIT = 65536, FLAG_ODD_PROPS = 131072 };
+       FLAG_TRICKLED_RELEASES = 32768, FLAG_IDLE_LIMIT = 65536, FLAG_ODD_PROPS = 131072, FLAG_BUSY_CANCELS = 262144 };
 enum { TRICKLE_MS = 100 };
 enum { STALL_AFTER = 100000, STALL_MS = 600 };
 enum { MAX_SCHEDULED = 64, FIRST_SCHEDULED_SEQ = 1001 };
 enum { PAUSE_AFTER = 100, PAUSE_MS = 400 };
-enum { BUSY_PEEKS_SHIFT = 18 };  // the upper bits of the flags are a count
+enum { BUSY_PEEKS_SHIFT = 20 };  // the upper bits of the flags are a count
 enum { IDLE_LIMIT_MS = 600, MAX_SEEN = 256 };
 enum { SHORT_PEEK = 10 };
 enum { STAT_REMAINING = 0, STAT_LOCKED = 1, STAT_COPIES = 2, STAT_DISCARDED = 3, STAT_DLQ_SENT = 4, STAT_PEEKS = 5, STAT_SCHEDULED = 6, STAT_WAITING = 7, STAT_OUT_OF_ORDER = 8, STAT_WAITING_LOCKED = 9, STAT_CONNECTIONS = 10 };
@@ -687,6 +687,7 @@ static pn_message_t *answer_schedule(broker *b, const char *address, pn_message_
 // Like the real service, accepts only an array of longs, and cancels all of them or none. After a
 // refusal, the messages that were scheduled still are, but can no longer be cancelled.
 static pn_message_t *answer_cancel(broker *b, pn_message_t *req) {
+    if (b->flags & FLAG_BUSY_CANCELS) return refusal(503, "the server is busy");
     pn_data_t *d = pn_message_body(req);
     pn_data_rewind(d);
     if (!pn_data_next(d) || !enter_value(d, "sequence-numbers") || pn_data_type(d) != PN_ARRAY || pn_data_get_array_type(d) != PN_LONG) {

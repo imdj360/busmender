@@ -100,3 +100,14 @@ test "peek tells scheduled messages from those that were scheduled once" {
         assert msgs[0].scheduled_for_utc == "" && msgs[1].scheduled_for_utc == "2030-03-17T17:46:40Z"
     }
 }
+
+test "a throttled cancellation stops instead of calling the message delivered" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ busy_cancels: true })
+        defer b.stop()
+        for _ in 0..2 { let _ = schedule(b, sb_core.MessageDraft { body: "x" })? }
+        let r = cancel(b, [1001, 1002])?
+        assert r.cancelled.is_empty() && r.refused.is_empty() && r.uncertain == 0
+        assert r.stopped.contains("too many requests") && b.scheduled() == 2
+    }
+}

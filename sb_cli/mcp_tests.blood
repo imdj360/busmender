@@ -149,9 +149,10 @@ test "an assistant can send, but not purge" {
         defer b.stop()
         provide { sb_core.MemRead(store_with(2, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
             let list = served_with_changes(["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$META}}"])?
-            assert list.split("\"inputSchema\"").len() == 7
-            assert list.split("\"readOnlyHint\":true").len() == 5 && list.split("\"destructiveHint\":true").len() == 3
-            assert !list.contains("purge")
+            assert list.split("\"inputSchema\"").len() == 8
+            assert list.split("\"readOnlyHint\":true").len() == 5 && list.split("\"destructiveHint\":true").len() == 4
+            assert !list.contains("purge") && !list.contains("delete_messages") && !list.contains("cancel_scheduled")
+            assert list.contains("not from here")
             let sent = served_with_changes([tool_call(r#""name":"send_message","arguments":{"body":"hi","message_id":"m9","subject":"Paid","properties":["tenant=acme","amount:number=5"]}"#)])?
             assert text_of(sent)?.contains("\"sent\": 1")
             b.wait_idle()
@@ -196,4 +197,94 @@ test "a trace that could not search everything is an error to an assistant" {
         std.sys.Stdio.Capture.stdout_text()?
     }
     assert answer.contains("\"isError\":true") && answer.contains("Could not search orders (waiting)")
+}
+
+/// Like `served_with_changes`, with a server that may also delete.
+fn served_with_deletes(lines: Vec<str>) -> str needs { sb_core.ServiceBusRead, sb_core.ServiceBusWrite, std.sys.Clock } fails { mcp.Error, mcp.stdio.Error, std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        for l in lines { std.sys.Stdio.Capture.feed_text("$l\n") }
+        serve_mcp_with_deletes("orders", true)?
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+fn list_request() -> str { "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$META}}" }
+
+test "deleting needs its own option" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 2 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(2, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let calls: Vec<str> = [
+                tool_call(r#""name":"delete_messages","arguments":{"dead_letter":true,"sequence_numbers":[1],"confirm":true}"#),
+                tool_call(r#""name":"cancel_scheduled_messages","arguments":{"sequence_numbers":[1001],"confirm":true}"#),
+            ]
+            for answer in served_with_changes(calls)?.lines() { assert answer.contains("\"error\"") }
+            assert b.dlq_remaining() == 2
+
+            let list = served_with_deletes([list_request()])?
+            assert list.split("\"inputSchema\"").len() == 10
+            assert list.split("\"readOnlyHint\":true").len() == 5 && list.split("\"destructiveHint\":true").len() == 6
+            assert list.contains("\"delete_messages\"") && list.contains("\"cancel_scheduled_messages\"")
+            assert !list.contains("purge") && !list.contains("delete_entity") && !list.contains("filter_")
+            assert !list.contains("not from here")
+        }
+    }
+}
+
+test "an assistant moves messages only after confirmation" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(3, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let asked = served_with_changes([tool_call(r#""name":"move_messages","arguments":{"dead_letter":true,"target":"payments"}"#)])?
+            assert asked.contains("Would move 3 dead letters from orders to payments") && asked.contains("Set confirm")
+            assert b.copies() == 0
+            let done = served_with_changes([tool_call(r#""name":"move_messages","arguments":{"dead_letter":true,"target":"payments","confirm":true}"#)])?
+            assert text_of(done)?.contains("\"moved\": 3")
+            assert b.copies() == 3 && b.dlq_remaining() == 0
+            let without = served_with_changes([tool_call(r#""name":"move_messages","arguments":{"confirm":true}"#)])?
+            assert without.contains("\"isError\":true") || without.contains("\"error\"")
+        }
+    }
+}
+
+test "an assistant deletes chosen messages only after confirmation" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 6 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(6, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let asked = served_with_deletes([tool_call(r#""name":"delete_messages","arguments":{"dead_letter":true,"sequence_numbers":[2,4]}"#)])?
+            assert asked.contains("Would permanently delete 2 dead letters") && asked.contains("Set confirm")
+            assert b.dlq_remaining() == 6
+            let done = served_with_deletes([tool_call(r#""name":"delete_messages","arguments":{"dead_letter":true,"sequence_numbers":[2,4],"confirm":true}"#)])?
+            assert text_of(done)?.contains("\"deleted\": 2")
+            assert b.dlq_remaining() == 4
+            let many = "1"
+            for i in 2..52u64 { many = "$many,$i" }
+            for bad in ["[]", "[$many]"] {
+                let refused = served_with_deletes([tool_call("\"name\":\"delete_messages\",\"arguments\":{\"dead_letter\":true,\"sequence_numbers\":$bad,\"confirm\":true}")])?
+                assert refused.contains("sequence_numbers takes 1 to 50 numbers")
+            }
+            let none = served_with_deletes([tool_call(r#""name":"delete_messages","arguments":{"confirm":true}"#)])?
+            assert none.contains("\"isError\":true") || none.contains("\"error\"")
+            assert b.dlq_remaining() == 4
+        }
+    }
+}
+
+test "an assistant cancels scheduled messages only after confirmation" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        provide { sb_core.MemRead(demo_store()), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let _ = served_with_deletes([tool_call(r#""name":"send_message","arguments":{"body":"hi","send_at":"2h"}"#)])?
+            let asked = served_with_deletes([tool_call(r#""name":"cancel_scheduled_messages","arguments":{"sequence_numbers":[1001]}"#)])?
+            assert asked.contains("Would cancel 1 scheduled message") && asked.contains("Set confirm") && b.scheduled() == 1
+            let empty = served_with_deletes([tool_call(r#""name":"cancel_scheduled_messages","arguments":{"sequence_numbers":[],"confirm":true}"#)])?
+            assert empty.contains("sequence_numbers takes 1 to 50 numbers")
+            let done = served_with_deletes([tool_call(r#""name":"cancel_scheduled_messages","arguments":{"sequence_numbers":[1001],"confirm":true}"#)])?
+            assert text_of(done)?.contains("\"cancelled\": 1") && b.scheduled() == 0
+        }
+    }
 }

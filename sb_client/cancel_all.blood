@@ -1,0 +1,31 @@
+namespace sb_client
+
+/// Looks for the scheduled messages of a queue from `from_seq` on. `id` tells the answers apart.
+pub struct ScheduledRequest {
+    id: u64
+    config: sb_core.ConnectionConfig
+    entity: str
+    from_seq: u64
+}
+
+/// Cancels the scheduled messages with these sequence numbers.
+@derive(Eq)
+pub struct CancelBatch {
+    config: sb_core.ConnectionConfig
+    entity: str
+    seqs: Vec<u64>
+}
+
+fn run_find_scheduled(request: ScheduledRequest) -> LiveResult needs { sb_core.ServiceBusRead } {
+    try {
+        let page = sb_core.scheduled_page(request.entity, request.from_seq)?
+        .FindScheduled { request: request.clone(), page, error: "" }
+    } catch { e => .FindScheduled { request: request.clone(), page: sb_core.ScheduledPage {}, error: sb_core.error_text(e) } }
+}
+
+fn run_cancel_batch(batch: CancelBatch) -> LiveResult needs { sb_core.ServiceBusWrite } {
+    let report = sb_core.ServiceBusWrite.cancel_scheduled(batch.entity, batch.seqs) catch {
+        e => sb_core.CancelReport { stopped: sb_core.error_text(e) }
+    }
+    .CancelScheduled { batch: batch.clone(), report }
+}

@@ -18,7 +18,13 @@ pub fn live_entity_settings(
     cfg: sb_core.ConnectionConfig,
     path: str,
 ) -> Vec<sb_core.EntitySetting> needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
-    sb_core.parse_settings(read_entry(cfg, path)?)
+    let out = sb_core.parse_settings(read_entry(cfg, path)?)
+    for s in mut out {
+        if !sb_core.is_forwarding(s.name) { continue }
+        // One of another namespace stays a whole address.
+        if (try target_path(cfg, s.value)) is .Ok(target) { s.value = target.clone() }
+    }
+    out
 }
 
 /// Azure refuses to create an entity that exists, as the request has no `If-Match`.
@@ -28,7 +34,8 @@ pub fn live_create_entity(
     path: str,
     settings: Vec<sb_core.EntitySetting>,
 ) needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
-    let request = put_entry(cfg, path, sb_core.entity_entry(kind, settings)?)?
+    let entry = sb_core.entity_entry(kind, addressed(cfg, settings)?)?
+    let request = with_proof(cfg, put_entry(cfg, path, entry)?, entry)?
     let _ = send_management(request) catch {
         sb_core.SbError.EntityNotFound { .. } if kind == .Subscription => fail sb_core.SbError.EntityNotFound { path: sb_core.send_target(path) }
         sb_core.SbError.Refused { detail } if detail == CONFLICT => fail sb_core.SbError.Refused { detail: "$path already exists" }
@@ -43,16 +50,10 @@ pub fn live_update_entity(
     changes: Vec<sb_core.EntitySetting>,
 ) needs { http.Client, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     let entry = read_entry(cfg, path)?
-    let changed = sb_core.change_settings(entry, changes)?
+    let changed = sb_core.change_settings(entry, addressed(cfg, changes)?)?
     let request = put_entry(cfg, path, changed)?
     request = with_header(move request, "If-Match", "*")?
-    // Azure wants proof that the user may also write to where this entity forwards its messages.
-    for pair in [("ForwardTo", "ServiceBusSupplementaryAuthorization"), ("ForwardDeadLetteredMessagesTo", "ServiceBusDlqSupplementaryAuthorization")] {
-        let (setting, header) = pair
-        let target = sb_core.setting_value(changed, setting) ?? ""
-        if target.is_empty() { continue }
-        request = with_header(move request, header, authorization_for(cfg, path_in_url(target))?)?
-    }
+    request = with_proof(cfg, move request, changed)?
     let _ = send_management(request) catch {
         sb_core.SbError.Refused { detail } if detail == CONFLICT => fail sb_core.SbError.Refused { detail: "another change to $path is still running" }
         e => fail explain_refusal(cfg, e)
@@ -157,12 +158,43 @@ fn entity_url(cfg: sb_core.ConnectionConfig, path: str) -> str fails { sb_core.S
     "${management_base(cfg)}/$path?api-version=2021-05"
 }
 
-/// `https://ns/a/b` as `a/b`; a plain path stays as it is.
-priv fn path_in_url(url: str) -> str {
-    let scheme = url.find("://") catch { NotFound => return url.clone() }
-    let rest = url[(scheme + 3)..].clone()
-    let slash = rest.find("/") catch { NotFound => return "" }
-    sb_core.trim_entity_path(rest[slash..].clone())
+/// `settings` with the full address of every place to forward to.
+priv fn addressed(cfg: sb_core.ConnectionConfig, settings: Vec<sb_core.EntitySetting>) -> Vec<sb_core.EntitySetting> fails { sb_core.SbError } {
+    let out = settings.clone()
+    for s in mut out {
+        if sb_core.is_forwarding(s.name) && !s.value.is_empty() { s.value = "sb://${cfg.endpoint_host}/${target_path(cfg, s.value)?}" }
+    }
+    out
+}
+
+/// Azure wants proof that the user may also write to where the entity forwards its messages.
+priv fn with_proof(cfg: sb_core.ConnectionConfig, move request: http.ClientRequest, entry: str) -> http.ClientRequest needs { std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
+    for pair in [("ForwardTo", "ServiceBusSupplementaryAuthorization"), ("ForwardDeadLetteredMessagesTo", "ServiceBusDlqSupplementaryAuthorization")] {
+        let (setting, header) = pair
+        let target = sb_core.setting_value(entry, setting) ?? ""
+        if target.is_empty() { continue }
+        request = with_header(move request, header, authorization_for(cfg, target_path(cfg, target)?)?)?
+    }
+    request
+}
+
+/// The entity path of a forwarding target, given as a path or an address. A token is only ever made
+/// for this namespace, whatever host the address names.
+priv fn target_path(cfg: sb_core.ConnectionConfig, target: str) -> str fails { sb_core.SbError } {
+    let path = sb_core.trim_entity_path(target)
+    let scheme = target.find("://") catch { NotFound => 0 }
+    if scheme > 0 {
+        let rest = target[(scheme + 3)..].clone()
+        let slash = rest.find("/") catch { NotFound => rest.len() }
+        let host = rest[0..slash].clone()
+        let port = host.find(":") catch { NotFound => host.len() }
+        if !std.text.eq_ignore_ascii_case(host[0..port].clone(), cfg.endpoint_host) {
+            fail sb_core.SbError.Refused { detail: "it forwards to another namespace ($host), which BusMender cannot change" }
+        }
+        path = sb_core.trim_entity_path(rest[slash..].clone())
+    }
+    if !sb_core.is_entity_path(path) { fail sb_core.SbError.Refused { detail: "'$target' is not a queue or topic" } }
+    path
 }
 
 fn with_header(move request: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { sb_core.SbError } {

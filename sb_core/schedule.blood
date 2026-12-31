@@ -43,3 +43,75 @@ priv fn delay_secs(t: str) -> Option<i64> {
 pub fn utc_text(ms: u64) -> str {
     std.time.format_rfc3339(std.time.Timestamp { ns: (ms / 1000).to_i64() * 1_000_000_000 })
 }
+
+/// The most scheduled messages that cancelling all of them takes at once.
+pub const CANCEL_ALL_MAX: u64 = 5000
+/// Messages read at a time when looking for the scheduled ones.
+pub const SCHEDULED_PAGE: u32 = 500
+/// Scheduled messages cancelled over one connection.
+pub const CANCEL_BATCH: u64 = 50
+
+pub struct ScheduledAt {
+    seq: u64
+    due: str
+}
+
+/// The scheduled messages among the next ones of a queue.
+pub struct ScheduledPage {
+    found: Vec<ScheduledAt> = []
+    /// Where to read on; 0 when the end was reached.
+    next_seq: u64 = 0
+}
+
+pub fn scheduled_page(entity: str, from_seq: u64) -> ScheduledPage needs { ServiceBusRead } fails { SbError } {
+    let msgs = peek_up_to(entity, .Active, from_seq, SCHEDULED_PAGE)?
+    let page = ScheduledPage {}
+    for m in msgs {
+        if !m.scheduled_for_utc.is_empty() { page.found.push(ScheduledAt { seq: m.sequence_number, due: m.scheduled_for_utc.clone() }) }
+    }
+    if msgs.len() == SCHEDULED_PAGE.to_u64() { page.next_seq = msgs[msgs.len() - 1].sequence_number + 1 }
+    page
+}
+
+/// The scheduled messages that cancelling all of them would cancel.
+@derive(std.Default)
+pub struct ScheduledList {
+    seqs: Vec<u64> = []
+    first_due: str = ""
+    last_due: str = ""
+    /// There are more than `CANCEL_ALL_MAX`.
+    more: bool = false
+}
+
+pub fn ScheduledList.add(mut l: ScheduledList, found: Vec<ScheduledAt>) {
+    for f in found {
+        if l.seqs.len() == CANCEL_ALL_MAX {
+            l.more = true
+            return
+        }
+        l.seqs.push(f.seq)
+        // `utc_text` and peeked times have one form, so they sort as text.
+        if l.first_due.is_empty() || f.due.cmp(l.first_due) == .Less { l.first_due = f.due.clone() }
+        if l.last_due.is_empty() || f.due.cmp(l.last_due) == .Greater { l.last_due = f.due.clone() }
+    }
+}
+
+pub fn find_scheduled(entity: str) -> ScheduledList needs { ServiceBusRead } fails { SbError } {
+    let list = ScheduledList {}
+    let from: u64 = 0
+    loop {
+        let page = scheduled_page(entity, from)?
+        list.add(page.found)
+        if list.more || page.next_seq == 0 { break }
+        from = page.next_seq
+    }
+    list
+}
+
+/// Why the scheduled messages of `entity` cannot be looked up, or nothing.
+pub fn cancel_all_problem(entity: str, entities: Vec<EntityInfo>) -> str {
+    let target = send_target(entity)
+    let topic = target != entity || entities.any({ e => e.kind == .Topic && std.text.eq_ignore_ascii_case(e.path, entity) })
+    if !topic { return "" }
+    "Azure does not list what is scheduled on a topic, so cancel those by their number: busmender cancel $target --seq <number> --yes"
+}

@@ -1,0 +1,268 @@
+namespace sb_app
+
+/// Searches for scheduled messages that run at once.
+const MAX_SCANS: u32 = 1
+
+/// What the user does in the dialog that cancels all scheduled messages.
+pub enum CancelAllAct {
+    Ask
+    SetName { text: str }
+    Confirm
+    Stop
+}
+
+/// Cancels every scheduled message of a queue.
+@derive(std.Default)
+pub struct CancelAll {
+    /// Where it runs, whatever namespace is opened meanwhile.
+    config: sb_core.ConnectionConfig = sb_core.ConnectionConfig {}
+    entity: str = ""
+    /// What the user typed to confirm; must equal `entity`.
+    typed: str = ""
+    /// Tells the answers of this dialog from those of an earlier one.
+    id: u64 = 0
+    found: sb_core.ScheduledList = sb_core.ScheduledList {}
+    scanning: bool = false
+    /// The next page to read has yet to be asked for.
+    wants_page: bool = false
+    from_seq: u64 = 0
+    /// Why the scheduled messages could not be looked up.
+    error: str = ""
+    /// How many of those found were tried.
+    done: u64 = 0
+    cancelled: u64 = 0
+    delivered: u64 = 0
+    /// The message that may or may not be cancelled, or 0.
+    uncertain: u64 = 0
+    running: bool = false
+    stopping: bool = false
+}
+
+fn AppState.on_cancel_all(mut s: AppState, move act: CancelAllAct) {
+    match move act {
+        .Ask => { s.ask_cancel_all() }
+        .SetName { text } => { s.cancel_all.typed = text }
+        .Confirm => { s.start_cancel_all() }
+        .Stop => { s.stop_cancel_all() }
+    }
+}
+
+/// Whether the queue is known to have no scheduled messages. Only Azure and the sample data count them.
+fn AppState.has_nothing_scheduled(s: AppState) -> bool {
+    if s.config.mode == .Emulator { return false }
+    if s.messages.any({ m => !m.scheduled_for_utc.is_empty() }) { return false }
+    let .Some(e) = s.selected_entity_info() else { return false }
+    e.scheduled_count == 0
+}
+
+priv fn AppState.block_cancel_all(mut s: AppState, why: str, error: bool) {
+    s.status_text = why.clone()
+    s.status_is_error = error
+}
+
+priv fn AppState.ask_cancel_all(mut s: AppState) {
+    if s.read_only {
+        s.modal = .None
+        s.block_cancel_all(READ_ONLY_NOTE, true)
+        return
+    }
+    let .Some(e) = s.selected_entity_info() else { return }
+    if e.kind != .Queue || s.write_must_wait() { return }
+    if s.has_nothing_scheduled() {
+        s.modal = .None
+        s.block_cancel_all("${e.path} has no scheduled messages", false)
+        return
+    }
+    s.last_scan_id += 1
+    s.cancel_all = CancelAll { config: s.config.clone(), entity: e.path.clone(), id: s.last_scan_id }
+    s.modal = .CancelAll
+    if s.config.mode != .Demo {
+        s.cancel_all.scanning = true
+        s.cancel_all.wants_page = true
+        return
+    }
+    try {
+        let found: Vec<sb_core.ScheduledAt> = []
+        for m in s.mem_store.peek(e.path, .Active, 0, std.u32.MAX)? {
+            if !m.scheduled_for_utc.is_empty() { found.push(sb_core.ScheduledAt { seq: m.sequence_number, due: m.scheduled_for_utc.clone() }) }
+        }
+        s.cancel_all.found.add(found)
+    } catch { e => { s.cancel_all.error = sb_core.error_text(e) } }
+}
+
+/// The next page to read, while the dialog is open.
+fn AppState.take_scan_job(mut s: AppState) -> Option<sb_client.LiveJob> {
+    if s.modal != .CancelAll || !s.cancel_all.wants_page || s.scans_running >= MAX_SCANS { return .None }
+    s.cancel_all.wants_page = false
+    s.scans_running += 1
+    let c = s.cancel_all
+    .Some(.FindScheduled { request: sb_client.ScheduledRequest { id: c.id, config: c.config.clone(), entity: c.entity.clone(), from_seq: c.from_seq } })
+}
+
+fn AppState.apply_scheduled_page(mut s: AppState, request: sb_client.ScheduledRequest, page: sb_core.ScheduledPage, error: str) {
+    s.scans_running -= 1
+    if request.id != s.cancel_all.id || !s.cancel_all.scanning { return }
+    s.cancel_all.found.add(page.found)
+    s.cancel_all.error = error.clone()
+    if !error.is_empty() || page.next_seq == 0 || s.cancel_all.found.more {
+        s.cancel_all.scanning = false
+        return
+    }
+    s.cancel_all.from_seq = page.next_seq
+    s.cancel_all.wants_page = true
+}
+
+fn AppState.can_cancel_all(s: AppState) -> bool {
+    let c = s.cancel_all
+    s.can_write() && !c.scanning && c.error.is_empty() && !c.found.seqs.is_empty() && c.typed.trim() == c.entity
+}
+
+priv fn AppState.start_cancel_all(mut s: AppState) {
+    if s.read_only {
+        s.modal = .None
+        s.block_cancel_all(READ_ONLY_NOTE, true)
+        return
+    }
+    if !s.can_cancel_all() || s.write_must_wait() { return }
+    s.modal = .None
+    if s.cancel_all.config != s.config {
+        s.block_cancel_all("Another namespace was opened, so nothing was cancelled", true)
+        return
+    }
+    s.cancel_all.running = true
+    if s.config.mode != .Demo {
+        s.cancel_next_batch()
+        return
+    }
+    let error = ""
+    for seq in s.cancel_all.found.seqs.clone() {
+        try {
+            s.mem_store.cancel_scheduled(s.cancel_all.entity, seq)?
+            s.cancel_all.cancelled += 1
+        } catch {
+            sb_core.SbError.MessageNotFound { .. } => { s.cancel_all.delivered += 1 }
+            e => {
+                error = sb_core.error_text(e)
+                break
+            }
+        }
+        s.cancel_all.done += 1
+    }
+    s.reload_demo_entities()
+    s.reload_demo_messages()
+    s.end_cancel_all(error)
+}
+
+priv fn AppState.cancel_next_batch(mut s: AppState) {
+    let total = s.cancel_all.found.seqs.len()
+    let done = s.cancel_all.done
+    let seqs = s.cancel_all.found.seqs.slice(done, std.num.min(done + sb_core.CANCEL_BATCH, total))
+    s.pending_cancel_all = .Some(sb_client.CancelBatch { config: s.cancel_all.config.clone(), entity: s.cancel_all.entity.clone(), seqs })
+    s.status_text = "Cancelling scheduled messages of ${s.cancel_all.entity}, $done of $total so far..."
+    s.status_is_error = false
+}
+
+fn AppState.apply_cancel_batch(mut s: AppState, batch: sb_client.CancelBatch, r: sb_core.CancelReport) {
+    s.write_running = false
+    s.cancel_all.cancelled += r.cancelled.len()
+    s.cancel_all.delivered += r.refused.len()
+    s.cancel_all.uncertain = r.uncertain
+    s.cancel_all.done += batch.seqs.len()
+    let stopped = !r.stopped.is_empty() || r.uncertain != 0
+    if !stopped && !s.cancel_all.stopping && s.cancel_all.done < s.cancel_all.found.seqs.len() {
+        s.cancel_next_batch()
+        return
+    }
+    s.end_cancel_all(r.stopped)
+    s.refresh_emptied(batch.config, batch.entity)
+}
+
+/// Starts no other batch. One that is already running is finished first.
+fn AppState.stop_cancel_all(mut s: AppState) {
+    if !s.cancel_all.running { return }
+    if s.pending_cancel_all is .Some(b) {
+        let batch = b.clone()
+        s.pending_cancel_all = .None
+        s.end_cancel_all("")
+        s.refresh_emptied(batch.config, batch.entity)
+        return
+    }
+    s.cancel_all.stopping = true
+    s.status_text = "Stopping once the current batch is finished..."
+    s.status_is_error = false
+}
+
+/// Reports how it went. `error` is why it could not go on, if anything.
+priv fn AppState.end_cancel_all(mut s: AppState, error: str) {
+    let c = std.mem.take(mut s.cancel_all)
+    let text = "Cancelled ${scheduled_messages(c.cancelled)} of ${c.entity}"
+    if c.delivered > 0 { text = "$text. ${with_commas(c.delivered)} had already been delivered" }
+    let early = c.done < c.found.seqs.len() || c.uncertain != 0 || !error.is_empty()
+    if early { text = "$text. Stopped before the end" }
+    if c.uncertain != 0 { text = "$text. #${c.uncertain} may or may not be cancelled" }
+    if c.found.more && !early { text = "$text. More are scheduled; run it again for the rest" }
+    s.status_text = if error.is_empty() { text } else { "$text: $error" }
+    s.status_is_error = !error.is_empty() || c.uncertain != 0
+}
+
+/// `n` with a comma between the thousands.
+fn with_commas(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = "${1000 + n % 1000}"
+    "${with_commas(n / 1000)},${rest[1..]}"
+}
+
+priv fn scheduled_messages(n: u64) -> str {
+    if n == 1 { "1 scheduled message" } else { "${with_commas(n)} scheduled messages" }
+}
+
+/// What the search has found, or why it failed.
+fn AppState.cancel_all_summary(s: AppState) -> Vec<str> {
+    let c = s.cancel_all
+    let n = c.found.seqs.len()
+    if !c.error.is_empty() { return ["Could not look for them: ${c.error}"] }
+    if c.scanning { return ["Looking… ${with_commas(n)} found"] }
+    if n == 0 { return ["${c.entity} has no scheduled messages."] }
+    let lines: Vec<str> = [scheduled_messages(n)]
+    if n == 1 {
+        lines.push("Delivery: ${c.found.first_due}")
+    } else {
+        lines.push("First delivery: ${c.found.first_due}")
+        lines.push("Last delivery: ${c.found.last_due}")
+    }
+    if c.found.more { lines.push("There are more than ${with_commas(sb_core.CANCEL_ALL_MAX)}. The rest stay, and you can run this again for them.") }
+    lines
+}
+
+fn draw_cancel_all_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
+    let (backdrop_st, card_st) = dialog_styles(mut v)
+    let title_st = text_style(mut v, col_text(), font_bold(15.0))
+    let sub_st = text_style(mut v, col_text_secondary(), font_regular(12.0))
+    let warn_st = text_style(mut v, col_alert(), font_regular(12.0))
+    let c = s.cancel_all
+    let lines = s.cancel_all_summary()
+    let line_st = text_style(mut v, if c.error.is_empty() { col_text() } else { col_red() }, font_regular(12.5))
+
+    v.col("ca_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        close_on_escape(mut v)
+        v.col("ca_card", ui.Box { w: ui.Sizing.fixed(560.0), h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.text("ca_title", fit_text(mut v, "Cancel all scheduled messages of ${c.entity}?", font_bold(15.0), 520.0), title_st)
+            draw_where(s, mut v)
+            for i in 0..lines.len() {
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text_box("ca_line", lines[i], .Fill, .Hug, line_st) }
+            }
+            if !c.found.seqs.is_empty() {
+                v.col("ca_warn", ui.Box { w: .Fill, h: .Hug, style: warning_box_style(mut v) }) { mut v =>
+                    v.text_box("ca_txt", "They are deleted for good and will never be delivered. Export them first if you may need them.", .Fill, .Hug, warn_st)
+                }
+                v.text("ca_ask", "Type ${c.entity} to confirm:", sub_st)
+                v.field("ca_name", c.entity, c.typed, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, c.typed) }, { move text => Msg.CancelAll { act: .SetName { text } } })
+            }
+            v.row("ca_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.spacer("ca_sp", .Fill, .Hug)
+                v.button_styled("ca_keep", "Keep Them", btn_secondary_style(mut v), .CloseModal)
+                v.button_styled("ca_go", "Cancel All", btn_danger_style(mut v, s.can_cancel_all()), .CancelAll { act: .Confirm })
+            }
+        }
+    }
+}

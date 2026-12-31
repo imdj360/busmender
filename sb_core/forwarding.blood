@@ -1,0 +1,59 @@
+namespace sb_core
+
+/// The values of `Status` that an entity of this kind can have.
+pub fn statuses(kind: EntityKind) -> Vec<str> {
+    match kind {
+        .Queue => ["Active", "Disabled", "SendDisabled", "ReceiveDisabled"]
+        .Topic => ["Active", "Disabled", "SendDisabled"]
+        .Subscription => ["Active", "Disabled", "ReceiveDisabled"]
+    }
+}
+
+/// A status as the user reads it.
+pub fn status_word(status: str) -> str {
+    match status {
+        "Active" => "Working"
+        "Disabled" => "Paused"
+        "SendDisabled" => "No sending"
+        "ReceiveDisabled" => "No receiving"
+        _ => status.clone()
+    }
+}
+
+/// What to mark an entity with that does not fully work; empty for one that does.
+pub fn status_mark(status: str) -> str {
+    match status {
+        "Disabled" | "SendDisabled" | "ReceiveDisabled" => status_word(status)
+        _ => ""
+    }
+}
+
+/// The settings that BusMender carries to a copy without showing them.
+priv fn hidden_names() -> Vec<str> {
+    ["MaxSizeInMegabytes", "DuplicateDetectionHistoryTimeWindow", "AutoDeleteOnIdle", "EnablePartitioning", "UserMetadata", "EnableBatchedOperations", "DeadLetteringOnFilterEvaluationExceptions", "MaxMessageSizeInKilobytes"]
+}
+
+/// The largest size that can be asked for on the Standard tier, before partitioning.
+const STANDARD_MAX_MB: u64 = 5120
+const PARTITIONS: u64 = 16
+
+/// What to create another entity with, from the settings that were read of one.
+pub fn settings_for_copy(read: Vec<EntitySetting>) -> Vec<EntitySetting> {
+    let partitioned = read.any { s => s.name == "EnablePartitioning" && s.value == "true" }
+    let out: Vec<EntitySetting> = []
+    for s in read {
+        if s.name == "Status" { continue }
+        let copy = s.clone()
+        let size = if s.name == "MaxSizeInMegabytes" { std.num.parse_u64(s.value) ?? 0 } else { 0 }
+        // Azure reports the size of all partitions together, but is asked for that of one.
+        if partitioned && size > STANDARD_MAX_MB { copy.value = "${size / PARTITIONS}" }
+        out.push(copy)
+    }
+    out
+}
+
+/// The part of `settings_for_copy` that the user does not see.
+pub fn hidden_settings(read: Vec<EntitySetting>) -> Vec<EntitySetting> {
+    let hidden = hidden_names()
+    settings_for_copy(read).filter { s => hidden.contains(s.name) }
+}

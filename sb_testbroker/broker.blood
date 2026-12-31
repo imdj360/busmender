@@ -47,6 +47,8 @@ pub struct BrokerOptions {
     pausing: bool = false
     /// Active message 2 is scheduled, and the others were once.
     second_scheduled: bool = false
+    /// Answer a cancellation with "too many requests".
+    busy_cancels: bool = false
     /// Answer a copy of message 3 with a `rejected` outcome, and accept the others.
     reject_third: bool = false
     /// Pause for 600 ms once, after the first 100 kB.
@@ -84,7 +86,8 @@ pub fn Broker.start(o: BrokerOptions) -> Broker needs { MockBrokerNative } {
     if o.trickled_releases { flags += 32768 }
     if o.idle_limit { flags += 65536 }
     if o.odd_props { flags += 131072 }
-    flags += o.busy_peeks.to_u32() * 262144
+    if o.busy_cancels { flags += 262144 }
+    flags += o.busy_peeks.to_u32() * 1048576
     let port: u16 = 0
     let handle = MockBrokerNative.start(o.dlq_messages, o.active_messages, o.body_size, o.sender_credit_delay_ms, flags, mut port)
     assert handle != 0

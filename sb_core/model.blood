@@ -51,6 +51,8 @@ pub struct EntityInfo {
     requires_session: bool = false
     duplicate_detection: DuplicateDetection = .Unknown
     max_size_mb: u64 = 1024
+    /// Azure's word for whether it works, such as `Disabled`; empty when it was not told.
+    status: str = ""
 }
 
 /// Message counts of one entity.

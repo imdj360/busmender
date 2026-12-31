@@ -59,6 +59,7 @@ priv fn draw_window(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             .DeleteMessages => draw_delete_messages_modal(s, mut v)
             .Import => draw_import_modal(s, mut v)
             .CopyAcross => draw_copy_across_modal(s, mut v)
+            .CancelAll => draw_cancel_all_modal(s, mut v)
             .None => ()
         }
     }
@@ -116,6 +117,9 @@ priv fn draw_status_bar(s: AppState, mut v: ui.View<Msg>) needs { Look } {
         }
         if s.purge.running {
             v.button_styled("st_stop_purge", if s.purge.stopping { "Stopping…" } else { "Stop" }, small_button_style(mut v, !s.purge.stopping), .StopPurge)
+        }
+        if s.cancel_all.running {
+            v.button_styled("st_stop_cancel", if s.cancel_all.stopping { "Stopping…" } else { "Stop" }, small_button_style(mut v, !s.cancel_all.stopping), .CancelAll { act: .Stop })
         }
         v.spacer("st_sp", .Fill, .Hug)
         v.text("st_cap", "${s.access_label()}  •", meta_st)
@@ -383,11 +387,13 @@ priv fn draw_entity_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             if f.loading {
                 if f.error.is_empty() { v.text("ef_loading", "Reading the settings...", note_st) }
             } else {
+                if !f.is_new() { draw_entity_status(mut v, f) }
                 v.row("ef_values", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                     if f.kind != .Topic { draw_entity_field(mut v, FieldLabel { label: "Lock duration", hint: "1m" }, f.lock, .Lock) }
                     draw_entity_field(mut v, FieldLabel { label: "Messages expire after", hint: if f.is_new() { "default" } else { "14d, or never" } }, f.ttl, .Ttl)
                     if f.kind != .Topic { draw_entity_field(mut v, FieldLabel { label: "Max deliveries", hint: "10" }, f.max_delivery, .MaxDelivery) }
                 }
+                if f.kind != .Topic { draw_entity_forwarding(mut v, f) }
                 if f.kind != .Topic {
                     draw_entity_option(mut v, "ef_dle", "Dead-letter expired messages", f.dead_letter_expired, true, .DeadLetterExpired)
                     draw_entity_option(mut v, "ef_ses", "Require sessions", f.sessions, f.is_new(), .Sessions)
@@ -397,11 +403,14 @@ priv fn draw_entity_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
                 }
                 v.text("ef_fixed", if f.is_new() { "Sessions and duplicate detection cannot be changed later." } else { "Azure cannot change sessions and duplicate detection of an existing entity." }, note_st)
             }
-            if !f.error.is_empty() { v.text("ef_error", f.error, text_style(mut v, col_red(), font_regular(12.0))) }
+            let copy_note = s.copy_note()
+            if !copy_note.is_empty() { v.text_box("ef_copied", copy_note, .Fill, .Hug, note_st) }
+            if !f.error.is_empty() { v.text_box("ef_error", f.error, .Fill, .Hug, text_style(mut v, col_red(), font_regular(12.0))) }
             if s.read_only { v.text("ef_ro", "Read-Only is on, so nothing can be saved.", note_st) }
             v.row("ef_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 if !f.is_new() {
                     v.button_styled("ef_delete", "Delete…", btn_danger_style(mut v, s.can_write()), .AskDeleteEntity { path: f.path.clone() })
+                    v.button_styled("ef_like", "New With These Settings…", if s.read_only || f.loading { btn_primary_style(mut v, false) } else { btn_secondary_style(mut v) }, .EntityExtra { act: .NewLike })
                 }
                 v.spacer("ef_sp", .Fill, .Hug)
                 v.button_styled("ef_cancel", if s.read_only { "Close" } else { "Cancel" }, btn_secondary_style(mut v), .CloseModal)

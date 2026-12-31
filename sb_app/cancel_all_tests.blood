@@ -1,0 +1,249 @@
+namespace sb_app
+
+fn AppState.cancel_all_act(mut s: AppState, move act: CancelAllAct) {
+    send_msg(mut s, .CancelAll { act })
+}
+
+fn queue_with_scheduled(count: u64) -> AppState {
+    let s = live_state(1u16, "orders")
+    s.sub_queue = .Active
+    s.messages = []
+    for e in mut s.entities { if e.path == "orders" { e.scheduled_count = count } }
+    s
+}
+
+fn AppState.take_scan(mut s: AppState) -> sb_client.ScheduledRequest {
+    if s.take_live_job() is .Some(.FindScheduled { request }) { return request.clone() }
+    assert false
+    sb_client.ScheduledRequest { id: 0, config: s.config.clone(), entity: "", from_seq: 0 }
+}
+
+fn page_of(first: u64, count: u64, next_seq: u64) -> sb_core.ScheduledPage {
+    let page = sb_core.ScheduledPage { next_seq }
+    for i in 0..count { page.found.push(sb_core.ScheduledAt { seq: first + i, due: "2030-01-01T00:00:00Z" }) }
+    page
+}
+
+fn AppState.answer_scan(mut s: AppState, request: sb_client.ScheduledRequest, page: sb_core.ScheduledPage, error: str) {
+    s.apply_live_result(.FindScheduled { request: request.clone(), page: page.clone(), error: error.clone() })
+}
+
+/// Asks, answers the search with `count` messages and confirms.
+fn AppState.confirm_cancel_all(mut s: AppState, count: u64) {
+    s.cancel_all_act(.Ask)
+    let request = s.take_scan()
+    s.answer_scan(request, page_of(1, count, 0), "")
+    s.cancel_all_act(.SetName { text: "orders" })
+    s.cancel_all_act(.Confirm)
+}
+
+fn AppState.take_cancel(mut s: AppState) -> sb_client.CancelBatch {
+    if s.take_live_job() is .Some(.CancelScheduled { batch }) { return batch.clone() }
+    assert false
+    sb_client.CancelBatch { config: s.config.clone(), entity: "", seqs: [] }
+}
+
+fn AppState.answer_cancel(mut s: AppState, batch: sb_client.CancelBatch, report: sb_core.CancelReport) {
+    s.apply_live_result(.CancelScheduled { batch: batch.clone(), report: report.clone() })
+}
+
+fn all_cancelled(batch: sb_client.CancelBatch) -> sb_core.CancelReport {
+    sb_core.CancelReport { cancelled: batch.seqs.clone() }
+}
+
+test "the search reads page after page and says how many it found" {
+    let s = queue_with_scheduled(1500)
+    s.cancel_all_act(.Ask)
+    assert s.modal == .CancelAll
+    let first = s.take_scan()
+    assert first.entity == "orders" && first.from_seq == 0
+    assert s.take_live_job() is .None && s.is_working()
+    s.answer_scan(first, page_of(1, 500, 501), "")
+    assert s.cancel_all_summary()[0] == "Looking… 500 found"
+    let second = s.take_scan()
+    assert second.from_seq == 501
+    s.answer_scan(second, page_of(501, 700, 0), "")
+    assert s.cancel_all_summary() == ["1,200 scheduled messages", "First delivery: 2030-01-01T00:00:00Z", "Last delivery: 2030-01-01T00:00:00Z"]
+    assert s.take_live_job() is .None && !s.is_working()
+}
+
+test "nothing is cancelled until the search is done and the name is typed" {
+    let s = queue_with_scheduled(3)
+    s.cancel_all_act(.Ask)
+    s.cancel_all_act(.SetName { text: "orders" })
+    s.cancel_all_act(.Confirm)
+    assert s.modal == .CancelAll && s.pending_cancel_all is .None
+    let request = s.take_scan()
+    s.answer_scan(request, page_of(1, 3, 0), "")
+    s.cancel_all_act(.SetName { text: "order" })
+    s.cancel_all_act(.Confirm)
+    assert s.modal == .CancelAll && s.pending_cancel_all is .None
+    s.cancel_all_act(.SetName { text: " orders " })
+    s.cancel_all_act(.Confirm)
+    assert s.modal == .None && s.take_cancel().seqs == [1, 2, 3]
+}
+
+test "a search that fails says why and cancels nothing" {
+    let s = queue_with_scheduled(3)
+    s.cancel_all_act(.Ask)
+    let request = s.take_scan()
+    s.answer_scan(request, page_of(1, 0, 0), "connection lost")
+    assert s.cancel_all_summary() == ["Could not look for them: connection lost"]
+    s.cancel_all_act(.SetName { text: "orders" })
+    assert !s.can_cancel_all()
+}
+
+test "closing the dialog ends the search, and a late answer is ignored" {
+    let s = queue_with_scheduled(900)
+    s.cancel_all_act(.Ask)
+    let old = s.take_scan()
+    send_msg(mut s, .CloseModal)
+    assert s.take_live_job() is .None
+    s.cancel_all_act(.Ask)
+    assert s.take_live_job() is .None
+    s.answer_scan(old, page_of(1, 500, 501), "")
+    assert s.cancel_all.found.seqs.is_empty()
+    assert s.take_scan().from_seq == 0
+}
+
+test "scheduled messages are cancelled in batches of 50" {
+    let s = queue_with_scheduled(120)
+    s.confirm_cancel_all(120)
+    let first = s.take_cancel()
+    assert first.entity == "orders" && first.seqs.len() == 50 && first.seqs[0] == 1
+    assert !s.can_write()
+    s.answer_cancel(first, all_cancelled(first))
+    assert s.status_text.contains("50 of 120")
+    let second = s.take_cancel()
+    assert second.seqs[0] == 51
+    s.answer_cancel(second, all_cancelled(second))
+    let third = s.take_cancel()
+    assert third.seqs.len() == 20
+    s.answer_cancel(third, all_cancelled(third))
+    assert !s.cancel_all.running && s.can_write()
+    assert s.status_text == "Cancelled 120 scheduled messages of orders" && !s.status_is_error
+    assert s.take_read().keep_status
+}
+
+test "messages delivered meanwhile are counted, not reported as an error" {
+    let s = queue_with_scheduled(3)
+    s.confirm_cancel_all(3)
+    let batch = s.take_cancel()
+    s.answer_cancel(batch, sb_core.CancelReport { cancelled: [1], refused: [2, 3], refusal: "Messages not found." })
+    assert s.status_text == "Cancelled 1 scheduled message of orders. 2 had already been delivered" && !s.status_is_error
+}
+
+test "an unclear cancellation stops and is named" {
+    let s = queue_with_scheduled(120)
+    s.confirm_cancel_all(120)
+    let batch = s.take_cancel()
+    s.answer_cancel(batch, sb_core.CancelReport { cancelled: [1, 2], uncertain: 3, stopped: "no answer" })
+    assert s.pending_cancel_all is .None && !s.cancel_all.running && s.status_is_error
+    assert s.status_text == "Cancelled 2 scheduled messages of orders. Stopped before the end. #3 may or may not be cancelled: no answer"
+}
+
+test "cancelling all can be stopped, also by locking writes" {
+    let s = queue_with_scheduled(120)
+    s.confirm_cancel_all(120)
+    let batch = s.take_cancel()
+    s.cancel_all_act(.Stop)
+    assert s.cancel_all.stopping
+    s.answer_cancel(batch, all_cancelled(batch))
+    assert s.pending_cancel_all is .None && !s.cancel_all.running
+    assert s.status_text == "Cancelled 50 scheduled messages of orders. Stopped before the end"
+
+    let locked = queue_with_scheduled(120)
+    locked.confirm_cancel_all(120)
+    send_msg(mut locked, .ToggleReadOnly)
+    assert locked.pending_cancel_all is .None && !locked.cancel_all.running
+}
+
+test "other changes wait while all are cancelled" {
+    let s = queue_with_scheduled(3)
+    s.confirm_cancel_all(3)
+    s.sub_queue = .DeadLetter
+    send_msg(mut s, .AskPurge)
+    assert s.modal == .None && s.status_text.contains("not finished")
+}
+
+test "read-only mode and another namespace block cancelling all" {
+    let s = queue_with_scheduled(3)
+    s.read_only = true
+    s.cancel_all_act(.Ask)
+    assert s.modal == .None && s.status_is_error
+
+    let moved = queue_with_scheduled(3)
+    moved.cancel_all_act(.Ask)
+    let request = moved.take_scan()
+    moved.answer_scan(request, page_of(1, 3, 0), "")
+    moved.cancel_all_act(.SetName { text: "orders" })
+    send_msg(mut moved, .ConnectDemo)
+    moved.read_only = false
+    moved.cancel_all_act(.Confirm)
+    assert moved.pending_cancel_all is .None && !moved.cancel_all.running && moved.status_is_error
+}
+
+test "a cancellation stays with its namespace" {
+    let s = queue_with_scheduled(60)
+    s.confirm_cancel_all(60)
+    let batch = s.take_cancel()
+    send_msg(mut s, .ConnectDemo)
+    s.answer_cancel(batch, all_cancelled(batch))
+    assert s.take_cancel().config == batch.config
+}
+
+test "more than 5000 are not all taken" {
+    let s = queue_with_scheduled(6000)
+    s.cancel_all_act(.Ask)
+    let request = s.take_scan()
+    s.answer_scan(request, page_of(1, 5001, 5002), "")
+    assert s.take_live_job() is .None
+    assert s.cancel_all_summary()[0] == "5,000 scheduled messages"
+    assert s.cancel_all_summary()[3].contains("more than 5,000")
+}
+
+test "the menu offers it for a queue that may have scheduled messages" {
+    let empty = queue_with_scheduled(0)
+    empty.config.mode = .AzureCloud
+    empty.cancel_all_act(.Ask)
+    assert empty.modal == .None && empty.status_text == "orders has no scheduled messages"
+    let uncounted = queue_with_scheduled(0)
+    uncounted.cancel_all_act(.Ask)
+    assert uncounted.modal == .CancelAll
+
+    let item = menu_id().child("btn_cancel_all")
+    let s = demo_window()
+    send_msg(mut s, .OpenMenu)
+    assert demo_scene(s).rect_of(item) is .Some(_)
+    send_msg(mut s, .SelectEntity { path: "order-events/Subscriptions/billing-sub" })
+    send_msg(mut s, .OpenMenu)
+    assert demo_scene(s).rect_of(item) is .None
+}
+
+test "the demo cancels all scheduled messages" {
+    let s = demo_window()
+    s.read_only = false
+    send_msg(mut s, .SelectSubQueue { sq: .Active })
+    s.cancel_all_act(.Ask)
+    assert s.cancel_all_summary()[0] == "1 scheduled message"
+    s.cancel_all_act(.SetName { text: "orders" })
+    s.cancel_all_act(.Confirm)
+    assert s.status_text == "Cancelled 1 scheduled message of orders" && !s.status_is_error
+    assert !(s.messages.any { m => !m.scheduled_for_utc.is_empty() })
+}
+
+test "the cancel all dialog fits in the smallest window" {
+    let s = queue_with_scheduled(6000)
+    s.parked = [Namespace { id: 9, config: sb_core.ConnectionConfig.demo() }]
+    s.cancel_all_act(.Ask)
+    let request = s.take_scan()
+    s.answer_scan(request, page_of(1, 5001, 5002), "")
+    let scene = ui.Scene.open<Msg>(1024, 960.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    let card_id = ui.Id.root().child("root").child("ca_backdrop").child("ca_card")
+    let .Some(card) = scene.rect_of(card_id) else { assert false; return }
+    assert card.y >= 0.0 && card.bottom() <= 600.0
+    let .Some(go) = scene.rect_of(card_id.child("ca_btns").child("ca_go")) else { assert false; return }
+    assert go.bottom() <= card.bottom()
+}

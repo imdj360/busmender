@@ -53,7 +53,7 @@ test "an update of an entity that forwards messages is authorised for the target
 test "a description without attributes is still an entity" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused") } {
         http.ClientStubCtrl.on_get("/orders", 200, ENTRY.replace("<QueueDescription xmlns=\"x\">", "<QueueDescription>"))
-        assert live_entity_settings(cloud_config(""), "orders")?.len() == 2
+        assert live_entity_settings(cloud_config(""), "orders")?.len() == 3
     }
 }
 

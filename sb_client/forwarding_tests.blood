@@ -1,0 +1,69 @@
+namespace sb_client
+
+const DLQ_HEADER: str = "ServiceBusDlqSupplementaryAuthorization"
+const FORWARD_HEADER: str = "ServiceBusSupplementaryAuthorization"
+const HOST_URL: str = "https://test-ns.servicebus.windows.net"
+
+priv fn forwarding_entry(target: str) -> str { ENTRY.replace("<UserMetadata>", "<ForwardTo>$target</ForwardTo><UserMetadata>") }
+
+test "forwarding is read as the path in this namespace, and other hosts stay whole" {
+    for pair in [
+        ("$HOST_URL/a/b", "a/b"), ("sb://TEST-NS.servicebus.windows.net/other/", "other"), ("sb://test-ns.servicebus.windows.net:5671/q", "q"),
+        ("sb://evil.example.com/q", "sb://evil.example.com/q"),
+    ] {
+        let (url, shown) = pair
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused") } {
+            http.ClientStubCtrl.on_get("/orders", 200, forwarding_entry(url))
+            assert live_entity_settings(cloud_config(""), "orders")?.contains(setting("ForwardTo", shown))
+        }
+    }
+}
+
+test "turning forwarding on writes the full address and proves access to both targets" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        http.ClientStubCtrl.on_get("/orders", 200, ENTRY)
+        http.ClientStubCtrl.on(.Put, .Target { target: "/orders?api-version=2021-05" }, 200, ENTRY)
+        sb_core.ServiceBusAdmin.update_entity("orders", [setting("ForwardTo", "other"), setting("ForwardDeadLetteredMessagesTo", "dead")])?
+        let sent = http.ClientStubCtrl.requests()[1].clone()
+        assert sent_body(sent).contains("<ForwardTo>sb://test-ns.servicebus.windows.net/other</ForwardTo>")
+        assert sent_body(sent).contains("<ForwardDeadLetteredMessagesTo>sb://test-ns.servicebus.windows.net/dead</ForwardDeadLetteredMessagesTo>")
+        assert (sent.headers.get(FORWARD_HEADER) ?? "").contains("%2Fother&")
+        assert (sent.headers.get(DLQ_HEADER) ?? "").contains("%2Fdead&")
+    }
+}
+
+test "with a signed-in account, the proof is its token" {
+    let cfg = sb_core.ConnectionConfig { mode: .AzureCloud, endpoint_host: "test-ns.servicebus.windows.net", uses_entra: true }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("tok"), BrokerAdmin(cfg) } {
+        http.ClientStubCtrl.on(.Put, .Target { target: "/q?api-version=2021-05" }, 201, ENTRY)
+        sb_core.ServiceBusAdmin.create_entity(.Queue, "q", [setting("ForwardTo", "other")])?
+        let sent = http.ClientStubCtrl.requests()[0].clone()
+        assert sent.headers.get(FORWARD_HEADER) is .Some("Bearer tok")
+        assert no_header(sent, DLQ_HEADER)
+        assert sent_body(sent).contains("<ForwardTo>sb://test-ns.servicebus.windows.net/other</ForwardTo>")
+    }
+}
+
+test "turning forwarding off removes it and needs no proof" {
+    let entry = forwarding_entry("$HOST_URL/other")
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        http.ClientStubCtrl.on_get("/orders", 200, entry)
+        http.ClientStubCtrl.on(.Put, .Target { target: "/orders?api-version=2021-05" }, 200, entry)
+        sb_core.ServiceBusAdmin.update_entity("orders", [setting("ForwardTo", "")])?
+        let sent = http.ClientStubCtrl.requests()[1].clone()
+        assert sent_body(sent) == ENTRY
+        assert no_header(sent, FORWARD_HEADER)
+    }
+}
+
+test "a target of another namespace gets no token and nothing is sent" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        http.ClientStubCtrl.on_get("/orders", 200, forwarding_entry("https://evil.example.com/other"))
+        let r = try sb_core.ServiceBusAdmin.update_entity("orders", [setting("LockDuration", "PT30S")])
+        assert "$r".contains("evil.example.com") && "$r".contains("another namespace")
+        assert http.ClientStubCtrl.request_count() == 1
+        let made = try sb_core.ServiceBusAdmin.create_entity(.Queue, "q", [setting("ForwardTo", "sb://evil.example.com/x")])
+        assert made.is_err()
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}

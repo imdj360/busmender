@@ -1,0 +1,125 @@
+namespace sb_cli
+
+/// Remembers every setting that was asked for.
+priv layer NotedSettings(): sb_core.ServiceBusAdmin, SettingNotes {
+    let notes: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn create_entity(kind: sb_core.EntityKind, path: str, settings: Vec<sb_core.EntitySetting>) fails { sb_core.SbError } {
+        note_down(notes, "create $path $kind")
+        for s in settings { note_down(notes, "${s.name}=${s.value}") }
+    }
+    fn update_entity(path: str, changes: Vec<sb_core.EntitySetting>) fails { sb_core.SbError } {
+        note_down(notes, "update $path")
+        for s in changes { note_down(notes, "${s.name}=${s.value}") }
+    }
+    fn delete_entity(path: str) fails { sb_core.SbError } { note_down(notes, "delete $path") }
+    fn put_rule(path: str, rule: sb_core.SubscriptionRule, replace: bool) fails { sb_core.SbError } { note_down(notes, "rule $path") }
+    fn delete_rule(path: str, name: str) fails { sb_core.SbError } { note_down(notes, "rule $path") }
+    fn noted() -> Vec<str> { std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(notes, |mut n: Vec<str>| { n.clone() }) }
+}
+
+priv fn note_down(notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>, line: str) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(notes, |mut n: Vec<str>| { n.push(line.clone()) })
+}
+
+priv service SettingNotes {
+    fn noted() -> Vec<str>
+}
+
+priv fn settings_store() -> sb_core.MemStore fails { sb_core.SbError } {
+    let s = demo_store()
+    s.update_entity("orders", [sb_core.EntitySetting { name: "Status", value: "Disabled" }, sb_core.EntitySetting { name: "ForwardTo", value: "inventory-sync" }])?
+    s
+}
+
+priv fn act(line: str) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusAdmin } fails { sb_core.SbError, UsageError } {
+    let call = parse_args(line.split(" "))?
+    assert call.command.manages()
+    run_manage(call)?
+}
+
+priv fn look(line: str) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError, UsageError } {
+    let call = parse_args(line.split(" "))?
+    assert !call.command.manages() && !call.command.changes()
+    run_command(call, true)?
+}
+
+test "settings are shown in the words of the command line" {
+    provide { sb_core.MemRead(settings_store()?) } {
+        let out = look("settings orders")?.text
+        assert out.contains("status") && out.contains("paused")
+        assert out.contains("lock") && out.contains("1m") && out.contains("never")
+        assert out.contains("forward-to") && out.contains("inventory-sync")
+        let json = look("settings orders --json")?.text
+        assert json.contains("\"status\": \"paused\"") && json.contains("\"forwardTo\": \"inventory-sync\"")
+        assert json.contains("\"forwardDeadLettersTo\": null") && json.contains("\"maxDeliveries\": 10") && json.contains("\"sessions\": false")
+        let topic = look("settings order-events")?.text
+        assert !topic.contains("lock") && !topic.contains("forward")
+    }
+}
+
+test "a change is only told until --yes" {
+    provide { sb_core.MemRead(settings_store()?), NotedSettings } {
+        let line = "change-settings orders --status active --forward-to none --forward-dead-letters-to dedup --lock 30s --expire never --max-deliveries 10"
+        let out = look(line)?
+        assert out.note == ASK_CONFIRMATION
+        assert out.text.starts_with("Would change orders:")
+        assert out.text.contains("status: paused → active") && out.text.contains("forward-to: inventory-sync → none")
+        assert out.text.contains("lock: 1m → 30s") && out.text.contains("forward-dead-letters-to: none → dedup")
+        // Already so.
+        assert !out.text.contains("expire") && !out.text.contains("max-deliveries")
+        assert SettingNotes.noted().is_empty()
+        assert act("$line --yes")?.text.starts_with("Changed orders:")
+        assert SettingNotes.noted() == ["update orders", "Status=Active", "ForwardTo=", "ForwardDeadLetteredMessagesTo=dedup", "LockDuration=PT30S"]
+        assert act("change-settings orders --status paused --yes")?.text == "Nothing to change in orders."
+        assert SettingNotes.noted().len() == 5
+    }
+}
+
+test "what an entity cannot have is refused before anything is sent" {
+    provide { sb_core.MemRead(settings_store()?), NotedSettings } {
+        for line in [
+            "change-settings order-events --lock 1m --yes", "change-settings order-events --forward-to orders --yes",
+            "change-settings order-events --status no-receiving --yes", "change-settings order-events/Subscriptions/billing-sub --status no-sending --yes",
+            "change-settings orders --forward-to Orders --yes", "change-settings nope --status paused --yes",
+        ] {
+            let refused: Option<Output> = try act(line)
+            assert refused is .None
+        }
+        assert SettingNotes.noted().is_empty()
+    }
+}
+
+test "create takes the settings of another entity" {
+    let store = settings_store()?
+    store.update_entity("orders", [sb_core.EntitySetting { name: "MaxSizeInMegabytes", value: "81920" }, sb_core.EntitySetting { name: "EnablePartitioning", value: "true" }])?
+    provide { sb_core.MemRead(store), NotedSettings } {
+        assert act("create orders-2 --like orders")?.text == "Created orders-2 with the settings of orders."
+        let noted = SettingNotes.noted()
+        assert noted[0] == "create orders-2 EntityKind.Queue"
+        assert noted.contains("ForwardTo=inventory-sync") && noted.contains("MaxSizeInMegabytes=5120")
+        for n in noted { assert !n.starts_with("Status=") }
+        let sub = act("create order-events/Subscriptions/audit --like order-events/Subscriptions/billing-sub")?
+        assert sub.note == "The filters of order-events/Subscriptions/billing-sub are not copied."
+        assert SettingNotes.noted().contains("create order-events/Subscriptions/audit EntityKind.Subscription")
+        assert act("create events-2 --like order-events")?.text.starts_with("Created events-2")
+        assert SettingNotes.noted().contains("create events-2 EntityKind.Topic")
+        for line in ["create a --like order-events/Subscriptions/billing-sub", "create order-events/Subscriptions/x --like orders", "create a --like nope"] {
+            let refused: Option<Output> = try act(line)
+            assert refused is .None
+        }
+    }
+}
+
+test "unclear settings commands are refused" {
+    for pair in [
+        ("change-settings orders", "what to change"), ("change-settings orders --status off", "--status"), ("change-settings orders --lock soon", "--lock"),
+        ("change-settings orders --expire x", "--expire"), ("change-settings orders --max-deliveries 0", "--max-deliveries"),
+        ("change-settings orders --forward-to a?b", "--forward-to"), ("create a", "--like"), ("create --like orders", "name the new"),
+        ("create a?b --like orders", "letters"), ("settings orders --status paused", "does not apply"),
+        ("change-settings orders --status paused --yes --demo", "demo data"), ("create a --like orders --demo", "demo data"),
+    ] {
+        let (line, reason) = pair
+        assert usage_error(line).contains(reason)
+    }
+}

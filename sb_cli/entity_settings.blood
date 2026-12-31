@@ -1,0 +1,197 @@
+namespace sb_cli
+
+/// One setting as the command line shows it.
+priv struct Shown {
+    azure: str
+    /// The word for it in text output, the same as the option that changes it.
+    label: str
+    key: str
+}
+
+priv fn shown_settings() -> Vec<Shown> {
+    [
+        Shown { azure: "Status", label: "status", key: "status" },
+        Shown { azure: "LockDuration", label: "lock", key: "lockDuration" },
+        Shown { azure: "DefaultMessageTimeToLive", label: "expire", key: "timeToLive" },
+        Shown { azure: "MaxDeliveryCount", label: "max-deliveries", key: "maxDeliveries" },
+        Shown { azure: "ForwardTo", label: "forward-to", key: "forwardTo" },
+        Shown { azure: "ForwardDeadLetteredMessagesTo", label: "forward-dead-letters-to", key: "forwardDeadLettersTo" },
+        Shown { azure: "DeadLetteringOnMessageExpiration", label: "dead-letter-expired", key: "deadLetterExpired" },
+        Shown { azure: "RequiresSession", label: "sessions", key: "sessions" },
+        Shown { azure: "RequiresDuplicateDetection", label: "duplicate-detection", key: "duplicateDetection" },
+        Shown { azure: "MaxSizeInMegabytes", label: "max-size-mb", key: "maxSizeMb" },
+        Shown { azure: "DuplicateDetectionHistoryTimeWindow", label: "duplicate-window", key: "duplicateWindow" },
+        Shown { azure: "DeadLetteringOnFilterEvaluationExceptions", label: "dead-letter-filter-errors", key: "deadLetterFilterErrors" },
+        Shown { azure: "EnableBatchedOperations", label: "batched-operations", key: "batchedOperations" },
+        Shown { azure: "EnablePartitioning", label: "partitioned", key: "partitioned" },
+        Shown { azure: "AutoDeleteOnIdle", label: "delete-when-idle", key: "deleteWhenIdle" },
+        Shown { azure: "MaxMessageSizeInKilobytes", label: "max-message-size-kb", key: "maxMessageSizeKb" },
+        Shown { azure: "UserMetadata", label: "metadata", key: "metadata" },
+    ]
+}
+
+/// The words of `--status`, and what Azure calls them.
+const STATUS_WORDS: [(str, str); 4] = [("active", "Active"), ("paused", "Disabled"), ("no-sending", "SendDisabled"), ("no-receiving", "ReceiveDisabled")]
+
+pub fn status_of_word(word: str) -> Option<str> {
+    for pair in STATUS_WORDS {
+        let (typed, azure) = pair
+        if typed == word { return .Some(azure.clone()) }
+    }
+    .None
+}
+
+priv fn setting_of(settings: Vec<sb_core.EntitySetting>, name: str) -> str {
+    for s in settings { if s.name == name { return s.value.clone() } }
+    ""
+}
+
+/// Queues and subscriptions have a lock, topics do not.
+priv fn is_topic(settings: Vec<sb_core.EntitySetting>) -> bool { setting_of(settings, "LockDuration").is_empty() }
+
+priv fn value_text(name: str, value: str) -> str {
+    if sb_core.is_forwarding(name) { return if value.is_empty() { "none" } else { value.clone() } }
+    if name == "Status" {
+        for pair in STATUS_WORDS {
+            let (typed, azure) = pair
+            if azure == value { return typed.clone() }
+        }
+    }
+    if name == "LockDuration" || name == "DefaultMessageTimeToLive" || name == "DuplicateDetectionHistoryTimeWindow" || name == "AutoDeleteOnIdle" {
+        return sb_core.duration_text(value)
+    }
+    if value == "true" { return "yes" }
+    if value == "false" { return "no" }
+    if name == "UserMetadata" { return sb_core.decoded(value) }
+    value.clone()
+}
+
+fn show_settings(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let settings = sb_core.ServiceBusRead.entity_settings(entity)?
+    let present: Vec<Shown> = []
+    for s in shown_settings() {
+        // Azure leaves forwarding out when it is not set.
+        if !setting_of(settings, s.azure).is_empty() || (sb_core.is_forwarding(s.azure) && !is_topic(settings)) {
+            present.push(Shown { azure: s.azure.clone(), label: s.label.clone(), key: s.key.clone() })
+        }
+    }
+    if !json {
+        let rows: Vec<Vec<str>> = [["SETTING", "VALUE"]]
+        for s in present { rows.push([s.label.clone(), printable(value_text(s.azure, setting_of(settings, s.azure)))]) }
+        return Output { text: table(rows) }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for s in present {
+        let value = setting_of(settings, s.azure)
+        if value.is_empty() {
+            w.field_null(s.key)
+        } else if value == "true" || value == "false" {
+            w.field_bool(s.key, value == "true")
+        } else if s.azure == "MaxDeliveryCount" || s.azure == "MaxSizeInMegabytes" || s.azure == "MaxMessageSizeInKilobytes" {
+            w.field_u64(s.key, std.num.parse_u64(value) ?? 0)
+        } else {
+            w.field_str(s.key, value_text(s.azure, value))
+        }
+    }
+    w.end_object()
+    Output { text: pretty(w.finish()) }
+}
+
+/// One setting that would be different, in the words of the command line.
+priv struct Difference {
+    label: str
+    from: str
+    to: str
+}
+
+/// The changes that are not so already, and what each means. Refuses what the entity cannot have.
+priv fn differences(entity: str, changes: Vec<sb_core.EntitySetting>) -> (Vec<sb_core.EntitySetting>, Vec<Difference>) needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let settings = sb_core.ServiceBusRead.entity_settings(entity)?
+    let topic = is_topic(settings)
+    let subscription = sb_core.send_target(entity) != entity
+    let needed: Vec<sb_core.EntitySetting> = []
+    let told: Vec<Difference> = []
+    for c in changes {
+        let label = ""
+        for s in shown_settings() { if s.azure == c.name { label = s.label.clone() } }
+        if topic && c.name != "Status" && c.name != "DefaultMessageTimeToLive" {
+            fail sb_core.SbError.Refused { detail: "$entity is a topic, which has no $label" }
+        }
+        if c.name == "Status" {
+            let kind: sb_core.EntityKind = if topic { .Topic } else if subscription { .Subscription } else { .Queue }
+            if !sb_core.statuses(kind).contains(c.value) {
+                fail sb_core.SbError.Refused { detail: "$entity cannot be ${value_text(c.name, c.value)}" }
+            }
+        }
+        if sb_core.is_forwarding(c.name) && std.text.eq_ignore_ascii_case(c.value, entity) {
+            fail sb_core.SbError.Refused { detail: "$entity cannot forward to itself" }
+        }
+        let from = value_text(c.name, setting_of(settings, c.name))
+        let to = value_text(c.name, c.value)
+        if std.text.eq_ignore_ascii_case(from, to) { continue }
+        needed.push(c.clone())
+        told.push(Difference { label, from, to })
+    }
+    (needed, told)
+}
+
+priv fn told_change(entity: str, told: Vec<Difference>, done: bool, json: bool) -> str {
+    if json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str(if done { "changed" } else { "wouldChange" }, entity)
+        w.key("changes")
+        w.begin_array()
+        for d in told {
+            w.begin_object()
+            w.field_str("setting", d.label)
+            w.field_str("from", d.from)
+            w.field_str("to", d.to)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return pretty(w.finish())
+    }
+    if told.is_empty() { return "Nothing to change in ${printable(entity)}." }
+    let out = "${if done { "Changed" } else { "Would change" }} ${printable(entity)}:"
+    for d in told { out.push("\n  ${d.label}: ${printable(d.from)} → ${printable(d.to)}") }
+    out
+}
+
+fn preview_settings_change(entity: str, changes: Vec<sb_core.EntitySetting>, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let (_, told) = differences(entity, changes)?
+    Output { text: told_change(entity, told, false, json), note: if told.is_empty() { "" } else { ASK_CONFIRMATION.clone() } }
+}
+
+fn change_entity_settings(entity: str, changes: Vec<sb_core.EntitySetting>, json: bool) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusAdmin } fails { sb_core.SbError } {
+    let (needed, told) = differences(entity, changes)?
+    if !needed.is_empty() { sb_core.ServiceBusAdmin.update_entity(entity, needed)? }
+    Output { text: told_change(entity, told, true, json) }
+}
+
+fn create_like(path: str, like: str, json: bool) -> Output needs { sb_core.ServiceBusRead, sb_core.ServiceBusAdmin } fails { sb_core.SbError } {
+    let settings = sb_core.ServiceBusRead.entity_settings(like)?
+    let subscription = sb_core.send_target(like) != like
+    if subscription != (sb_core.send_target(path) != path) {
+        let detail = if subscription {
+            "$like is a subscription: name the new one as <topic>/Subscriptions/<name>"
+        } else {
+            "$like is not a subscription, so it cannot be copied to one"
+        }
+        fail sb_core.SbError.Refused { detail }
+    }
+    let kind: sb_core.EntityKind = if subscription { .Subscription } else if is_topic(settings) { .Topic } else { .Queue }
+    sb_core.ServiceBusAdmin.create_entity(kind, path, sb_core.settings_for_copy(settings))?
+    let note = if subscription { "The filters of ${printable(like)} are not copied." } else { "" }
+    if json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("created", path)
+        w.field_str("like", like)
+        w.end_object()
+        return Output { text: pretty(w.finish()), note }
+    }
+    Output { text: "Created ${printable(path)} with the settings of ${printable(like)}.", note }
+}

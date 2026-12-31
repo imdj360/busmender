@@ -1,0 +1,70 @@
+namespace sb_cli
+
+/// `orders` with `count` scheduled messages numbered as the test broker numbers its own.
+priv fn scheduled_store(count: u64) -> sb_core.MemStore {
+    let store = demo_store()
+    for b in mut store.buckets {
+        if b.entity.path != "orders" { continue }
+        b.active = [sb_core.ServiceBusMessage { sequence_number: 1 }]
+        for i in 0..count {
+            b.active.push(sb_core.ServiceBusMessage { sequence_number: 1001 + i, scheduled_for_utc: "2030-01-0${1 + i % 9}T00:00:00Z" })
+        }
+    }
+    store
+}
+
+test "without --yes cancelling all only says how many" {
+    provide { sb_core.MemRead(scheduled_store(3)) } {
+        let out = run_command(parse_args("cancel orders --all".split(" "))?, true)?
+        assert out.text == "Would cancel 3 scheduled messages on orders, due from 2030-01-01T00:00:00Z to 2030-01-03T00:00:00Z. This deletes them for good."
+        assert out.note.contains("--yes")
+        assert run_command(parse_args("cancel orders --all --json".split(" "))?, true)?.text.contains("\"wouldCancel\": 3")
+        let none = run_command(parse_args("cancel payments --all".split(" "))?, true)?
+        assert none.text == "payments has no scheduled messages." && none.note == ""
+    }
+}
+
+test "without --yes more than 5000 are not all counted" {
+    provide { sb_core.MemRead(scheduled_store(5001)) } {
+        let out = run_command(parse_args("cancel orders --all".split(" "))?, true)?
+        assert out.text.starts_with("Would cancel 5000 scheduled messages") && out.text.contains("More than 5000 are scheduled")
+    }
+}
+
+test "all scheduled messages cannot be cancelled on a topic" {
+    provide { sb_core.MemRead(demo_store()) } {
+        for entity in ["order-events", "order-events/Subscriptions/billing-sub"] {
+            let out = try run_command(parse_args(["cancel", entity.clone(), "--all"])?, true)
+            let .Err(e) = out else { assert false; return }
+            assert sb_core.error_text(e).contains("Azure does not list what is scheduled on a topic")
+        }
+    }
+}
+
+test "all scheduled messages are cancelled in batches" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{})
+        defer b.stop()
+        provide { sb_core.MemRead(scheduled_store(61)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            for _ in 0..60 { let _ = change("send orders --body hi --at 2h")? }
+            let out = change("cancel orders --all --yes")?
+            assert out.text == "Cancelled 60 of 61 scheduled messages on orders." && !out.failed
+            assert out.note == "1 had already been delivered."
+            assert b.scheduled() == 0
+        }
+    }
+}
+
+test "cancelling all stops when Azure says no" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ busy_cancels: true })
+        defer b.stop()
+        provide { sb_core.MemRead(scheduled_store(60)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let out = change("cancel orders --all --yes")?
+            assert out.failed && out.text == "Cancelled 0 of 60 scheduled messages on orders."
+            assert out.note.starts_with("Stopped early: too many requests")
+            let json = change("cancel orders --all --yes --json")?
+            assert json.failed && json.text.contains("\"cancelled\": 0") && json.text.contains("too many requests")
+        }
+    }
+}

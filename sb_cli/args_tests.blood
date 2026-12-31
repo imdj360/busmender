@@ -36,9 +36,12 @@ test "scheduling and cancelling have their own options" {
     let .Send { at, .. } = parsed("send orders --body x --at 2h")?.command else { assert false; return }
     assert at is .Some("2h")
     assert parsed("cancel orders --seq 5,6,5 --yes")?.command == .Cancel { entity: "orders", seqs: [5, 6], confirmed: true }
-    assert usage_error("cancel orders --yes") == "--seq is missing; it takes the numbers of the scheduled messages to cancel"
+    assert usage_error("cancel orders --yes") == "--seq is missing; it takes the numbers of the scheduled messages to cancel, or use --all"
     assert usage_error("cancel orders --seq 1 --seq 2") == "--seq can be given once; separate the numbers with commas"
-    assert usage_error("cancel orders --all") == "--all does not apply to 'cancel'"
+    assert parsed("cancel orders --all")?.command == .CancelAll { entity: "orders", confirmed: false }
+    assert parsed("cancel orders --all --yes")?.command.changes()
+    assert !parsed("cancel orders --all")?.command.changes()
+    assert usage_error("cancel orders --all --seq 1") == "choose one of --seq and --all"
     assert usage_error("cancel orders --seq 1 --yes --demo") == "the demo data cannot be changed from here"
     assert usage_error("peek orders --at 2h") == "--at does not apply to 'peek'"
 }
@@ -48,8 +51,11 @@ test "asking for help wins" {
     assert parsed("help")?.command == .Help
     assert parsed("peek orders --help")?.command == .Help
     assert parsed("saved")?.command == .Saved
-    assert parsed("mcp --saved prod")? == Invocation { command: .Mcp { allow_changes: false }, source: .Saved { name: "prod" } }
-    assert parsed("mcp --allow-changes")?.command == .Mcp { allow_changes: true }
+    assert parsed("mcp --saved prod")? == Invocation { command: .Mcp { allow_changes: false, allow_deletes: false }, source: .Saved { name: "prod" } }
+    assert parsed("mcp --allow-changes")?.command == .Mcp { allow_changes: true, allow_deletes: false }
+    assert parsed("mcp --allow-deletes")?.command == .Mcp { allow_changes: true, allow_deletes: true }
+    assert usage_error("mcp --allow-deletes --demo") == "the demo data cannot be changed from here"
+    assert usage_error("list --allow-deletes") == "--allow-deletes does not apply to 'list'"
     assert usage_error("mcp --allow-changes --demo") == "the demo data cannot be changed from here"
     assert usage_error("list --allow-changes") == "--allow-changes does not apply to 'list'"
 }

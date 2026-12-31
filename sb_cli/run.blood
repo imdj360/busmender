@@ -15,16 +15,19 @@ pub struct Output {
 pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let json = call.json
     match call.command {
-        .Help | .Saved | .Mcp { .. } | .Send { .. } | .Import { .. } | .AddFilter { .. } | .ChangeFilter { .. } | .CopyAcross { .. } => Output { text: "" }
+        .Help | .Saved | .Mcp { .. } | .Send { .. } | .Import { .. } | .AddFilter { .. } | .ChangeFilter { .. } | .CopyAcross { .. } | .Create { .. } => Output { text: "" }
         .Replay { entity, pick, first, .. } => preview_replay(plan_replay(entity, pick, first)?, json)
         .Purge { entity, sub_queue, seqs, .. } if !seqs.is_empty() => preview_chosen(entity, sub_queue, seqs, json)?
         .Purge { entity, sub_queue: .DeadLetter, .. } => preview_purge(entity, json)?
         .Purge { entity, .. } => preview_empty(entity, json)?
         .Move { entity, sub_queue, target, .. } => preview_move(entity, sub_queue, target, json)?
         .Cancel { entity, seqs, .. } => preview_cancel(entity, seqs, json)
+        .CancelAll { entity, .. } => preview_cancel_all(entity, json)?
         .Filters { entity } => list_filters(entity, json)?
         .DeleteFilter { entity, name, .. } => preview_delete_filter(entity, name, json)?
         .Delete { entity, .. } => preview_delete(entity, json)?
+        .Settings { entity } => show_settings(entity, json)?
+        .ChangeSettings { entity, changes, .. } => preview_settings_change(entity, changes, json)?
         .List { filter } => {
             let entities = sb_core.ServiceBusRead.list_entities()?.filter { e => sb_core.entity_matches(e, filter) }
             Output { text: if json { entities_to_json(entities, counts_known) } else { entity_table(entities, counts_known) } }

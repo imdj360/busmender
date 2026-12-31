@@ -1,0 +1,159 @@
+namespace sb_app
+
+priv fn extra_setting(name: str, value: str) -> sb_core.EntitySetting {
+    sb_core.EntitySetting { name: name.clone(), value: value.clone() }
+}
+
+/// Opens the settings of `path` with what Azure would describe, plus `more`.
+priv fn opened(path: str, more: Vec<sb_core.EntitySetting>) -> AppState {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .EditEntity { path: path.clone() })
+    let .Some(.ReadSettings { request }) = s.take_live_job() else { assert false; return s }
+    let settings: Vec<sb_core.EntitySetting> = [
+        extra_setting("LockDuration", "PT1M"), extra_setting("RequiresSession", "false"), extra_setting("DefaultMessageTimeToLive", "PT1.5S"),
+        extra_setting("DeadLetteringOnMessageExpiration", "true"), extra_setting("MaxDeliveryCount", "7"), extra_setting("Status", "Active"),
+    ]
+    for x in more { settings.push(x.clone()) }
+    s.apply_live_result(.ReadSettings { request, error: "", settings })
+    s
+}
+
+priv fn updates(mut s: AppState) -> Vec<sb_core.EntitySetting> {
+    send_msg(mut s, .SubmitEntity)
+    let .Update { settings } = s.take_change().action else { assert false; return [] }
+    settings.clone()
+}
+
+priv fn entity_card() -> ui.Id { ui.Id.root().child("root").child("ent_backdrop").child("ent_card") }
+
+test "choosing a status changes only that" {
+    let s = opened("orders", [])
+    assert s.entity_form.status == "Active"
+    send_msg(mut s, .EntityExtra { act: .SetStatus { status: "SendDisabled" } })
+    let want: Vec<sb_core.EntitySetting> = [extra_setting("Status", "SendDisabled")]
+    assert updates(mut s) == want
+}
+
+test "forwarding is shown, set and removed" {
+    let s = opened("orders", [extra_setting("ForwardTo", "orders-retry")])
+    assert s.entity_form.forward_to == "orders-retry" && s.entity_form.forward_dead.is_empty()
+    send_msg(mut s, .SetEntityField { field: .ForwardTo, text: "" })
+    send_msg(mut s, .SetEntityField { field: .ForwardDead, text: " /dedup " })
+    let want: Vec<sb_core.EntitySetting> = [extra_setting("ForwardTo", ""), extra_setting("ForwardDeadLetteredMessagesTo", "dedup")]
+    assert updates(mut s) == want
+}
+
+test "an entity cannot forward to itself or to a bad name" {
+    for (field, target) in [(EntityField.ForwardTo, "Orders"), (.ForwardDead, "orders"), (.ForwardTo, "a b")] {
+        let s = opened("orders", [])
+        send_msg(mut s, .SetEntityField { field, text: target.clone() })
+        send_msg(mut s, .SubmitEntity)
+        assert s.modal == .Entity && !s.entity_form.error.is_empty()
+        assert s.take_live_job() is .None
+    }
+}
+
+test "a new queue can forward from the start" {
+    let s = live_state(1u16, "orders")
+    send_msg(mut s, .NewEntity)
+    send_msg(mut s, .SetEntityField { field: .Name, text: "in" })
+    send_msg(mut s, .SetEntityField { field: .ForwardTo, text: "orders" })
+    send_msg(mut s, .SubmitEntity)
+    let .Create { settings, .. } = s.take_change().action else { assert false; return }
+    assert settings.contains(extra_setting("ForwardTo", "orders"))
+    for x in settings { assert x.name != "ForwardDeadLetteredMessagesTo" && x.name != "Status" }
+}
+
+test "a new entity with these settings gets all of them but the name and status" {
+    let s = opened("orders", [
+        extra_setting("ForwardTo", "dedup"), extra_setting("MaxSizeInMegabytes", "81920"), extra_setting("EnablePartitioning", "true"),
+        extra_setting("UserMetadata", "a &amp; b"),
+    ])
+    send_msg(mut s, .SetEntityField { field: .MaxDelivery, text: "99" })
+    send_msg(mut s, .EntityExtra { act: .NewLike })
+    let f = s.entity_form.clone()
+    // The settings of the entity, not what was typed over them.
+    assert s.modal == .Entity && f.is_new() && f.name.is_empty() && f.max_delivery == "7" && f.forward_to == "dedup" && f.dead_letter_expired
+    assert s.copy_note().contains("does not show")
+    send_msg(mut s, .SetEntityField { field: .Name, text: "orders-2" })
+    send_msg(mut s, .SubmitEntity)
+    let c = s.take_change()
+    let .Create { kind, settings } = c.action else { assert false; return }
+    assert kind == .Queue && c.path == "orders-2"
+    for wanted in [
+        ("LockDuration", "PT1M"), ("DefaultMessageTimeToLive", "PT1.5S"), ("MaxDeliveryCount", "7"), ("DeadLetteringOnMessageExpiration", "true"),
+        ("ForwardTo", "dedup"), ("MaxSizeInMegabytes", "5120"), ("EnablePartitioning", "true"), ("UserMetadata", "a &amp; b"),
+    ] {
+        let (name, value) = wanted
+        assert settings.contains(extra_setting(name, value))
+    }
+    for x in settings { assert x.name != "Status" }
+}
+
+test "a copy of a subscription says that its filters stay behind" {
+    let s = live_state(1u16, "orders")
+    s.entities.push(sb_core.EntityInfo { kind: .Subscription, name: "b", path: "order-events/Subscriptions/b", parent_topic: "order-events" })
+    send_msg(mut s, .EditEntity { path: "order-events/Subscriptions/b" })
+    let .Some(.ReadSettings { request }) = s.take_live_job() else { assert false; return }
+    let settings: Vec<sb_core.EntitySetting> = [extra_setting("LockDuration", "PT1M"), extra_setting("MaxDeliveryCount", "10")]
+    s.apply_live_result(.ReadSettings { request, error: "", settings })
+    send_msg(mut s, .EntityExtra { act: .NewLike })
+    assert s.entity_form.kind == .Subscription && s.entity_form.topic == "order-events"
+    assert s.copy_note() == "The filters of the subscription are not copied."
+}
+
+test "read-only mode does not start a copy" {
+    let s = opened("orders", [])
+    s.read_only = true
+    send_msg(mut s, .EntityExtra { act: .NewLike })
+    assert !s.entity_form.is_new()
+}
+
+test "a paused queue is marked, and peeking it says why" {
+    let s = demo_window()
+    s.read_only = false
+    send_msg(mut s, .EditEntity { path: "orders" })
+    send_msg(mut s, .EntityExtra { act: .SetStatus { status: "Disabled" } })
+    send_msg(mut s, .SubmitEntity)
+    assert s.status_text.contains("paused") || s.status_text.contains("disabled")
+    let scene = demo_scene(s)
+    let ix = 0u64
+    while ix < s.entities.len() && s.entities[ix].path != "orders" { ix += 1 }
+    assert scene.rect_of(sidebar_list().child("queues_sec").index(ix).child("e_mark")) is .Some(_)
+    assert scene.rect_of(ui.Id.root().child("root").child("app_root").child("main_body").child("queue_area").child("queue_bar").child("ent_mark")) is .Some(_)
+    send_msg(mut s, .EditEntity { path: "orders" })
+    assert s.entity_form.status == "Disabled"
+}
+
+test "a failed live peek of a paused queue mentions it" {
+    let s = live_state(1u16, "orders")
+    for e in mut s.entities { if e.path == "orders" { e.status = "Disabled" } }
+    assert s.paused_note("connection failed: x") == "connection failed: x (orders is paused)"
+    for e in mut s.entities { if e.path == "orders" { e.status = "SendDisabled" } }
+    assert s.paused_note("x") == "x"
+}
+
+test "the settings dialog with everything fits in the smallest window" {
+    let s = opened("orders", [extra_setting("ForwardTo", "dedup"), extra_setting("ForwardDeadLetteredMessagesTo", "orders-retry"), extra_setting("MaxSizeInMegabytes", "1024")])
+    s.parked = [Namespace { id: 9, config: sb_core.ConnectionConfig.demo() }]
+    s.entity_form.error = "Could not change orders: Service Bus refused: a very long reason that wraps onto a second line of this dialog, as Azure likes to explain itself"
+    for copying in [false, true] {
+        if copying { send_msg(mut s, .EntityExtra { act: .NewLike }); s.entity_form.error = "Enter a name" }
+        let scene = ui.Scene.open<Msg>(1024, 960.0, 600.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+        let .Some(card) = scene.rect_of(entity_card()) else { assert false; return }
+        assert card.y >= 0.0 && card.bottom() <= 600.0
+        let .Some(go) = scene.rect_of(entity_card().child("ef_btns").child("ef_go")) else { assert false; return }
+        assert go.bottom() <= card.bottom() && go.right() <= card.right()
+    }
+}
+
+test "a subscription of a topic in the sidebar and the topic itself show their mark" {
+    let s = demo_window()
+    for e in mut s.entities { if e.path.starts_with("order-events") { e.status = "SendDisabled" } }
+    let scene = demo_scene(s)
+    let ix = 0u64
+    while ix < s.entities.len() && s.entities[ix].path != "order-events" { ix += 1 }
+    assert scene.rect_of(sidebar_list().child("topics_sec").index(1000 + ix).child("t_toggle").child("t_mark")) is .Some(_)
+}

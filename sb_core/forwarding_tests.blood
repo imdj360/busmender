@@ -1,0 +1,117 @@
+namespace sb_core
+
+const BARE_QUEUE: str = r#"<entry xmlns="http://www.w3.org/2005/Atom"><content type="application/xml"><QueueDescription xmlns="x"><LockDuration>PT1M</LockDuration><MaxSizeInMegabytes>81920</MaxSizeInMegabytes><AuthorizationRules><AuthorizationRule><PrimaryKey>secret</PrimaryKey></AuthorizationRule></AuthorizationRules><Status>Active</Status><CreatedAt>2026-01-01</CreatedAt><CountDetails xmlns:d="y"><d:ActiveMessageCount>0</d:ActiveMessageCount></CountDetails><EnablePartitioning>true</EnablePartitioning><EnableExpress>false</EnableExpress></QueueDescription></content></entry>"#
+
+priv fn pair(name: str, value: str) -> EntitySetting { EntitySetting { name: name.clone(), value: value.clone() } }
+
+test "forwarding is inserted where Azure expects it and removed again" {
+    let on = change_settings(BARE_QUEUE, [pair("ForwardTo", "sb://ns/other"), pair("ForwardDeadLetteredMessagesTo", "sb://ns/dead")])?
+    assert on.contains("<Status>Active</Status><ForwardTo>sb://ns/other</ForwardTo><CreatedAt>")
+    assert on.contains("<EnablePartitioning>true</EnablePartitioning><ForwardDeadLetteredMessagesTo>sb://ns/dead</ForwardDeadLetteredMessagesTo><EnableExpress>")
+    let off = change_settings(on, [pair("ForwardTo", ""), pair("ForwardDeadLetteredMessagesTo", "")])?
+    assert off == BARE_QUEUE
+    assert change_settings(BARE_QUEUE, [pair("ForwardTo", "")])? == BARE_QUEUE
+}
+
+test "an element is inserted after self-closing ones and at the start when nothing precedes it" {
+    let entry = "<QueueDescription xmlns=\"x\"><AuthorizationRules /><CreatedAt>1</CreatedAt></QueueDescription>"
+    assert change_settings(entry, [pair("Status", "Disabled")])? == "<QueueDescription xmlns=\"x\"><AuthorizationRules /><Status>Disabled</Status><CreatedAt>1</CreatedAt></QueueDescription>"
+    let sub = "<SubscriptionDescription xmlns=\"x\"><CreatedAt>1</CreatedAt></SubscriptionDescription>"
+    assert change_settings(sub, [pair("Status", "ReceiveDisabled")])?.starts_with("<SubscriptionDescription xmlns=\"x\"><Status>ReceiveDisabled</Status>")
+    let empty = entry.replace("<CreatedAt>", "<ForwardTo i:nil=\"true\"/><CreatedAt>")
+    let set = change_settings(empty, [pair("ForwardTo", "sb://ns/a")])?
+    assert set.contains("<ForwardTo>sb://ns/a</ForwardTo>") && !set.contains("nil")
+}
+
+test "a topic cannot be given forwarding" {
+    let entry = "<TopicDescription xmlns=\"x\"></TopicDescription>"
+    assert (try change_settings(entry, [pair("ForwardTo", "a")])).is_err()
+}
+
+test "new values are checked" {
+    for bad in [("Status", "Creating"), ("Status", ""), ("ForwardTo", "a<b"), ("ForwardTo", "a b"), ("UserMetadata", "a<b"), ("Other", "1")] {
+        let (name, value) = bad
+        assert (try entity_entry(.Queue, [pair(name, value)])).is_err()
+    }
+    assert !entity_entry(.Queue, [pair("ForwardTo", "")])?.contains("ForwardTo")
+    assert entity_entry(.Queue, [pair("UserMetadata", "a &amp; &lt;b&gt;")])?.contains("<UserMetadata>a &amp; &lt;b&gt;</UserMetadata>")
+}
+
+test "a new entity has its settings in schema order" {
+    let entry = entity_entry(.Queue, [pair("ForwardDeadLetteredMessagesTo", "d"), pair("ForwardTo", "f"), pair("MaxSizeInMegabytes", "1024"), pair("LockDuration", "PT1M"), pair("DeadLetteringOnFilterEvaluationExceptions", "true")])?
+    assert entry.contains("<LockDuration>PT1M</LockDuration><MaxSizeInMegabytes>1024</MaxSizeInMegabytes><ForwardTo>f</ForwardTo><ForwardDeadLetteredMessagesTo>d</ForwardDeadLetteredMessagesTo></QueueDescription>")
+}
+
+test "settings are read with their status, hidden ones and the metadata as written, but no keys" {
+    let entry = BARE_QUEUE.replace("<CreatedAt>", "<ForwardTo>https://ns/a</ForwardTo><UserMetadata>x &amp; y</UserMetadata><CreatedAt>")
+    let all = parse_settings(entry)
+    assert all.contains(pair("Status", "Active")) && all.contains(pair("ForwardTo", "https://ns/a"))
+    assert all.contains(pair("UserMetadata", "x &amp; y")) && all.contains(pair("EnablePartitioning", "true"))
+    for s in all { assert !s.value.contains("secret") }
+}
+
+test "a copy leaves out the status and undoes the size of a partitioned queue" {
+    let read: Vec<EntitySetting> = [pair("Status", "Disabled"), pair("MaxSizeInMegabytes", "81920"), pair("EnablePartitioning", "true"), pair("ForwardTo", "a")]
+    let copied: Vec<EntitySetting> = [pair("MaxSizeInMegabytes", "5120"), pair("EnablePartitioning", "true"), pair("ForwardTo", "a")]
+    assert settings_for_copy(read) == copied
+    for keep in [("5120", "true"), ("81920", "false")] {
+        let (size, partitioned) = keep
+        assert settings_for_copy([pair("MaxSizeInMegabytes", size), pair("EnablePartitioning", partitioned)])[0].value == size
+    }
+    let hidden: Vec<EntitySetting> = [pair("MaxSizeInMegabytes", "5120"), pair("EnablePartitioning", "true")]
+    assert hidden_settings(read) == hidden
+}
+
+test "statuses have plain words, and each kind has its own choices" {
+    assert status_word("Active") == "Working" && status_word("Disabled") == "Paused"
+    assert status_word("SendDisabled") == "No sending" && status_word("ReceiveDisabled") == "No receiving"
+    assert status_mark("Active").is_empty() && status_mark("").is_empty() && status_mark("Disabled") == "Paused"
+    assert statuses(.Queue) == ["Active", "Disabled", "SendDisabled", "ReceiveDisabled"]
+    assert statuses(.Topic) == ["Active", "Disabled", "SendDisabled"]
+    assert statuses(.Subscription) == ["Active", "Disabled", "ReceiveDisabled"]
+}
+
+test "the status of an entity is listed" {
+    let feed = "<feed><entry><title>q</title><content><QueueDescription><Status>SendDisabled</Status><EntityAvailabilityStatus>Available</EntityAvailabilityStatus></QueueDescription></content></entry><entry><title>r</title><content><QueueDescription></QueueDescription></content></entry></feed>"
+    let found = parse_atom_entities(feed, .Queue, "")?
+    assert found[0].status == "SendDisabled" && found[1].status == ""
+}
+
+priv fn draft(body: str) -> MessageDraft { MessageDraft { body: body.clone() } }
+
+test "the demo pauses like Azure" {
+    let s = MemStore.seeded()
+    s.update_entity("orders", [pair("Status", "Disabled")])?
+    assert s.list_entities()[0].status == "Disabled"
+    assert (try s.peek("orders", .Active, 0, 10)).is_err()
+    assert (try s.send("orders", draft("x"))).is_err()
+    assert (try s.purge("orders", .Active, 0)).is_err()
+    s.update_entity("orders", [pair("Status", "ReceiveDisabled")])?
+    assert s.peek("orders", .Active, 0, 10)?.len() > 0
+    assert s.send("orders", draft("x"))? > 0
+    let before = s.peek("inventory-sync", .Active, 0, 10)?.len()
+    assert (try s.move_messages("orders", .Active, "inventory-sync", 1)).is_err()
+    assert s.peek("inventory-sync", .Active, 0, 10)?.len() == before
+    s.update_entity("orders", [pair("Status", "Active")])?
+    assert s.list_entities()[0].status == ""
+    assert (try s.update_entity("order-events", [pair("Status", "ReceiveDisabled")])).is_err()
+}
+
+test "the demo forwards like Azure" {
+    let s = MemStore.seeded()
+    s.update_entity("orders", [pair("ForwardTo", "inventory-sync")])?
+    assert s.entity_settings("orders")?.contains(pair("ForwardTo", "inventory-sync"))
+    let kept = s.peek("orders", .Active, 0, 100)?.len()
+    let there = s.peek("inventory-sync", .Active, 0, 100)?.len()
+    let _ = s.send("orders", draft("x"))?
+    assert s.peek("orders", .Active, 0, 100)?.len() == kept
+    assert s.peek("inventory-sync", .Active, 0, 100)?.len() == there + 1
+    for bad in [("orders", "orders"), ("orders", "nope"), ("orders", "order-events/Subscriptions/billing-sub"), ("payments", "orders")] {
+        let (path, target) = bad
+        assert (try s.update_entity(path, [pair("ForwardTo", target)])).is_err()
+    }
+    assert (try s.create_entity(.Queue, "new", [pair("ForwardTo", "nope")])).is_err()
+    for e in s.list_entities() { assert e.path != "new" }
+    s.update_entity("orders", [pair("ForwardTo", "")])?
+    for x in s.entity_settings("orders")? { assert x.name != "ForwardTo" }
+}

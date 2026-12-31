@@ -40,7 +40,7 @@ test "settings are read from an entry" {
     assert setting_value(QUEUE_ENTRY, "LockDuration") is .Some("PT1M")
     assert setting_value(QUEUE_ENTRY, "Missing") is .None
     let all = parse_settings(QUEUE_ENTRY)
-    assert all.len() == 5
+    assert all.len() == 7
 }
 
 test "a new entity is described in the order that Azure expects" {
