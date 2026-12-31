@@ -1,5 +1,5 @@
-/// A text box with several lines. Blood's own `v.editor` draws text but takes no input, so the
-/// caret, the selection, wrapping, scrolling and undo are done here.
+/// A text box with several lines. Blood's own `v.editor` (0.0.29) does not scroll with the wheel
+/// yet, takes back only one letter with each undo, and does not keep the indentation of a line.
 namespace sb_app
 
 const BOX_COLS: u64 = 60
