@@ -230,3 +230,19 @@ test "the footer with conditions fits the smallest window" {
     assert pane.w == 300.0 && foot.h == 26.0
     assert count.h <= foot.h && count.right() <= pane.right()
 }
+
+test "a deletion that ends leaves ticks in another queue alone" {
+    let s = live_state(1u16, "orders")
+    s.messages = failed_messages(3).messages
+    s.sub_queue = .DeadLetter
+    s.read_only = false
+    send_msg(mut s, .TickShown)
+    send_msg(mut s, .AskDeleteTicked)
+    send_msg(mut s, .ConfirmDeleteMessages)
+    let batch = s.take_delete()
+    send_msg(mut s, .SelectSubQueue { sq: .Active })
+    s.messages = failed_messages(2).messages
+    send_msg(mut s, .TickMessage { seq: 1 })
+    s.answer_delete(batch, .{ deleted: batch.seqs.clone() })
+    assert s.ticked_messages() == [1]
+}

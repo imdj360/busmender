@@ -36,8 +36,11 @@ pub fn AppState.restore(mut s: AppState, t: Settings) {
     s.use_look(t)
     s.restoring = t.open.clone()
     if t.in_use < t.open.len() { s.restore_in_use = t.open[t.in_use].clone() }
+    let same = s.current_settings()
+    same.open = t.open.clone()
+    same.in_use = t.in_use
+    s.settings = same
     s.restore_next()
-    s.settings = s.current_settings()
 }
 
 /// Uses `t` without its namespaces, because the user started the app with another one. They stay
@@ -75,6 +78,8 @@ priv fn AppState.restore_next(mut s: AppState) {
         // The file could have been edited, and only an address is safe to keep in it.
         if (try sb_core.parse_connection_string(next.address)) is .Ok(cfg) && cfg.uses_entra { s.reopen(cfg, "") }
     }
+    // Tells which of these connections are still there at all, without asking the user.
+    if !s.not_restored.is_empty() { s.vault_queue.push(.List) }
     for n in s.parked {
         if place_of_namespace(n.label, n.config) is .Some(p) && p == s.restore_in_use {
             s.act_in(n.id, .Show)
@@ -96,10 +101,18 @@ fn AppState.finish_restore(mut s: AppState, name: str, secret: str, error: str) 
     if !error.is_empty() {
         s.status_text = "Could not open $name: $error"
         s.status_is_error = true
+        s.not_restored.push(Place { saved: name.clone() })
     } else if (try sb_core.parse_connection_string(secret)) is .Ok(cfg) {
         s.reopen(cfg, name)
     }
     s.restore_next()
+}
+
+/// Stops remembering those saved connections that `done` holds for.
+fn AppState.forget_not_restored(mut s: AppState, done: |str| -> bool) {
+    let left: Vec<Place> = []
+    for p in s.not_restored { if !done(p.saved) { left.push(p.clone()) } }
+    s.not_restored = left
 }
 
 /// `.None` for sample data, the emulator, and a connection string that was not saved.
@@ -133,6 +146,7 @@ priv fn AppState.current_settings(s: AppState) -> Settings {
         t.in_use = t.open.len()
         t.open.push(p.clone())
     }
+    for p in s.not_restored { if !t.open.contains(p) { t.open.push(p.clone()) } }
     t
 }
 
@@ -144,23 +158,27 @@ pub fn AppState.pump_settings(mut s: AppState, path: str, now_ns: i64) needs { s
     if now != s.unsaved_settings {
         s.unsaved_settings = now
         s.settings_changed_ns = now_ns
-    } else if now_ns - s.settings_changed_ns >= SETTLE_NS {
+        s.settings_failed = false
+    } else if !s.settings_failed && now_ns - s.settings_changed_ns >= SETTLE_NS {
         s.save_settings(path)
     }
 }
 
-pub fn AppState.has_unsaved_settings(s: AppState) -> bool { !s.is_restoring() && s.current_settings() != s.settings }
+pub fn AppState.has_unsaved_settings(s: AppState) -> bool { !s.is_restoring() && !s.settings_failed && s.current_settings() != s.settings }
 
 /// Saves what changed right away. Before all namespaces are open again, that would forget the rest.
 pub fn AppState.save_settings(mut s: AppState, path: str) needs { std.sys.Fs } {
     if s.is_restoring() { return }
     let now = s.current_settings()
     if now == s.settings { return }
-    s.settings = now.clone()
+    // A failed try is not repeated before the next change, or the end of the app.
+    s.settings_failed = true
+    s.unsaved_settings = now.clone()
     try {
-        let folder = path[0..path.rfind("/") ?? 0].clone()
-        if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir(folder)? }
+        std.sys.Fs.make_dir_all(path[0..path.rfind("/") ?? 0].clone())?
         std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode_pretty(now)).view_of())?
+        s.settings = now.clone()
+        s.settings_failed = false
     } catch {
         std.sys.IoError { kind, .. } => {
             s.status_text = "Could not remember how the window looks: $kind"

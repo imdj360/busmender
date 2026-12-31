@@ -53,6 +53,8 @@ pub struct BrokerOptions {
     stalling: bool = false
     /// Drop a client that sends nothing for 600 ms, as a service drops an idle one.
     idle_limit: bool = false
+    /// Give each message properties that are null, not a number, and beyond a signed 64-bit number.
+    odd_props: bool = false
     /// Refuse every peek this many times as too busy before answering it.
     busy_peeks: u16 = 0
 }
@@ -81,7 +83,8 @@ pub fn Broker.start(o: BrokerOptions) -> Broker needs { MockBrokerNative } {
     if o.stalling { flags += 16384 }
     if o.trickled_releases { flags += 32768 }
     if o.idle_limit { flags += 65536 }
-    flags += o.busy_peeks.to_u32() * 131072
+    if o.odd_props { flags += 131072 }
+    flags += o.busy_peeks.to_u32() * 262144
     let port: u16 = 0
     let handle = MockBrokerNative.start(o.dlq_messages, o.active_messages, o.body_size, o.sender_credit_delay_ms, flags, mut port)
     assert handle != 0

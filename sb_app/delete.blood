@@ -144,7 +144,7 @@ fn AppState.apply_chosen(mut s: AppState, batch: sb_client.DeleteBatch, r: sb_co
 
 /// Takes deleted messages off the list without waiting for a refresh.
 priv fn AppState.forget_deleted(mut s: AppState, batch: sb_client.DeleteBatch, seqs: Vec<u64>) {
-    if batch.config != s.config || s.selected_entity != batch.entity || s.sub_queue != batch.sub_queue { return }
+    if !s.shows(batch.config, batch.entity, batch.sub_queue) { return }
     let left: Vec<sb_core.ServiceBusMessage> = []
     for m in s.messages { if !seqs.contains(m.sequence_number) { left.push(m.clone()) } }
     s.messages = left
@@ -174,7 +174,11 @@ priv fn AppState.end_chosen(mut s: AppState, stopped: str, error: str) {
     let cause = if error.is_empty() { d.reason } else { error.clone() }
     s.status_text = if cause.is_empty() { text } else { "$text: $cause" }
     s.status_is_error = !cause.is_empty()
-    s.ticked = []
+    if s.shows(d.config, d.entity, d.sub_queue) { s.ticked = [] }
+}
+
+priv fn AppState.shows(s: AppState, config: sb_core.ConnectionConfig, entity: str, sub_queue: sb_core.SubQueue) -> bool {
+    config == s.config && entity == s.selected_entity && sub_queue == s.sub_queue
 }
 
 const TICK_W: f32 = 18.0

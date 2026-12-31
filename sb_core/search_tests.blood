@@ -54,6 +54,9 @@ test "a custom property comes before the body, and each can be asked for" {
     assert hit("region=\"\"")
     assert !hit("body.tenant=acme")
     assert !hit("prop.id=ord-1")
+    assert hit("Body.total=150") && !hit("BODY.total=5")
+    assert hit("Prop.total=5") && !hit("PROP.price=1.5")
+    assert !hit("bodé=1")
 }
 
 test "numbers are compared as numbers" {

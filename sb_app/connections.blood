@@ -16,7 +16,10 @@ pub fn AppState.apply_vault_result(mut s: AppState, r: sb_vault.VaultResult) {
     s.vault_running = false
     match r.job {
         .List => {
-            if r.error.is_empty() { s.set_saved_names(r.names) } else { s.conn_error = "Could not list the saved connections: ${r.error}" }
+            if r.error.is_empty() {
+                s.set_saved_names(r.names)
+                s.forget_not_restored { name => !r.names.contains(name) }
+            } else { s.conn_error = "Could not list the saved connections: ${r.error}" }
         }
         .Save { name, secret } => s.finish_save(name, secret, r.error)
         .Load { name } => {
@@ -30,6 +33,7 @@ pub fn AppState.apply_vault_result(mut s: AppState, r: sb_vault.VaultResult) {
             let left: Vec<str> = []
             for n in s.saved_names { if n != name { left.push(n.clone()) } }
             s.saved_names = left
+            s.forget_not_restored { gone => gone == name }
         }
     }
 }

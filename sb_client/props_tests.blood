@@ -118,3 +118,16 @@ test "a peeked message tells the types of its properties" {
         assert amqp_peek(broker_config(b), "orders", .Active, 0, 1, "", 1_000u32)?[0].props == want
     }
 }
+
+test "properties that cannot be sent as they are do not pass for text or numbers" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ active_messages: 1, odd_props: true })
+        defer b.stop()
+        let peeked = amqp_peek(broker_config(b), "orders", .Active, 0, 1, "", 1_000u32)?
+        for key in ["nothing", "nan", "huge"] {
+            assert peeked[0].props.any({ p => p.key == key && p.kind == .Other })
+        }
+        let plan = sb_core.messages_from_json(sb_core.messages_to_json(peeked))?
+        assert plan.drafts.len() == 1 && plan.as_text == 3
+    }
+}

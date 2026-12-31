@@ -384,3 +384,35 @@ test "a purge can be limited to some messages" {
         }
     }
 }
+
+test "purge --seq refuses the waiting messages of a queue with sessions" {
+    let store = store_waiting(3)
+    for b in mut store.buckets { if b.entity.path == "orders" { b.entity.requires_session = true } }
+    provide { sb_core.MemRead(store) } {
+        assert (try run_command(parse_args(["purge", "orders", "--active", "--seq", "1"])?, true)) is .Err(.Unsupported { .. })
+        assert run_command(parse_args(["purge", "orders", "--seq", "1"])?, true)?.text != ""
+        provide { sb_client.AmqpNative, std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(sb_core.ConnectionConfig.emulator("")) } {
+            let refused = false
+            let _ = change("purge orders --active --seq 1 --yes") catch {
+                sb_core.SbError.Unsupported { .. } => {
+                    refused = true
+                    Output { text: "" }
+                }
+                _ => ?
+            }
+            assert refused
+        }
+    }
+}
+
+test "numbers that are close together are looked up at once" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative, http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, sb_client.FixedToken("unused") } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 300 })
+        defer b.stop()
+        provide { sb_client.BrokerRead(config_of(b)) } {
+            let out = preview_chosen("orders", .DeadLetter, [9, 3, 5, 290, 77, 999], false)?
+            assert out.text.starts_with("Would permanently delete 5 dead letters, #9, #3, #5, #290, #77, from orders.")
+            assert out.text.contains("scheduled: #999.") && b.peeks() <= 4
+        }
+    }
+}

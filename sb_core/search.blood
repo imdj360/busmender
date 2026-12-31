@@ -135,7 +135,8 @@ fn operator_at(q: str, at: u64) -> Option<(Operator, u64)> {
 }
 
 fn search_condition(name: str, op: Operator, value: str) -> Condition {
-    let scope: Scope = if name.starts_with("body.") { .Body } else if name.starts_with("prop.") { .Property } else { .Any }
+    let lower = std.text.ascii_lower_str(name)
+    let scope: Scope = if lower.starts_with("body.") { .Body } else if lower.starts_with("prop.") { .Property } else { .Any }
     let bare = if scope == .Any { name } else {
         let rest: view str = name[5..name.len()]
         rest.to_owned()

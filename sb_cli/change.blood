@@ -97,15 +97,36 @@ fn preview_purge(entity: str, json: bool) -> Output needs { sb_core.ServiceBusRe
     Output { text: "Would permanently delete $how_many from ${printable(entity)}. This cannot be undone.", note }
 }
 
-/// Looks for each message by its number, so this reads no others.
+/// Most messages to read at a time while looking for some by their numbers.
+const LOOK_UP_PAGE: u64 = 100
+
+/// Those of the messages `seqs` that are there and not scheduled. Reads numbers that are close
+/// together at once, as every read makes a connection.
+fn look_up(entity: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>) -> Vec<sb_core.ServiceBusMessage> needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    let left = seqs.clone()
+    left.sort()
+    let out: Vec<sb_core.ServiceBusMessage> = []
+    while !left.is_empty() {
+        let span = left[left.len() - 1] - left[0] + 1
+        let page = sb_core.ServiceBusRead.peek(entity, sub_queue, left[0], std.num.min(span, LOOK_UP_PAGE).to_u32())?
+        let end = left[0]
+        for m in page {
+            end = std.num.max(end, m.sequence_number)
+            if left.contains(m.sequence_number) && m.scheduled_for_utc.is_empty() { out.push(m.clone()) }
+        }
+        let later: Vec<u64> = []
+        if !page.is_empty() { for seq in left { if seq > end { later.push(seq) } } }
+        left = later
+    }
+    out
+}
+
 fn preview_chosen(entity: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>, json: bool) -> Output needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    refuse_sessions(entity, sub_queue, "deleting those")?
+    let there = look_up(entity, sub_queue, seqs)?
     let found: Vec<u64> = []
     let missing: Vec<u64> = []
-    for seq in seqs {
-        let there = false
-        for m in sb_core.ServiceBusRead.peek(entity, sub_queue, seq, 1)? { if m.sequence_number == seq && m.scheduled_for_utc.is_empty() { there = true } }
-        if there { found.push(seq) } else { missing.push(seq) }
-    }
+    for seq in seqs { if there.any({ m => m.sequence_number == seq }) { found.push(seq) } else { missing.push(seq) } }
     let note = if found.is_empty() { "" } else { ASK_CONFIRMATION.clone() }
     if json { return Output { text: result_json("wouldDelete", found.len(), missing, [], false, ""), note } }
     let gone = if missing.is_empty() { "" } else { "Not there, or scheduled: ${numbers(missing)}." }
@@ -135,16 +156,14 @@ struct Limit {
     more: bool
 }
 
+/// `doing` completes the reason why the waiting messages of a queue with sessions are refused.
+priv fn refuse_sessions(entity: str, sub_queue: sb_core.SubQueue, doing: str) needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+    if !sub_queue.is_dlq() && needs_session(entity) { fail sb_core.SbError.Unsupported { detail: "$entity has sessions, and $doing is not possible yet" } }
+}
+
 /// Counts the messages of `entity`. Scheduled ones do not count, as they stay where they are.
-/// `doing` completes the reason why a queue with sessions is refused.
 fn count_messages(entity: str, sub_queue: sb_core.SubQueue, doing: str) -> Limit needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
-    if !sub_queue.is_dlq() && (try sb_core.ServiceBusRead.entity_settings(entity)) is .Ok(settings) {
-        for set in settings {
-            if set.name == "RequiresSession" && std.text.eq_ignore_ascii_case(set.value, "true") {
-                fail sb_core.SbError.Unsupported { detail: "$entity has sessions, and $doing is not possible yet" }
-            }
-        }
-    }
+    refuse_sessions(entity, sub_queue, doing)?
     if (try sb_core.ServiceBusRead.entity_counts(entity)) is .Ok(c) { return Limit { count: if sub_queue.is_dlq() { c.dead_letter } else { c.active }, more: false } }
     let msgs = sb_core.peek_up_to(entity, sub_queue, 0, COUNT_REACH)?
     let count: u64 = 0
@@ -265,7 +284,10 @@ pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
             Output { text: if call.json { result_json("sent", 1, [], [], false, "") } else { "Sent 1 message to ${printable(target)}." } }
         }
         .Replay { entity, pick, first, confirmed: true } => replay_all(plan_replay(entity, pick, first)?, call.json)
-        .Purge { entity, sub_queue, seqs, confirmed: true } if !seqs.is_empty() => delete_chosen(entity, sub_queue, seqs, call.json)
+        .Purge { entity, sub_queue, seqs, confirmed: true } if !seqs.is_empty() => {
+            refuse_sessions(entity, sub_queue, "deleting those")?
+            delete_chosen(entity, sub_queue, seqs, call.json)
+        }
         .Purge { entity, sub_queue: .DeadLetter, confirmed: true, .. } => {
             purge_all(entity, .DeadLetter, Limit { count: PURGE_MAX_BATCHES * PURGE_BATCH.to_u64(), more: true }, call.json)
         }

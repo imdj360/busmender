@@ -5,6 +5,7 @@
 
 #include "sb_amqp.h"
 
+#include <math.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -867,12 +868,15 @@ static void sb_append_atom(sb_strbuf *out, pn_atom_t a) {
 }
 
 // "number", "bool" or "other"; NULL for text.
-static const char *sb_kind_of(pn_type_t type) {
-    switch (type) {
-        case PN_STRING: case PN_SYMBOL: case PN_CHAR: case PN_NULL: return NULL;
+static const char *sb_kind_of(pn_atom_t a) {
+    switch (a.type) {
+        case PN_STRING: case PN_SYMBOL: case PN_CHAR: return NULL;
         case PN_BOOL: return "bool";
-        case PN_UBYTE: case PN_BYTE: case PN_USHORT: case PN_SHORT: case PN_UINT: case PN_INT:
-        case PN_ULONG: case PN_LONG: case PN_FLOAT: case PN_DOUBLE: return "number";
+        case PN_UBYTE: case PN_BYTE: case PN_USHORT: case PN_SHORT: case PN_UINT: case PN_INT: case PN_LONG: return "number";
+        // The others of these are numbers that cannot be sent.
+        case PN_ULONG: return a.u.as_ulong <= INT64_MAX ? "number" : "other";
+        case PN_FLOAT: return isfinite(a.u.as_float) ? "number" : "other";
+        case PN_DOUBLE: return isfinite(a.u.as_double) ? "number" : "other";
         default: return "other";
     }
 }
@@ -976,7 +980,7 @@ static void sb_append_message_json(sb_strbuf *out, pn_message_t *msg) {
                         sb_sb_append_json_str_len(&props_json, k.start, k.size);
                         sb_sb_append(&props_json, ",\"value\":");
                         sb_append_atom(&props_json, pn_data_get_atom(props));
-                        const char *kind = sb_kind_of(pn_data_type(props));
+                        const char *kind = sb_kind_of(pn_data_get_atom(props));
                         if (kind) {
                             sb_sb_append(&props_json, ",\"kind\":");
                             sb_sb_append_json_str(&props_json, kind);

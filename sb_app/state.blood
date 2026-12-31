@@ -317,6 +317,10 @@ pub struct AppState {
     settings: Settings = Settings {}
     unsaved_settings: Settings = Settings {}
     settings_changed_ns: i64 = 0
+    /// The last try to save them failed.
+    settings_failed: bool = false
+    /// Remembered namespaces that the Keychain did not give this time.
+    not_restored: Vec<Place> = []
     /// Why the entities of the namespace in use could not be listed.
     listing_error: str = ""
     /// The other open namespaces, in the order they were opened.

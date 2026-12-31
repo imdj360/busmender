@@ -5,7 +5,7 @@ const ACROSS_BATCH: u64 = 50
 
 /// Runs `copy` from `source` to `target`, which the user knows as `name`. The `ServiceBusRead` is of
 /// the target.
-fn run_copy_across(call: Invocation, source: sb_core.ConnectionConfig, target: sb_core.ConnectionConfig, name: str) -> Output needs { sb_client.AmqpNative, std.sys.Clock, sb_client.AccessTokens, sb_core.ServiceBusRead } fails { sb_core.SbError } {
+fn run_copy_across(call: Invocation, source: sb_core.ConnectionConfig, target: sb_core.ConnectionConfig, name: str) -> Output needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, sb_client.AccessTokens, sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let .CopyAcross { entity, sub_queue, seqs, target: to, confirmed, .. } = call.command else { return Output { text: "" } }
     if same_namespace(source, target) {
         fail sb_core.SbError.Unsupported { detail: "both ends are the same namespace, and copy is for another one. 'busmender replay' and 'busmender move' work within one" }
@@ -37,19 +37,12 @@ priv fn preview_copy(
     name: str,
     new_ids: bool,
     json: bool,
-) -> Output needs { sb_client.AmqpNative, std.sys.Clock, sb_client.AccessTokens, sb_core.ServiceBusRead } fails { sb_core.SbError } {
+) -> Output needs { sb_client.AmqpNative, http.Client, std.sys.Fs, std.sys.Clock, sb_client.AccessTokens, sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let found: Vec<u64> = []
     let missing: Vec<u64> = []
-    let lacks_session = false
-    for seq in seqs {
-        let there = false
-        for m in sb_client.live_peek(source, entity, sub_queue, seq, 1u32)? {
-            if m.sequence_number != seq || !m.scheduled_for_utc.is_empty() { continue }
-            there = true
-            if m.session_id.is_empty() { lacks_session = true }
-        }
-        if there { found.push(seq) } else { missing.push(seq) }
-    }
+    let there = provide { sb_client.BrokerRead(source.clone()) } { look_up(entity, sub_queue, seqs)? }
+    let lacks_session = there.any({ m => m.session_id.is_empty() })
+    for seq in seqs { if there.any({ m => m.sequence_number == seq }) { found.push(seq) } else { missing.push(seq) } }
     let note = if found.is_empty() { "" } else { "Nothing was copied. Add --yes to do it." }
     if json { return Output { text: result_json("wouldCopy", found.len(), missing, [], false, ""), note } }
     let gone = if missing.is_empty() { "" } else { "Not there, or scheduled: ${numbers(missing)}." }

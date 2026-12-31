@@ -148,3 +148,58 @@ test "a column that is dragged past the edge does no harm" {
         assert load_settings(SETTINGS).sidebar == 0
     }
 }
+
+test "opening the remembered namespaces again changes nothing to save" {
+    let s = fresh()
+    s.restore(.{ light: true, open: [.{ saved: "dev" }, .{ address: "mid.servicebus.windows.net" }], in_use: 1 })
+    let job = s.take_vault()
+    s.apply_vault_result(.{ job, secret: WITH_KEY })
+    assert !s.has_unsaved_settings()
+    assert !{ let first = fresh(); first.restore(.{}); first }.has_unsaved_settings()
+}
+
+test "a saved connection that could not be read is remembered for the next time" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/home")?
+        let s = fresh()
+        s.restore(.{ open: [.{ saved: "dev" }, .{ address: "mid.servicebus.windows.net" }, .{ saved: "gone" }] })
+        for _ in 0..2 {
+            let job = s.take_vault()
+            s.apply_vault_result(.{ job, error: "User canceled the operation." })
+        }
+        send_msg(mut s, .ToggleLook)
+        s.save_settings(SETTINGS)
+        assert load_settings(SETTINGS).open == [Place { address: "mid.servicebus.windows.net" }, Place { saved: "dev" }, Place { saved: "gone" }]
+
+        let listed = s.take_vault()
+        assert listed is .List
+        s.apply_vault_result(.{ job: listed, names: ["dev", "other"] })
+        s.save_settings(SETTINGS)
+        assert load_settings(SETTINGS).open == [Place { address: "mid.servicebus.windows.net" }, Place { saved: "dev" }]
+
+        send_msg(mut s, .OpenConnectModal)
+        send_msg(mut s, .OpenSaved { name: "dev" })
+        s.vault_queue = []
+        s.apply_vault_result(.{ job: .Load { name: "dev" }, secret: WITH_KEY })
+        send_msg(mut s, .InNamespace { id: s.namespace_id, act: .Close })
+        s.save_settings(SETTINGS)
+        assert load_settings(SETTINGS).open == [Place { address: "mid.servicebus.windows.net" }]
+    }
+}
+
+test "settings that could not be written are tried again when the app closes, not every second" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/file", "x")?
+        let s = fresh()
+        s.restore(.{})
+        send_msg(mut s, .ToggleLook)
+        s.save_settings("/file/BusMender/settings.json")
+        assert s.status_is_error && !s.has_unsaved_settings()
+        s.status_text = ""
+        s.pump_settings("/file/BusMender/settings.json", 1_000_000_000)
+        s.pump_settings("/file/BusMender/settings.json", 3_000_000_000)
+        assert s.status_text == ""
+        s.save_settings("/deep/er/BusMender/settings.json")
+        assert load_settings("/deep/er/BusMender/settings.json").light
+    }
+}

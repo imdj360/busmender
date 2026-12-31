@@ -55,6 +55,7 @@ pub fn AppState.where_note(s: AppState) -> str {
 /// anything real.
 fn AppState.open_namespace(mut s: AppState, cfg: sb_core.ConnectionConfig, label: str, read_only: bool) {
     s.stop_connecting()
+    s.forget_not_restored { name => name == label }
     let kept: Vec<Namespace> = []
     for n in s.parked {
         if makes_way(n.config, cfg) { s.stop_changes_in(n.config) } else { kept.push(n.clone()) }
