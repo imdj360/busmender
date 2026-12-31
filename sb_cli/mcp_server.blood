@@ -92,7 +92,7 @@ pub fn serve_mcp_with_changes(
 }
 
 priv fn new_session(instructions: str, tools: Vec<mcp.Tool>) -> mcp.Session fails { mcp.Error } {
-    let config = mcp.Session.Config { instructions: .Some(instructions.clone()), ..mcp.Session.Config.new("busmender", "0.1.0") }
+    let config = mcp.Session.Config { instructions: .Some(instructions.clone()), ..mcp.Session.Config.new("busmender", "0.2.0") }
     mcp.Session.new(move config, mcp.Catalog.new(tools: tools.clone())?)?
 }
 
