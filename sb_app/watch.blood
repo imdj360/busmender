@@ -323,8 +323,10 @@ priv fn AppState.drop_oldest(mut s: AppState) {
     s.watch_says("Watching ${s.selected_entity}. The oldest messages left the list, to keep 1,000.", false)
 }
 
-/// How long the window may sleep: `base`, or less when the watch has something to do sooner.
+/// How long the window may sleep: `base`, or less when there is something to do sooner.
 pub fn AppState.idle_wait_ms(s: AppState, now_ns: i64, base: u64) -> u64 {
+    // A page that was read in the background is saved at the next turn, which no click may bring.
+    if s.pending_overview is .Some(_) { return 1 }
     if !s.is_watching() { return base }
     let wait = base
     // While a read is due or on its way, the window polls for work anyway.

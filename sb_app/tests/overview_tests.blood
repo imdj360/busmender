@@ -55,3 +55,15 @@ test "the sample data has an overview, and a comparison is not mixed up with it"
     s.answer_part(part, .{ entities: [entity_of(.Queue, "orders", "PT1M")] })
     assert s.pending_overview is .Some(_) && s.comparing.run.answered == 0
 }
+
+test "the window does not sleep while a page waits to be saved" {
+    let s = two_namespaces()
+    s.pending_listings = []
+    assert s.idle_wait_ms(WATCH_T0, 60_000u64) == 60_000u64
+    send_msg(mut s, .SaveOverview)
+    let first = s.take_part()
+    s.answer_part(first, .{})
+    assert !s.is_working() && s.idle_wait_ms(WATCH_T0, 60_000u64) == 1u64
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { assert s.save_overview("/nowhere") }
+    assert s.idle_wait_ms(WATCH_T0, 60_000u64) == 60_000u64
+}
