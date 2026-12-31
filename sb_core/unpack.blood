@@ -13,32 +13,51 @@ pub enum Unpacked {
     Damaged { how: str }
 }
 
-/// Unpacks the body to look at it. The message itself keeps its bytes.
+/// Compressing hardly ever makes text longer, so a body with more bytes than this passes the limit.
+const PACKED_LIMIT: u64 = UNPACK_LIMIT + 65_536
+
+/// Unpacks the body to look at it. The message itself keeps its bytes. The window asks this each
+/// time it draws, so only as much of a large body is decoded as is needed.
 pub fn ServiceBusMessage.unpacked(m: ServiceBusMessage) -> Unpacked {
     if m.body_format != .Binary { return .NotCompressed }
-    let encoded = std.bytes.of_str(m.body)
-    let bytes = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch { std.Malformed => return .NotCompressed }
-    if bytes.len() >= 3 && bytes[0] == 0x1F && bytes[1] == 0x8B && bytes[2] == 8 {
+    let head = first_bytes(m.body, 6)
+    let gzip = head.len() >= 3 && head[0] == 0x1F && head[1] == 0x8B && head[2] == 8
+    let zlib = has_zlib_header(head)
+    let deflate = says_deflate(m.props)
+    if !gzip && !zlib && !deflate { return .NotCompressed }
+    let cut = base64_size(m.body) > PACKED_LIMIT
+    let bytes = first_bytes(m.body, PACKED_LIMIT)
+    if gzip {
+        if cut { return .TooLarge { how: "gzip" } }
         return match try std.compress.gzip.decompress(bytes.view_of(), UNPACK_LIMIT) {
             .Ok(out) => readable("gzip", out)
             .Err(.OutputTooLarge) => .TooLarge { how: "gzip" }
             .Err(_) => .Damaged { how: "gzip" }
         }
     }
-    if has_zlib_header(bytes) {
+    if zlib {
         match try std.compress.deflate.inflate_zlib(bytes.view_of(), .{ max_out: UNPACK_LIMIT }) {
-            .Ok(out) => return readable("zlib", out)
+            .Ok(out) => { if !cut { return readable("zlib", out) } }
             .Err(.OutputTooLarge) => return .TooLarge { how: "zlib" }
             // Two bytes are easily there by chance.
             .Err(_) => {}
         }
     }
-    if !says_deflate(m.props) { return .NotCompressed }
+    if !deflate { return .NotCompressed }
+    if cut { return .TooLarge { how: "deflate" } }
     match try std.compress.deflate.inflate_raw(bytes.view_of(), UNPACK_LIMIT) {
         .Ok(out) => readable("deflate", out)
         .Err(.OutputTooLarge) => .TooLarge { how: "deflate" }
         .Err(_) => .Damaged { how: "deflate" }
     }
+}
+
+/// At least the first `count` bytes that the Base64 text stands for, or all when there are fewer.
+/// Empty when it is not Base64.
+priv fn first_bytes(text: str, count: u64) -> Vec<u8> {
+    let end = std.num.min((count + 2) / 3 * 4, text.len())
+    let encoded = std.bytes.of_str(text)
+    std.enc.base64_decode_vec(encoded.view_of()[0..end], .Standard) catch { std.Malformed => [] }
 }
 
 priv fn readable(how: str, bytes: Vec<u8>) -> Unpacked {

@@ -61,3 +61,22 @@ test "other bodies are left alone" {
     assert ServiceBusMessage { sequence_number: 1, body: "H4sI" }.unpacked() == .NotCompressed
     assert ServiceBusMessage { sequence_number: 1, body: "not base64!", body_format: .Binary }.unpacked() == .NotCompressed
 }
+
+test "a large body is recognised by its start, without decoding all of it" {
+    let big: Vec<u8> = Vec.filled(PACKED_LIMIT + 100, 7u8)
+    assert packed(big).unpacked() == .NotCompressed
+    // By chance the header of zlib, with nothing compressed after it.
+    big[0] = 0x78
+    big[1] = 0x9C
+    assert packed(big).unpacked() == .NotCompressed
+    big[0] = 0x1F
+    big[1] = 0x8B
+    big[2] = 8
+    let m = packed(big)
+    assert m.unpacked() == .TooLarge { how: "gzip" }
+    // Beyond what is looked at, so it cannot matter.
+    let end = m.body.len() - 1
+    m.body = "${m.body[0..end]}!"
+    m.body.push("!")
+    assert m.unpacked() == .TooLarge { how: "gzip" }
+}
