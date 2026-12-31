@@ -249,3 +249,14 @@ test "an empty queue opens on its waiting messages" {
     send_msg(mut s, .SelectEntity { path: "new" })
     assert s.sub_queue == .Active
 }
+
+test "the colour key names its badges instead of showing sample numbers" {
+    let scene = demo_scene(demo_window())
+    let key = ui.Id.root().child("root").child("app_root").child("main_body").child("sidebar").child("legend")
+    let .Some(waiting) = scene.rect_of(key.child("lg_active")) else { assert false; return }
+    let .Some(failed) = scene.rect_of(key.child("lg_dead")) else { assert false; return }
+    assert waiting.w > 35.0
+    assert failed.w > waiting.w
+    assert failed.x + failed.w <= 238.0
+    assert scene.rect_of(key.child("lg_active_txt")) is .None
+}

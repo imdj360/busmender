@@ -36,11 +36,8 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
         }
 
         v.row("legend", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            draw_count(mut v, "lg_active", "12", false)
-            v.text("lg_active_txt", "waiting", text_style(mut v, col_text_muted(), font_regular(11.0)))
-            v.spacer("lg_gap", ui.Sizing.fixed(6.0), .Hug)
-            draw_count(mut v, "lg_dead", "3", true)
-            v.text("lg_dead_txt", "failed (dead letters)", text_style(mut v, col_text_muted(), font_regular(11.0)))
+            draw_count(mut v, "lg_active", "waiting", false)
+            draw_count(mut v, "lg_dead", "failed (dead letters)", true)
         }
 
         let here = Section {
