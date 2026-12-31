@@ -286,10 +286,15 @@ typedef struct {
     char err[512];
 } sb_amqp_ctx;
 
+// The Linux places are those where Blood's HTTPS looks, so that listing and AMQP agree.
 static const char *sb_ca_bundle(void) {
     static const char *const paths[] = {
         "/etc/ssl/cert.pem",
         "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/pki/tls/cacert.pem",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
         "/opt/homebrew/etc/ca-certificates/cert.pem",
     };
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
@@ -301,7 +306,8 @@ static const char *sb_ca_bundle(void) {
 static int sb_ctx_start_tls(sb_amqp_ctx *ctx, const char *host, char *err, size_t err_cap) {
     const char *ca = sb_ca_bundle();
     if (!ca) {
-        snprintf(err, err_cap, "no CA certificates found on this computer, so the server cannot be verified");
+        snprintf(err, err_cap, "no CA certificates found on this computer, so the server cannot be verified. "
+                 "On Linux, install the ca-certificates package");
         return -1;
     }
     ctx->ssl_domain = pn_ssl_domain(PN_SSL_MODE_CLIENT);

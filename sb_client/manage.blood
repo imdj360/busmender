@@ -172,6 +172,7 @@ fn with_header(move request: http.ClientRequest, name: str, value: str) -> http.
 }
 
 const CONFLICT: str = "conflict"
+const NO_CERTIFICATES: str = "no CA certificates found on this computer, so the server cannot be verified. On Linux, install the ca-certificates package"
 
 /// Sends a management request and returns the text of the answer.
 fn send_management(request: http.ClientRequest) -> str needs { http.Client } fails { sb_core.SbError } {
@@ -179,6 +180,10 @@ fn send_management(request: http.ClientRequest) -> str needs { http.Client } fai
         .with_timeout(http.ClientTimeout { total_ms: 15_000 })
         .with_max_response_bytes(4 * 1024 * 1024)
     let resp = http.Client.execute(limited) catch {
+        // Blood reports a computer without certificates as a missing file, the last one it looked for.
+        http.ClientError.Request { kind: .Tls { detail, .. }, .. } if detail.contains("No such file or directory") => {
+            fail sb_core.SbError.Transport { detail: NO_CERTIFICATES.clone() }
+        }
         e => fail sb_core.SbError.Transport { detail: "management request failed: $e" }
     }
     let text = resp.text() catch {

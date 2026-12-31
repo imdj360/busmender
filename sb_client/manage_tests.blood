@@ -78,6 +78,20 @@ test "the reason for a refusal is shown without tracking details" {
     }
 }
 
+test "a computer without certificates is told what to install" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
+        let missing = "tls handshake: Error.Io { fault: /system/etc/security/cacerts: No such file or directory }"
+        http.ClientStubCtrl.set_default_reply(.Some(.Err { kind: .Tls { kind: .Handshake, detail: missing } }))
+        let r = try sb_core.ServiceBusAdmin.create_entity(.Queue, "q", [])
+        assert "$r".contains("no CA certificates found on this computer")
+        assert "$r".contains("install the ca-certificates package")
+        assert !"$r".contains("cacerts") && !"$r".contains("https://")
+        http.ClientStubCtrl.set_default_reply(.Some(.Err { kind: .Tls { kind: .UnknownCa, detail: "unknown issuer" } }))
+        let untrusted = try sb_core.ServiceBusAdmin.create_entity(.Queue, "q", [])
+        assert "$untrusted".contains("unknown issuer")
+    }
+}
+
 test "a name that would change the request is not sent" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, FixedToken("unused"), BrokerAdmin(cloud_config("")) } {
         assert (try sb_core.ServiceBusAdmin.create_entity(.Queue, "a?b", [])).is_err()
