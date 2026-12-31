@@ -137,7 +137,7 @@ fn AppState.start_move(mut s: AppState) {
     let error = try {
         s.moving.moved = s.mem_store.move_messages(s.moving.entity, s.moving.sub_queue, target, s.moving.limit.to_u32())?.to_u64()
         ""
-    } catch { e => "$e" }
+    } catch { e => sb_core.error_text(e) }
     s.reload_demo_entities()
     s.reload_demo_messages()
     s.end_move(!error.is_empty(), 0, error)

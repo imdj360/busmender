@@ -127,3 +127,22 @@ test "a move carries messages larger than the AMQP library buffers" {
         assert b.copies() == 3 && b.dlq_remaining() == 0
     }
 }
+
+test "a move goes on after a pause in the middle of a message" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 14, body_size: 200_000, stalling: true })
+        defer b.stop()
+        let r = move_all(b, .DeadLetter, "parking", 100)?
+        assert r.moved == 14 && r.stopped == ""
+        assert b.dlq_remaining() == 0 && b.dlq_locked() == 0
+    }
+}
+
+test "a move gives up when the rest of a message does not come" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 14, body_size: 200_000, stalling: true })
+        defer b.stop()
+        let r = amqp_move(broker_config(b), "orders", .DeadLetter, "parking", 100, false, "", "", 300u32)?
+        assert r.stopped.contains("timed out") && r.moved == 0
+    }
+}

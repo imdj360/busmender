@@ -569,21 +569,33 @@ static pn_bytes_t sb_recv_delivery_bytes(pn_delivery_t *dlv, size_t *out_len) {
     return res;
 }
 
-// Adds what has arrived of `dlv` to `arriving`, and returns whether that is all of it. Proton ends
+// Discards what has arrived of the current message of `rx`.
+static void sb_drop_bytes(pn_link_t *rx) {
+    char scrap[4096];
+    while (pn_link_recv(rx, scrap, sizeof(scrap)) > 0) {}
+}
+
+// Adds what has arrived of `dlv`, the current message of its link, to `arriving`, and returns whether that is all of it. Proton ends
 // the connection when it has to hold more than 4 MiB, so a large message cannot wait until it is
 // complete.
 static bool sb_take_bytes(sb_strbuf *arriving, pn_delivery_t *dlv) {
-    size_t len = 0;
-    pn_bytes_t raw = sb_recv_delivery_bytes(dlv, &len);
-    sb_sb_append_len(arriving, raw.start, len);
-    free((void *)raw.start);
+    pn_link_t *rx = pn_delivery_link(dlv);
+    size_t pending = pn_delivery_pending(dlv);
+    sb_sb_reserve(arriving, pending);
+    if (arriving->oom) {
+        sb_drop_bytes(rx);
+    } else if (pending > 0) {
+        ssize_t n = pn_link_recv(rx, arriving->data + arriving->len, pending);
+        if (n > 0) arriving->len += (size_t)n;
+    }
     return !pn_delivery_partial(dlv);
 }
 
-// Makes room for the rest of a message whose content does not matter.
-static void sb_drop_bytes(pn_delivery_t *dlv) {
-    size_t len = 0;
-    free((void *)sb_recv_delivery_bytes(dlv, &len).start);
+// Moves past the messages that have arrived, without looking at them.
+static void sb_skip_arrivals(pn_link_t *rx) {
+    pn_delivery_t *d;
+    while ((d = pn_link_current(rx)) != NULL && !pn_delivery_partial(d)) pn_link_advance(rx);
+    if (d) sb_drop_bytes(rx);
 }
 
 static bool sb_decode_arrived(sb_strbuf *arriving, pn_message_t *msg) {
@@ -1211,7 +1223,7 @@ static void sb_replay_grant(sb_replay *r, uint32_t more) {
 static void sb_replay_scan(sb_amqp_ctx *ctx, sb_replay *r, pn_delivery_t *dlv) {
     if (!pn_delivery_readable(dlv)) return;
     if (r->found_count == r->count) {
-        if (pn_delivery_partial(dlv)) sb_drop_bytes(dlv);
+        sb_skip_arrivals(r->rx);
         return;
     }
     r->last_arrival_ms = now_ms();
@@ -1314,7 +1326,8 @@ static bool sb_replay_step(sb_amqp_ctx *ctx, sb_replay *r, int64_t quiet_ms) {
     if (r->found_count == r->count) return false;
 
     bool out_of_reach = r->scanned >= SB_REPLAY_MAX_SCAN;
-    if (!out_of_reach && (r->last_arrival_ms == 0 || now_ms() - r->last_arrival_ms <= quiet_ms)) return true;
+    bool arriving = pn_link_current(r->rx) != NULL;
+    if (!out_of_reach && (arriving || r->last_arrival_ms == 0 || now_ms() - r->last_arrival_ms <= quiet_ms)) return true;
     for (size_t i = 0; i < r->count; i++) {
         if (r->items[i].original) continue;
         unsigned long long seq = r->items[i].seq;
@@ -1364,9 +1377,7 @@ static bool sb_wind_down(sb_amqp_ctx *ctx) {
 // Whether the broker may still send. A message counts as credit until the link has moved past it,
 // including those that came in while the copy was being sent.
 static bool sb_may_receive(pn_link_t *rx) {
-    pn_delivery_t *d;
-    while ((d = pn_link_current(rx)) != NULL && !pn_delivery_partial(d)) pn_link_advance(rx);
-    if (d) sb_drop_bytes(d);
+    sb_skip_arrivals(rx);
     return pn_link_credit(rx) > 0;
 }
 
@@ -2240,8 +2251,8 @@ static void sb_purge_accept(sb_amqp_ctx *ctx, sb_purge *p) {
         }
         sb_purge_progress(ctx, p);
     }
-    if (d && pn_delivery_readable(d)) {
-        sb_drop_bytes(d);
+    if (d && pn_delivery_pending(d) > 0) {
+        sb_drop_bytes(p->rx);
         sb_purge_progress(ctx, p);
     }
 }
@@ -2299,6 +2310,7 @@ static bool sb_purge_is_empty(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *e
 static bool sb_purge_step(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity_path, sb_purge *p) {
     if (p->removed == p->max) return false;
     if (p->accepted > p->removed || p->last_progress_ms == 0) return true;
+    if (pn_link_current(p->rx)) return true;  // The rest of a message is still to come.
     if (p->draining) return pn_link_credit(p->rx) > 0;
     int64_t quiet_ms = now_ms() - p->last_progress_ms;
     bool empty = quiet_ms > SB_PURGE_CHECK_MS && !p->checked && sb_purge_is_empty(ctx, ssn, entity_path, p);
@@ -2438,7 +2450,7 @@ static void sb_move_receive(sb_amqp_ctx *ctx, sb_move *m) {
             sb_replay_fail(ctx, "the broker sent more messages than it was asked for");
             return;
         }
-        sb_move_progress(ctx, m);
+        if (pn_delivery_pending(d) > 0 || !pn_delivery_partial(d)) sb_move_progress(ctx, m);
         if (!sb_take_bytes(&m->arriving, d)) return;
         pn_link_advance(m->rx);
         *slot = (sb_move_slot){ .state = SB_MOVE_READY, .order = m->arrivals++, .original = d, .copy = pn_message() };
@@ -2552,6 +2564,7 @@ static bool sb_move_step(sb_amqp_ctx *ctx, pn_session_t *ssn, const char *entity
     if (sb_move_count(m, SB_MOVE_SENT) + sb_move_count(m, SB_MOVE_COPIED) > 0) return true;
     if (m->refusal[0] || m->moved == m->max) return false;
     if (sb_move_count(m, SB_MOVE_READY) > 0 || m->last_progress_ms == 0) return true;
+    if (pn_link_current(m->rx)) return true;  // The rest of a message is still to come.
     if (m->draining) return pn_link_credit(m->rx) > 0;
     int64_t quiet_ms = now_ms() - m->last_progress_ms;
     bool empty = quiet_ms > SB_PURGE_CHECK_MS && !m->checked && sb_move_is_empty(ctx, ssn, entity_path, m);

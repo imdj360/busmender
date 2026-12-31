@@ -129,3 +129,24 @@ test "a replay carries a message larger than the AMQP library buffers and leaves
         assert b.copies() == 1 && b.dlq_remaining() == 3 && b.dlq_locked() == 0
     }
 }
+
+test "a replay finds a message after a pause in the middle of another" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, body_size: 200_000, stalling: true })
+        defer b.stop()
+        let r = replay_many(b, [3], false)?
+        assert r.replayed == [3] && r.refused.is_empty()
+        assert b.dlq_remaining() == 2 && b.dlq_locked() == 0
+    }
+}
+
+test "large messages that come after the wanted one do not end the replay" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 8, body_size: 6_000_000 })
+        defer b.stop()
+        let r = amqp_replay_many(broker_config(b), "orders", "orders", [sb_core.ReplayItem { seq: 3, new_id: "" }], "", "", 5_000u32)?
+        b.wait_idle()
+        assert r.replayed == [3] && r.stopped == ""
+        assert b.copies() == 1 && b.dlq_remaining() == 7 && b.dlq_locked() == 0
+    }
+}

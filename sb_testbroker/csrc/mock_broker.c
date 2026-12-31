@@ -40,7 +40,8 @@ enum { MAX_DLQ = 1000, MAX_AUDIENCES = 8, MAX_SENDERS = 8 };
 enum { FLAG_REQUIRE_TOKENS = 1, FLAG_REJECT_SENDS = 2, FLAG_IGNORE_COMPLETION = 4, FLAG_IGNORE_SENDS = 8, FLAG_DETECT_DUPLICATES = 16,
        FLAG_BINARY_BODY = 32, FLAG_LIST_BODY = 64, FLAG_LONG_DESCRIPTION = 128, FLAG_ALTERNATE_STATUS = 256,
        FLAG_SLOW_RELEASES = 512, FLAG_SHORT_PEEKS = 1024, FLAG_PAUSING = 2048, FLAG_SECOND_SCHEDULED = 4096,
-       FLAG_REJECT_THIRD = 8192 };
+       FLAG_REJECT_THIRD = 8192, FLAG_STALLING = 16384 };
+enum { STALL_AFTER = 100000, STALL_MS = 600 };
 enum { MAX_SCHEDULED = 64, FIRST_SCHEDULED_SEQ = 1001 };
 enum { PAUSE_AFTER = 100, PAUSE_MS = 400 };
 enum { BUSY_PEEKS_SHIFT = 16 };  // the upper half of the flags is a count
@@ -106,6 +107,8 @@ typedef struct {
     bool client_closed;
     char *arriving;  // The part of a client's message that has arrived.
     size_t arriving_len;
+    size_t written;
+    int64_t stalled_until_ms;
 } conn_state;
 
 static int64_t mono_ms(void) {
@@ -841,9 +844,11 @@ static void serve(broker *b, int fd) {
         pthread_mutex_unlock(&b->mu);
 
         pn_bytes_t w = pn_connection_driver_write_buffer(&c.driver);
-        if (open && w.size > 0) {
+        if ((b->flags & FLAG_STALLING) && !c.stalled_until_ms && c.written > STALL_AFTER) c.stalled_until_ms = mono_ms() + STALL_MS;
+        if (open && w.size > 0 && mono_ms() >= c.stalled_until_ms) {
             ssize_t n = send(fd, w.start, w.size, 0);
             if (n > 0) pn_connection_driver_write_done(&c.driver, (size_t)n);
+            if (n > 0) c.written += (size_t)n;
         }
         struct pollfd p = {.fd = fd, .events = POLLIN, .revents = 0};
         if (open) poll(&p, 1, 2);

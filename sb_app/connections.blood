@@ -85,6 +85,10 @@ fn AppState.submit_connection(mut s: AppState) {
         s.connect_to(cfg, "")
         return
     }
+    if name.contains("\n") {
+        s.conn_error = "The name must be on one line"
+        return
+    }
     if name.len() > MAX_NAME {
         s.conn_error = "The name is too long"
         return

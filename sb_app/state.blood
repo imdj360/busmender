@@ -313,7 +313,7 @@ pub fn AppState.reload_demo_messages(mut s: AppState) {
     }
     s.messages = s.mem_store.peek(s.selected_entity, s.sub_queue, 0u64, 100u32) catch {
         e => {
-            s.status_text = "Could not peek ${s.selected_entity}: $e"
+            s.status_text = "Could not peek ${s.selected_entity}: ${sb_core.error_text(e)}"
             s.status_is_error = true
             []
         }
@@ -664,7 +664,7 @@ fn AppState.start_replay(mut s: AppState) {
     }
     let new_seq = s.mem_store.replay_dlq(s.replay_source_entity, s.send_entity, s.replay_source_seq, s.replay_change()) catch {
         e => {
-            s.status_text = "Replay failed: $e"
+            s.status_text = "Replay failed: ${sb_core.error_text(e)}"
             s.status_is_error = true
             return
         }
@@ -900,7 +900,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.config.mode == .Demo {
                 let seq = s.send_in_demo(due_ms) catch {
                     e => {
-                        s.send_error = "Send failed: $e"
+                        s.send_error = "Send failed: ${sb_core.error_text(e)}"
                         return
                     }
                 }

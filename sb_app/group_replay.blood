@@ -97,7 +97,7 @@ fn AppState.go_on_with_group(mut s: AppState) {
         let error = try {
             let _ = s.mem_store.replay_dlq(s.group.source, s.group.target, item.seq, .Some(new_id_change(item.new_id)))?
             ""
-        } catch { e => "$e" }
+        } catch { e => sb_core.error_text(e) }
         s.group.done += 1
         if error.is_empty() { s.group.replayed += 1 } else { s.skip_in_group([item.seq], error) }
     }

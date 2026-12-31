@@ -335,7 +335,9 @@ fn trace(mut d: Drive, mut s: sb_app.AppState, turn: (mut sb_app.AppState) -> ()
     let found = s.trace.found
     let where_found = ""
     for h in found.hits { where_found = "$where_found ${h.message.message_id} in ${h.place.label()}," }
-    d.check(found.hits.len() == 5 && found.unread.is_empty(), "finds five messages in ${s.trace.searched} lists in $ms ms:$where_found", s)
+    let ours: Vec<str> = [FROM, TO, CHAIN_SUB]
+    // Another part may delete a queue of its own meanwhile.
+    d.check(found.hits.len() == 5 && !(found.unread.any { u => ours.contains(u.place.entity) }), "finds five messages in ${s.trace.searched} lists in $ms ms:$where_found", s)
     let in_order = true
     for i in 1..found.hits.len() { if found.hits[i].message.enqueued_ms < found.hits[i - 1].message.enqueued_ms { in_order = false } }
     d.check(in_order && found.hits.len() > 0 && found.hits[0].message.message_id == "chain-1" && found.hits[0].message.enqueued_ms > 0, "lists them in the order in which they arrived, the first message first", s)

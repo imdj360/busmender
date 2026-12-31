@@ -125,6 +125,13 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             words.push(a)
             continue
         }
+        if a == "--" {
+            while i < args.len() {
+                words.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
         // The value of `--option=value`.
         let inline: Option<str> = .None
         let equals = if a.starts_with("--") { a.find("=") ?? 0 } else { 0 }

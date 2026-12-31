@@ -148,3 +148,11 @@ test "forgetting a connection asks first" {
     assert s.saved_names == ["dev"]
     assert s.forgetting == ""
 }
+
+test "a name with a line break is refused, as the list of names has one on each line" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), false, "test")
+    send_msg(mut s, .SetConnInput { text: "myns.servicebus.windows.net" })
+    send_msg(mut s, .SetConnName { text: "prod\ntest" })
+    send_msg(mut s, .ConnectCloud)
+    assert s.conn_error == "The name must be on one line" && s.saving == ""
+}

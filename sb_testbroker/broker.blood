@@ -47,6 +47,8 @@ pub struct BrokerOptions {
     second_scheduled: bool = false
     /// Answer a copy of message 3 with a `rejected` outcome, and accept the others.
     reject_third: bool = false
+    /// Pause for 600 ms once, after the first 100 kB.
+    stalling: bool = false
     /// Refuse every peek this many times as too busy before answering it.
     busy_peeks: u16 = 0
 }
@@ -72,6 +74,7 @@ pub fn Broker.start(o: BrokerOptions) -> Broker needs { MockBrokerNative } {
     if o.pausing { flags += 2048 }
     if o.second_scheduled { flags += 4096 }
     if o.reject_third { flags += 8192 }
+    if o.stalling { flags += 16384 }
     flags += o.busy_peeks.to_u32() * 65536
     let port: u16 = 0
     let handle = MockBrokerNative.start(o.dlq_messages, o.active_messages, o.body_size, o.sender_credit_delay_ms, flags, mut port)

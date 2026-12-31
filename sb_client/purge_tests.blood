@@ -137,3 +137,12 @@ test "a purge deletes messages larger than the AMQP library buffers" {
         assert b.dlq_remaining() == 0
     }
 }
+
+test "a purge goes on after a pause in the middle of a message" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 110, body_size: 150_000, stalling: true })
+        defer b.stop()
+        let r = purge(b, 200)?
+        assert r.removed == 110 && r.stopped == ""
+    }
+}

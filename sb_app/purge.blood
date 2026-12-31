@@ -98,7 +98,7 @@ fn AppState.start_purge(mut s: AppState) {
     let error = try {
         s.purge.removed = s.mem_store.purge(s.purge.entity, s.purge.sub_queue, (s.purge.limit ?? 0).to_u32())?.to_u64()
         ""
-    } catch { e => "$e" }
+    } catch { e => sb_core.error_text(e) }
     s.reload_demo_entities()
     s.reload_demo_messages()
     s.end_purge(!error.is_empty(), error)

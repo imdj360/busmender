@@ -65,7 +65,7 @@ const HELP: str = """
                            a property, or a message field such as sys.Label (the subject)
       --action <sql>       Changes the matching messages; --action= removes it
 
-    Write --option=value for a value that starts with --.
+    Write --option=value for a value that starts with --, and -- before an ID that starts with -.
 
     The entity can be left out when the connection string has an EntityPath.
     """

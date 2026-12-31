@@ -149,6 +149,12 @@ test "a move needs a target and says what it takes" {
     assert usage_error("purge orders --to parking") == "--to does not apply to 'purge'"
 }
 
+test "after two dashes, nothing is an option" {
+    assert parsed("trace --json -- -abc")? == Invocation { command: .Trace { id: "-abc", max: 500 }, json: true }
+    assert parsed("trace -- --")?.command == .Trace { id: "--", max: 500 }
+    assert usage_error("trace -abc").contains("-abc")
+}
+
 test "trace takes an ID instead of an entity" {
     assert parsed("trace abc")?.command == .Trace { id: "abc", max: 500 }
     assert parsed("trace abc --max 2000 --json --saved prod")?.command == .Trace { id: "abc", max: 2000 }

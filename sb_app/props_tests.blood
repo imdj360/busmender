@@ -141,3 +141,11 @@ test "the dialog says why a message has to wait" {
     send_msg(mut s, .SubmitSend)
     assert s.modal == .Send && s.send_error == "The previous change has not finished yet"
 }
+
+test "a refused message in the demo is explained in plain words" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), false, "test")
+    send_msg(mut s, .OpenSendModal)
+    send_msg(mut s, .SetSendEntity { text: "nowhere" })
+    send_msg(mut s, .SubmitSend)
+    assert s.send_error == "Send failed: there is no entity 'nowhere'"
+}
