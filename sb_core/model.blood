@@ -261,8 +261,9 @@ pub struct ReplayReport {
     refused: Vec<u64> = []
     /// Why the first of `refused` was refused.
     refusal: str = ""
-    /// The message whose copy may have arrived although its original is still there, or 0.
-    uncertain: u64 = 0
+    /// Messages whose copy may have arrived although the original is still there. Ten at most, as
+    /// so many are on their way at once.
+    uncertain: Vec<u64> = []
     /// Why the batch ended early; empty when every item was tried.
     stopped: str = ""
 }

@@ -167,7 +167,7 @@ fn AppState.replay_all_in_prod(mut s: AppState) -> sb_client.LiveWrite {
     s.sub_queue = .DeadLetter
     s.read_only = false
     s.messages = []
-    for i in 1..46u64 { s.messages.push(sb_core.ServiceBusMessage { sequence_number: i, dead_letter_reason: "Timeout" }) }
+    for i in 1..111u64 { s.messages.push(sb_core.ServiceBusMessage { sequence_number: i, dead_letter_reason: "Timeout" }) }
     send_msg(mut s, .ReplayGroup { reason: "Timeout" })
     send_msg(mut s, .ConfirmReplayGroup)
     s.take_write()
@@ -193,7 +193,7 @@ test "a replay goes on in its own namespace after switching to another" {
     assert third.config.shared_access_key == "prod-key"
     s.finish_items(third)
     assert !s.group.running
-    assert s.status_text.starts_with("prod: Replayed 45 of 45")
+    assert s.status_text.starts_with("prod: Replayed 110 of 110")
     // The counts of prod are read again, and dev is left alone.
     s.pending_read = .None
     let list = s.take_read()

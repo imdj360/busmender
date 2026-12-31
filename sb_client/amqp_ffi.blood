@@ -542,7 +542,7 @@ pub fn amqp_replay_many(
         match results[i] {
             RESULT_DONE => report.replayed.push(items[i].seq)
             RESULT_REFUSED => report.refused.push(items[i].seq)
-            RESULT_UNCERTAIN => { report.uncertain = items[i].seq }
+            RESULT_UNCERTAIN => report.uncertain.push(items[i].seq)
             _ => ()
         }
     }

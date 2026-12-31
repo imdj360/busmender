@@ -126,7 +126,7 @@ test "a whole group is replayed to a queue that detects duplicates" {
 
         send_msg(mut s, .ReplayGroup { reason: "Boom" })
         send_msg(mut s, .ConfirmReplayGroup)
-        for _ in 0..3 { run_pending(mut s) }
+        for _ in 0..2 { run_pending(mut s) }
         assert s.status_text == "Replayed 60 of 60 messages to dedup"
         run_pending(mut s)
         assert s.messages.len() == 0

@@ -185,7 +185,7 @@ Replaying, moving, deleting and cancelling first tell what they would do, and th
 - **Templates**: save a message and send it again later, with a fresh ID or time filled in.
 - **Edit and resend** a copy of an active message, also without its subject or some of its properties. The original stays where it is.
 - **Replay** a dead letter, edited or unchanged. The original is removed only after the broker has accepted the copy.
-- **Replay a group**: all loaded dead letters with the same reason, in batches of 20. You can stop between batches. Refused messages are skipped and listed, and the replay stops if it is unclear whether a copy arrived. You can set or remove one custom property on every copy, such as a wrong tenant.
+- **Replay a group**: all loaded dead letters with the same reason, in batches of 50. You can stop between batches. Refused messages are skipped and listed, and the replay stops if it is unclear whether a copy arrived. Ten copies are on their way at once, so after a lost connection it names the few messages to check. You can set or remove one custom property on every copy, such as a wrong tenant.
 - **Move all messages** of a queue or subscription, waiting or failed, to another queue or topic of the same namespace. The order is kept, within each session too, and each original is removed only after its copy has arrived.
 - **Try a replay first**: replay five messages of a group, see how many were handled and how many failed again, and only then replay the rest.
 - **Delete chosen messages**: one, the ones you tick, or all with one reason, failed or waiting. To reach a message, the ones before it are locked for a moment. A failed message must be among the first 4,000, a waiting one among the first 500.

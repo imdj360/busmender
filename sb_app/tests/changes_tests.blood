@@ -104,7 +104,7 @@ test "a group replay is one line" {
         send_msg(mut s, .ResumeGroupReplay)
         while s.group.running { s.finish_whole_batch(s.take_write()) }
         let lines = s.written()
-        assert lines.len() == 1 && lines[0].change == "replay" && lines[0].count == 45 && lines[0].target == "orders" && lines[0].outcome == "done"
+        assert lines.len() == 1 && lines[0].change == "replay" && lines[0].count == 110 && lines[0].target == "orders" && lines[0].outcome == "done"
     }
 }
 

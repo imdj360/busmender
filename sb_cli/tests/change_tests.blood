@@ -133,8 +133,8 @@ test "a replay stops when it is unclear whether a copy arrived" {
         defer b.stop()
         provide { sb_core.MemRead(store_with(45, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
             let out = change("replay orders --all --yes")?
-            assert out.failed && out.note.starts_with("Stopped early: message 1: ")
-            assert b.copies() == 1
+            assert out.failed && out.note.starts_with("Stopped early: messages #1, #2, #3, #4, #5, #6, #7, #8, #9, #10: ")
+            assert b.copies() == 10
         }
     }
 }

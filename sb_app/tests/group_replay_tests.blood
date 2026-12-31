@@ -17,11 +17,11 @@ fn AppState.start_group(mut s: AppState, reason: str) {
     send_msg(mut s, .ConfirmReplayGroup)
 }
 
-/// 45 messages with one reason, which take three batches.
+/// 110 messages with one reason, which take three batches.
 fn long_state() -> AppState {
     let s = replayable_state("orders")
     s.messages = []
-    for i in 1..46u64 { s.messages.push(sb_core.ServiceBusMessage { sequence_number: i, dead_letter_reason: "Common" }) }
+    for i in 1..111u64 { s.messages.push(sb_core.ServiceBusMessage { sequence_number: i, dead_letter_reason: "Common" }) }
     s
 }
 
@@ -68,16 +68,16 @@ test "a large group is replayed in batches" {
     let s = long_state()
     s.start_group("Common")
     let first = s.take_write()
-    assert first.items.len() == 20 && first.items[0].seq == 1
+    assert first.items.len() == 50 && first.items[0].seq == 1
     s.finish_whole_batch(first)
-    assert s.messages.len() == 25
-    assert s.status_text == "Replaying messages 21 to 40 of 45 to orders..."
+    assert s.messages.len() == 60
+    assert s.status_text == "Replaying messages 51 to 100 of 110 to orders..."
     let second = s.take_write()
     s.finish_whole_batch(second)
     let third = s.take_write()
-    assert seqs_of(third) == [41, 42, 43, 44, 45]
+    assert seqs_of(third) == [101, 102, 103, 104, 105, 106, 107, 108, 109, 110]
     s.finish_whole_batch(third)
-    assert s.status_text == "Replayed 45 of 45 messages to orders"
+    assert s.status_text == "Replayed 110 of 110 messages to orders"
 }
 
 test "a refused message is skipped and stays in the list" {
@@ -86,13 +86,13 @@ test "a refused message is skipped and stays in the list" {
     let first = s.take_write()
     let done = seqs_of(first)
     let _ = done.pop()?
-    s.finish_batch(first, .{ replayed: done, refused: [20], refusal: "too old" })
+    s.finish_batch(first, .{ replayed: done, refused: [50], refusal: "too old" })
     let second = s.take_write()
     s.finish_whole_batch(second)
     let third = s.take_write()
     s.finish_whole_batch(third)
     assert s.messages.len() == 1
-    assert s.status_text == "Replayed 44 of 45 messages to orders, skipped #20: too old"
+    assert s.status_text == "Replayed 109 of 110 messages to orders, skipped #50: too old"
     assert s.status_is_error
 }
 
@@ -100,7 +100,7 @@ test "a group stops when it is unknown whether a message was delivered" {
     let s = replayable_state("orders")
     s.start_group("Common")
     let w = s.take_write()
-    s.finish_batch(w, .{ replayed: [2], uncertain: 3, stopped: "no answer" })
+    s.finish_batch(w, .{ replayed: [2], uncertain: [3], stopped: "no answer" })
     assert s.pending_write is .None
     assert s.messages.len() == 4
     assert s.status_text == "Replayed 1 of 3 messages to orders, stopped at #3 with 1 not tried: no answer"
@@ -116,13 +116,13 @@ test "a group stops when the connection fails" {
     let second = s.take_write()
     s.finish_batch(second, .{ stopped: "cannot connect" })
     assert s.pending_write is .None
-    assert s.status_text == "Replayed 20 of 45 messages to orders, stopped with 25 not tried: cannot connect"
+    assert s.status_text == "Replayed 50 of 110 messages to orders, stopped with 60 not tried: cannot connect"
 
     s.start_group("Common")
     let third = s.take_write()
     s.finish_write(third, "bad entity name")
     assert s.pending_write is .None
-    assert s.status_text == "Replayed 0 of 25 messages to orders, stopped with 25 not tried: bad entity name"
+    assert s.status_text == "Replayed 0 of 60 messages to orders, stopped with 60 not tried: bad entity name"
 }
 
 test "a running group can be stopped" {
@@ -132,7 +132,7 @@ test "a running group can be stopped" {
     send_msg(mut s, .StopGroupReplay)
     s.finish_whole_batch(first)
     assert s.pending_write is .None
-    assert s.status_text == "Replayed 20 of 45 messages to orders, stopped with 25 not tried"
+    assert s.status_text == "Replayed 50 of 110 messages to orders, stopped with 60 not tried"
     assert !s.status_is_error
 }
 
@@ -171,7 +171,7 @@ test "a group keeps going when another entity is opened" {
     send_msg(mut s, .SelectEntity { path: "dedup" })
     s.finish_whole_batch(first)
     let second = s.take_write()
-    assert second.source == "orders" && second.items[0].seq == 21
+    assert second.source == "orders" && second.items[0].seq == 51
 }
 
 test "nothing else can be sent while a group is replayed" {
@@ -182,7 +182,7 @@ test "nothing else can be sent while a group is replayed" {
     assert s.modal == .None
     s.finish_whole_batch(first)
     assert !s.can_write()
-    assert s.take_write().items[0].seq == 21
+    assert s.take_write().items[0].seq == 51
 }
 
 test "every copy gets its own new ID when the target may discard repeats" {

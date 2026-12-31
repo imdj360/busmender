@@ -65,8 +65,8 @@ priv fn AppState.change_in(s: AppState, result: sb_client.LiveResult) -> Option<
     match result {
         .Write { write: w, error, report: r } => {
             if !w.items.is_empty() {
-                let tried = r.replayed.len() + r.refused.len() + if r.uncertain == 0 { 0 } else { 1 }
-                return noted(w.config, "replay", w.source, w.target, r.replayed.len(), first_of(error, first_of(r.stopped, r.refusal)), r.uncertain != 0, s.group.done + tried >= s.group.items.len())
+                let tried = r.replayed.len() + r.refused.len() + r.uncertain.len()
+                return noted(w.config, "replay", w.source, w.target, r.replayed.len(), first_of(error, first_of(r.stopped, r.refusal)), !r.uncertain.is_empty(), s.group.done + tried >= s.group.items.len())
             }
             let (change, entity) = match w.kind {
                 .Send => (if w.due_ms > 0 { "schedule" } else { "send" }, w.target.clone())

@@ -2,7 +2,7 @@ namespace sb_app
 
 /// Messages replayed over one connection. A batch cannot be interrupted, but a larger one fetches
 /// the head of the dead-letter queue less often.
-const BATCH_SIZE: u64 = 20
+const BATCH_SIZE: u64 = 50
 /// Messages that a trial replays before it waits for the user.
 const TRIAL_SIZE: u64 = 5
 /// Skipped messages named in the status bar.
@@ -213,7 +213,7 @@ priv fn AppState.skip_in_group(mut s: AppState, seqs: Vec<u64>, reason: str) {
 }
 
 fn AppState.apply_batch(mut s: AppState, w: sb_client.LiveWrite, error: str, r: sb_core.ReplayReport) {
-    s.group.done += r.replayed.len() + r.refused.len() + if r.uncertain == 0 { 0 } else { 1 }
+    s.group.done += r.replayed.len() + r.refused.len() + r.uncertain.len()
     s.group.replayed += r.replayed.len()
     s.skip_in_group(r.refused, r.refusal)
     s.forget_replayed(w, r.replayed)
@@ -221,7 +221,7 @@ fn AppState.apply_batch(mut s: AppState, w: sb_client.LiveWrite, error: str, r: 
     let left = s.group.not_tried()
     let cause = if error.is_empty() { r.stopped } else { error.clone() }
     if !cause.is_empty() {
-        s.end_group(stopped_label(if r.uncertain == 0 { "stopped" } else { "stopped at #${r.uncertain}" }, left), cause)
+        s.end_group(stopped_label(if r.uncertain.is_empty() { "stopped" } else { "stopped at ${named(r.uncertain)}" }, left), cause)
     } else if left == 0 {
         s.end_group("", "")
     } else if s.group.stopping {

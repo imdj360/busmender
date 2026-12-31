@@ -2,7 +2,7 @@ namespace sb_app
 
 fn trial_bar_id() -> ui.Id { area_id().child("trial_bar") }
 
-/// A group of 45 of which 5 were tried, waiting for the user. The first look at the copies is not
+/// A group of 110 of which 5 were tried, waiting for the user. The first look at the copies is not
 /// done yet.
 fn tried_state() -> AppState {
     let s = long_state()
@@ -35,9 +35,9 @@ test "a trial replays five messages and then waits" {
     assert seqs_of(w) == [1, 2, 3, 4, 5]
     s.finish_whole_batch(w)
     assert s.group.paused && s.pending_write is .None
-    assert s.messages.len() == 40
+    assert s.messages.len() == 105
     assert !s.can_write()
-    assert s.status_text == "Replayed 5 of 45 messages to orders to try it" && !s.status_is_error
+    assert s.status_text == "Replayed 5 of 110 messages to orders to try it" && !s.status_is_error
 }
 
 test "after a trial BusMender looks for the copies" {
@@ -45,7 +45,7 @@ test "after a trial BusMender looks for the copies" {
     let c = s.take_check()
     assert c.entity == "orders" && c.config == s.group.config
     assert c.trail.ids == ["msg-1", "msg-2", "msg-3", "msg-4", "msg-5"]
-    assert c.trail.from_seq == 46
+    assert c.trail.from_seq == 111
     assert s.trial_result() == "Looking for the copies…"
     s.finish_check(c, .{ handled: 2, waiting: 1, failed: 2, reason: "BadJson" }, "")
     assert s.trial_result() == "2 failed again (BadJson), 1 still waiting, 2 handled"
@@ -94,11 +94,12 @@ test "the rest is replayed in batches after a trial" {
     send_msg(mut s, .ResumeGroupReplay)
     assert !s.group.paused
     let second = s.take_write()
-    assert second.items.len() == 20 && second.items[0].seq == 6
+    assert second.items.len() == 50 && second.items[0].seq == 6
     s.finish_whole_batch(second)
     let third = s.take_write()
     s.finish_whole_batch(third)
-    assert s.status_text == "Replayed 45 of 45 messages to orders"
+    s.finish_whole_batch(s.take_write())
+    assert s.status_text == "Replayed 110 of 110 messages to orders"
     assert s.can_write()
 }
 
@@ -106,7 +107,7 @@ test "a trial can be stopped, and the rest stays" {
     let s = tried_state()
     send_msg(mut s, .StopGroupReplay)
     assert !s.group.running && s.can_write()
-    assert s.status_text == "Replayed 5 of 45 messages to orders, stopped with 40 not tried" && !s.status_is_error
+    assert s.status_text == "Replayed 5 of 110 messages to orders, stopped with 105 not tried" && !s.status_is_error
     let c = sb_client.CopyCheck { id: 1, config: s.config.clone(), entity: "orders", trail: sb_core.CopyTrail {} }
     s.reads_running += 1
     s.finish_check(c, .{ failed: 5 }, "")
@@ -124,7 +125,7 @@ test "locking writes ends a trial" {
 test "nothing else can be changed until the user decides about the rest" {
     let s = tried_state()
     send_msg(mut s, .ReplayGroup { reason: "Common" })
-    assert s.modal == .None && s.group.items.len() == 45
+    assert s.modal == .None && s.group.items.len() == 110
     assert s.status_text == "Replay or stop the rest of the trial first" && s.status_is_error
 }
 
@@ -133,7 +134,7 @@ test "a trial that fails ends the replay" {
     send_msg(mut s, .ReplayGroup { reason: "Common" })
     send_msg(mut s, .TryReplayGroup)
     let w = s.take_write()
-    s.finish_batch(w, .{ replayed: [1, 2], uncertain: 3, stopped: "no answer" })
+    s.finish_batch(w, .{ replayed: [1, 2], uncertain: [3], stopped: "no answer" })
     assert !s.group.running && s.status_is_error
 }
 
@@ -147,7 +148,7 @@ test "only copies that were sent and have an ID are followed" {
     let c = s.take_check()
     assert c.trail.ids == ["msg-1", "msg-4", "msg-5"]
     s.finish_check(c, .{ handled: 3 }, "")
-    assert s.trial_title() == "Tried 5 of 45: 4 copies sent to orders, skipped #3 (too old)"
+    assert s.trial_title() == "Tried 5 of 110: 4 copies sent to orders, skipped #3 (too old)"
     assert s.trial_result() == "3 handled, 1 without a message ID cannot be followed"
 }
 

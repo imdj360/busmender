@@ -577,6 +577,12 @@ static int sb_send_message_on_link(pn_link_t *sender, pn_message_t *msg, const c
     return -1;
 }
 
+static pn_delivery_t *sb_last_sent(pn_link_t *tx) {
+    pn_delivery_t *last = pn_unsettled_head(tx);
+    while (last && pn_unsettled_next(last)) last = pn_unsettled_next(last);
+    return last;
+}
+
 static pn_bytes_t sb_recv_delivery_bytes(pn_delivery_t *dlv, size_t *out_len) {
     pn_bytes_t res = {0, NULL};
     size_t pending = pn_delivery_pending(dlv);
@@ -1340,12 +1346,24 @@ static int sb_prepare_copy(pn_message_t *msg, const sb_override *ovr, bool keep_
 // that expires counts as a failed delivery.
 enum { SB_REPLAY_MAX_WINDOW = 50, SB_REPLAY_MAX_DEAD_SCAN = 4000, SB_REPLAY_MAX_WAITING_SCAN = 500 };
 
+// Copies that may wait for an answer at the same time. When the connection breaks, it is unclear
+// what became of so many messages at most.
+enum { SB_REPLAY_OPEN = 10 };
+
+typedef enum {
+    SB_ITEM_WAITING = 0,
+    SB_ITEM_SENT,    // the broker has not answered the copy yet
+    SB_ITEM_COPIED,  // the copy arrived, or none is needed, and the removal is not confirmed yet
+} sb_item_phase;
+
 typedef struct {
     uint64_t seq;
     const sb_override *change;  // NULL to copy the message as it is
     uint8_t result;             // SB_REPLAY_*
     pn_delivery_t *original;    // NULL until the message is found
     pn_message_t *copy;
+    sb_item_phase phase;        // How far it got; `result` says whether it is decided.
+    pn_delivery_t *sent;
 } sb_replay_item;
 
 typedef struct {
@@ -1357,15 +1375,15 @@ typedef struct {
     size_t count;
     sb_replay_item **found;  // In order of arrival, which is the order they are replayed in.
     size_t found_count;
-    size_t current;  // Index in `found` of the item being replayed.
+    size_t next;  // Index in `found` of the item to start with next.
+    size_t open;  // Items that were started and are not decided.
     uint32_t granted;  // Messages the broker may send in all.
     uint32_t scanned;
     sb_strbuf arriving;
     int64_t last_arrival_ms;
     int64_t item_ms;  // Time allowed for each item.
-    bool copy_sent;
-    bool copy_accepted;
     char refusal[512];  // Why the first refused item was refused.
+    char stop[512];  // Why no other item is started, while the open ones go on.
 } sb_replay;
 
 static void sb_replay_fail(sb_amqp_ctx *ctx, const char *msg) {
@@ -1373,8 +1391,14 @@ static void sb_replay_fail(sb_amqp_ctx *ctx, const char *msg) {
     ctx->failed = true;
 }
 
-static sb_replay_item *sb_replay_current(const sb_replay *r) {
-    return r->current < r->found_count ? r->found[r->current] : NULL;
+// The open item in `phase` that `dlv` is about.
+static sb_replay_item *sb_replay_open_item(const sb_replay *r, sb_item_phase phase, const pn_delivery_t *dlv) {
+    for (size_t i = 0; i < r->next; i++) {
+        sb_replay_item *item = r->found[i];
+        if (item->result != SB_REPLAY_NOT_TRIED || item->phase != phase) continue;
+        if (dlv == (phase == SB_ITEM_SENT ? item->sent : item->original)) return item;
+    }
+    return NULL;
 }
 
 static void sb_replay_refuse(sb_replay *r, sb_replay_item *item, const char *why) {
@@ -1382,11 +1406,16 @@ static void sb_replay_refuse(sb_replay *r, sb_replay_item *item, const char *why
     if (!r->refusal[0]) snprintf(r->refusal, sizeof(r->refusal), "%s", why);
 }
 
-static void sb_replay_next(sb_amqp_ctx *ctx, sb_replay *r) {
-    r->current++;
-    r->copy_sent = false;
-    r->copy_accepted = false;
+static void sb_replay_decided(sb_amqp_ctx *ctx, sb_replay *r) {
+    r->open--;
     ctx->deadline_ms = now_ms() + r->item_ms;
+}
+
+// Starts no other item, and lets the open ones finish.
+static void sb_replay_stop(sb_amqp_ctx *ctx, sb_replay *r, sb_replay_item *item, const char *why) {
+    item->result = SB_REPLAY_UNCERTAIN;
+    if (!r->stop[0]) snprintf(r->stop, sizeof(r->stop), "%s", why);
+    sb_replay_decided(ctx, r);
 }
 
 // Lets the broker send up to `more` further messages.
@@ -1424,6 +1453,7 @@ static void sb_replay_scan(sb_amqp_ctx *ctx, sb_replay *r, pn_delivery_t *dlv) {
     // Every message fetched in vain has to be unlocked again, which is slow. So only ask for as many
     // as are missing, and for more with each one that is not wanted.
     if (!item) sb_replay_grant(r, 2);
+    else if (r->count - r->found_count - 1 > r->granted - r->scanned) sb_replay_grant(r, 1);
     if (item) {
         item->original = dlv;
         item->copy = msg;
@@ -1444,17 +1474,20 @@ static void sb_rejection(pn_delivery_t *dlv, char *why, size_t cap) {
 
 static void sb_replay_on_outcome(sb_amqp_ctx *ctx, sb_replay *r, sb_replay_item *item, pn_delivery_t *dlv) {
     uint64_t state = pn_delivery_remote_state(dlv);
+    if (state == 0 && !pn_delivery_settled(dlv)) return;
     char why[400];
     sb_rejection(dlv, why, sizeof(why));
     pn_delivery_settle(dlv);
+    item->sent = NULL;
     if (state == PN_ACCEPTED) {
-        r->copy_accepted = true;
+        item->phase = SB_ITEM_COPIED;
         pn_delivery_update(item->original, PN_ACCEPTED);
+        ctx->deadline_ms = now_ms() + r->item_ms;
     } else if (state == 0) {
-        sb_replay_fail(ctx, "no outcome was given");
+        sb_replay_stop(ctx, r, item, "no outcome was given");
     } else {
         sb_replay_refuse(r, item, why);
-        sb_replay_next(ctx, r);
+        sb_replay_decided(ctx, r);
     }
 }
 
@@ -1467,47 +1500,57 @@ static void sb_replay_on_event(sb_amqp_ctx *ctx, sb_replay *r, pn_event_t *ev) {
     if (et != PN_DELIVERY) return;
 
     pn_delivery_t *dlv = pn_event_delivery(ev);
-    sb_replay_item *item = sb_replay_current(r);
     if (pn_event_link(ev) == r->rx) {
-        if (!item || dlv != item->original || !r->copy_accepted) {
+        sb_replay_item *item = sb_replay_open_item(r, SB_ITEM_COPIED, dlv);
+        if (!item) {
             sb_replay_scan(ctx, r, dlv);
         } else if (pn_delivery_updated(dlv)) {
             uint64_t state = pn_delivery_remote_state(dlv);
             if (state == PN_ACCEPTED || (state == 0 && pn_delivery_settled(dlv))) {
                 pn_delivery_settle(dlv);
                 item->result = SB_REPLAY_DONE;
-                sb_replay_next(ctx, r);
+                sb_replay_decided(ctx, r);
             } else {
-                sb_replay_fail(ctx, "broker refused to complete the original");
+                sb_replay_stop(ctx, r, item, "broker refused to complete the original");
             }
         }
-    } else if (pn_event_link(ev) == r->tx && item && r->copy_sent && !r->copy_accepted && pn_delivery_updated(dlv)) {
-        sb_replay_on_outcome(ctx, r, item, dlv);
+    } else if (r->tx && pn_event_link(ev) == r->tx && pn_delivery_updated(dlv)) {
+        sb_replay_item *item = sb_replay_open_item(r, SB_ITEM_SENT, dlv);
+        if (item) sb_replay_on_outcome(ctx, r, item, dlv);
     }
 }
 
-// Sends the next copy when it can, or decides about messages that were not found. Returns false
-// once nothing is left to do.
-static bool sb_replay_step(sb_amqp_ctx *ctx, sb_replay *r, int64_t quiet_ms) {
-    sb_replay_item *item = sb_replay_current(r);
-    if (item) {
-        if (r->copy_sent) return true;
+// Starts with as many of the messages that were found as may be open.
+static void sb_replay_start(sb_amqp_ctx *ctx, sb_replay *r) {
+    size_t most = r->tx ? SB_REPLAY_OPEN : 1;
+    while (r->open < most && r->next < r->found_count) {
+        if (r->tx && pn_link_credit(r->tx) <= 0) return;
+        sb_replay_item *item = r->found[r->next++];
+        r->open++;
         if (!r->tx) {
-            r->copy_sent = r->copy_accepted = true;
+            item->phase = SB_ITEM_COPIED;
             pn_delivery_update(item->original, PN_ACCEPTED);
-            return true;
+            return;
         }
-        if (pn_link_credit(r->tx) <= 0) return true;
         char tag[24];
-        snprintf(tag, sizeof(tag), "rpl%zu", r->current);
+        snprintf(tag, sizeof(tag), "rpl%zu", r->next);
         if (sb_prepare_copy(item->copy, item->change, false) != 0 || sb_send_message_on_link(r->tx, item->copy, tag) != 0) {
             sb_replay_refuse(r, item, "failed to prepare the copy");
-            sb_replay_next(ctx, r);
-        } else {
-            r->copy_sent = true;
+            sb_replay_decided(ctx, r);
+            continue;
         }
-        return true;
+        item->sent = sb_last_sent(r->tx);
+        item->phase = SB_ITEM_SENT;
     }
+}
+
+// Sends the next copies when it can, or decides about messages that were not found. Returns false
+// once nothing is left to do.
+static bool sb_replay_step(sb_amqp_ctx *ctx, sb_replay *r, int64_t quiet_ms) {
+    if (!r->stop[0]) sb_replay_start(ctx, r);
+    if (r->open > 0) return true;
+    if (r->stop[0]) return false;
+    if (r->next < r->found_count) return true;
     if (r->found_count == r->count) return false;
 
     bool out_of_reach = r->scanned >= r->max_scan;
@@ -2283,6 +2326,28 @@ int32_t sb_amqp_resend(
 // `target_path` is NULL. Returns 0 when all of them were tried. `detail` says why it stopped or else
 // why the first refused item was refused.
 // `session_id` is for the waiting messages of a queue with sessions, or else NULL.
+// Says why a replay or a deletion ended. `unanswered` of the `uncertain` messages have a copy that
+// was not confirmed.
+static void sb_describe_stop(char *detail, size_t cap, const char *cause, size_t uncertain, size_t unanswered, bool copies) {
+    if (uncertain == 0) {
+        snprintf(detail, cap, "%s", cause);
+    } else if (!copies) {
+        snprintf(detail, cap, "the broker did not confirm the deletion (%s)", cause);
+    } else if (uncertain == 1 && unanswered == 0) {
+        snprintf(detail, cap,
+                 "the copy was delivered, but the original may still be in the dead-letter queue (%s); replaying again would duplicate it",
+                 cause);
+    } else if (unanswered == 0) {
+        snprintf(detail, cap,
+                 "%zu copies were delivered, but their originals may still be in the dead-letter queue (%s); replaying again would duplicate them",
+                 uncertain, cause);
+    } else if (uncertain == 1) {
+        snprintf(detail, cap, "the broker did not confirm the copy (%s); check the target before replaying again", cause);
+    } else {
+        snprintf(detail, cap, "the broker did not confirm %zu copies or the removal of their originals (%s); check the target before replaying again", uncertain, cause);
+    }
+}
+
 static int sb_replay_run(
     const char *host, uint16_t port, int32_t use_tls, const char *sas_token,
     const char *entity_path, bool dead_letters, const char *session_id, const char *target_path, const char *target_sas_token,
@@ -2340,27 +2405,19 @@ static int sb_replay_run(
         if (ctx.failed || !sb_replay_step(&ctx, &r, r.item_ms / 4)) break;
         sb_ctx_pump(&ctx);
     }
-    bool stopped = ctx.failed;
+    bool stopped = ctx.failed || r.stop[0];
 
     sb_release_locks(&ctx, r.rx);
-    const char *cause = ctx.err[0] ? ctx.err : target_path ? "replay failed" : "deleting failed";
-    sb_replay_item *item = sb_replay_current(&r);
-    if (!stopped) {
-        snprintf(detail, detail_cap, "%s", r.refusal);
-    } else if (item && r.copy_accepted && !target_path) {
-        item->result = SB_REPLAY_UNCERTAIN;
-        snprintf(detail, detail_cap, "the broker did not confirm the deletion (%s)", cause);
-    } else if (item && r.copy_accepted) {
-        item->result = SB_REPLAY_UNCERTAIN;
-        snprintf(detail, detail_cap,
-                 "the copy was delivered, but the original may still be in the dead-letter queue (%s); replaying again would duplicate it",
-                 cause);
-    } else if (item && r.copy_sent) {
-        item->result = SB_REPLAY_UNCERTAIN;
-        snprintf(detail, detail_cap, "the broker did not confirm the copy (%s); check the target before replaying again", cause);
-    } else {
-        snprintf(detail, detail_cap, "%s", cause);
+    const char *cause = r.stop[0] ? r.stop : ctx.err[0] ? ctx.err : target_path ? "replay failed" : "deleting failed";
+    size_t uncertain = 0, unanswered = 0;
+    for (size_t i = 0; i < r.next; i++) {
+        sb_replay_item *item = r.found[i];
+        if (item->result == SB_REPLAY_NOT_TRIED) item->result = SB_REPLAY_UNCERTAIN;
+        if (item->result != SB_REPLAY_UNCERTAIN) continue;
+        uncertain++;
+        if (item->phase == SB_ITEM_SENT) unanswered++;
     }
+    sb_describe_stop(detail, detail_cap, !stopped ? r.refusal : cause, uncertain, unanswered, target_path != NULL);
     for (size_t i = 0; i < count; i++) pn_message_free(items[i].copy);
     free(r.found);
     sb_sb_free(&r.arriving);
@@ -3022,8 +3079,7 @@ static void sb_move_send(sb_move *m) {
             sb_move_refuse(m, slot, "failed to prepare the copy");
             return;
         }
-        slot->sent = pn_unsettled_head(m->tx);
-        while (slot->sent && pn_unsettled_next(slot->sent)) slot->sent = pn_unsettled_next(slot->sent);
+        slot->sent = sb_last_sent(m->tx);
         slot->state = SB_MOVE_SENT;
         pn_message_free(slot->copy);
         slot->copy = NULL;

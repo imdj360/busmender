@@ -1,7 +1,7 @@
 namespace sb_cli
 
 /// Dead letters replayed over one connection.
-const REPLAY_BATCH: u64 = 20
+const REPLAY_BATCH: u64 = 100
 /// Messages deleted over one connection.
 const PURGE_BATCH: u32 = 500
 /// Messages moved over one connection.
@@ -334,8 +334,8 @@ priv fn replay_all(p: ReplayPlan, json: bool) -> Output needs { sb_core.ServiceB
         replayed += r.replayed.len()
         if refusal.is_empty() { refusal = r.refusal.clone() }
         for seq in r.refused { skipped.push(seq) }
-        uncertain = uncertain || r.uncertain != 0
-        stopped = if r.uncertain == 0 { r.stopped.clone() } else { "message ${r.uncertain}: ${r.stopped}" }
+        uncertain = uncertain || !r.uncertain.is_empty()
+        stopped = if r.uncertain.is_empty() { r.stopped.clone() } else { "${if r.uncertain.len() == 1 { "message" } else { "messages" }} ${numbers(r.uncertain)}: ${r.stopped}" }
     }
     let wanted = p.items.len() + p.missing.len()
     let failed = replayed < wanted || wanted == 0

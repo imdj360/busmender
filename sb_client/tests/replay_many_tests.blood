@@ -18,7 +18,7 @@ test "a batch replays the chosen messages and leaves the others unlocked" {
         defer b.stop()
         let r = replay_many(b, [2, 4, 115], false)?
         assert r.replayed == [2, 4, 115]
-        assert r.refused.is_empty() && r.uncertain == 0 && r.stopped == ""
+        assert r.refused.is_empty() && r.uncertain.is_empty() && r.stopped == ""
         assert b.copies() == 3
         assert b.copied_message().contains("id=msg-115\n")
         assert b.dlq_remaining() == 117
@@ -73,8 +73,8 @@ test "a batch stops when a copy is not confirmed" {
         defer b.stop()
         let r = replay_many(b, [1, 2], false)?
         assert r.replayed.is_empty() && r.refused.is_empty()
-        assert r.uncertain == 1
-        assert r.stopped.contains("did not confirm the copy")
+        assert r.uncertain == [1, 2]
+        assert r.stopped.contains("did not confirm 2 copies")
         assert b.dlq_locked() == 0
     }
 }
@@ -84,9 +84,9 @@ test "a batch stops when an original cannot be removed" {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 3, ignore_completion: true })
         defer b.stop()
         let r = replay_many(b, [1, 2], false)?
-        assert r.uncertain == 1
+        assert r.uncertain == [1, 2]
         assert r.stopped.contains("may still be in the dead-letter queue")
-        assert b.copies() == 1
+        assert b.copies() == 2
     }
 }
 
@@ -96,7 +96,7 @@ test "a batch stops at a message that is out of reach" {
         defer b.stop()
         let r = replay_many(b, [1, 4_050], false)?
         assert r.replayed == [1]
-        assert r.refused.is_empty() && r.uncertain == 0
+        assert r.refused.is_empty() && r.uncertain.is_empty()
         assert r.stopped.contains("#4050 is not among the first 4000 available dead-letter messages")
         assert b.dlq_remaining() == 4_099
         assert b.dlq_locked() == 0
@@ -107,7 +107,7 @@ test "a batch that cannot connect tries nothing" {
     provide { AmqpNative } {
         let cfg = sb_core.ConnectionConfig { mode: .Emulator, endpoint_host: "127.0.0.1", port: 1u16, use_tls: false }
         let r = amqp_replay_many(cfg, "orders", "orders", [sb_core.ReplayItem { seq: 1 }], sb_core.PropChange {}, "", "", 1_000u32)?
-        assert r.replayed.is_empty() && r.refused.is_empty() && r.uncertain == 0
+        assert r.replayed.is_empty() && r.refused.is_empty() && r.uncertain.is_empty()
         assert r.stopped != ""
     }
 }
@@ -201,5 +201,46 @@ test "every copy of a batch gets the same change, and keeps the rest" {
             assert copy.contains("property:tenant=string:globex\n") && copy.contains("property:tries=long:2\n")
             assert !copy.contains("acme") && !copy.contains("isVip")
         }
+    }
+}
+
+test "a batch that is larger than the window is replayed in order" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 130 })
+        defer b.stop()
+        let wanted: Vec<u64> = []
+        for i in 1..121u64 { wanted.push(i) }
+        let r = replay_many(b, wanted, false)?
+        assert r.replayed == wanted && r.stopped.is_empty() && r.refused.is_empty()
+        assert b.copies() == 120 && b.out_of_order() == 0
+        assert b.dlq_remaining() == 10 && b.dlq_locked() == 0
+    }
+}
+
+test "a refused message does not hold up those that are on their way" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 6, reject_third: true })
+        defer b.stop()
+        let r = replay_many(b, [1, 2, 3, 4, 5, 6], false)?
+        assert r.replayed == [1, 2, 4, 5, 6] && r.refused == [3] && r.uncertain.is_empty()
+        assert b.dlq_remaining() == 1 && b.dlq_locked() == 0
+    }
+}
+
+test "after a lost connection every message is accounted for" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 30 })
+        defer b.stop()
+        let items: Vec<sb_core.ReplayItem> = []
+        for seq in 1..31u64 { items.push(sb_core.ReplayItem { seq, new_id: if seq == 15 { "lose-connection" } else { "" } }) }
+        let r = amqp_replay_many(broker_config(b), "orders", "orders", items, sb_core.PropChange {}, "", "", 2_000u32)?
+        b.wait_idle()
+        assert !r.stopped.is_empty() && r.refused.is_empty()
+        assert r.uncertain.contains(15) && r.uncertain.len() <= 10
+        for seq in r.replayed { assert !r.uncertain.contains(seq) }
+        // What is neither replayed nor uncertain was not sent, and every original that is not
+        // replayed is still there or was removed only after its copy arrived.
+        assert b.copies().to_u64() >= r.replayed.len() && b.copies().to_u64() <= r.replayed.len() + r.uncertain.len()
+        assert b.copies() + b.dlq_remaining() >= 30
     }
 }
