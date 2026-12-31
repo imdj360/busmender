@@ -5,8 +5,8 @@ class Busmender < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/imdj360/busmender/releases/download/v0.6.0/BusMender-0.6.0-macos-arm64.zip"
-      sha256 "fcc7c4f67a65bfbde341f189a82758c2f2e43672fc0876e0a5590b58943fbd3d"
+      url "https://github.com/imdj360/busmender/releases/download/v0.7.0/BusMender-0.7.0-macos-arm64.zip"
+      sha256 "742fa42c33958b532f1aacb6412394dbcb46042fc234756adc6eec7717876a21"
     end
 
     depends_on arch: :arm64
@@ -15,13 +15,13 @@ class Busmender < Formula
 
   on_linux do
     on_intel do
-      url "https://github.com/imdj360/busmender/releases/download/v0.6.0/busmender-0.6.0-linux-amd64.tar.gz"
-      sha256 "35bc2b9922ba1e49237468af12981616b6d5bca93ae9b9559959e0b182ac7901"
+      url "https://github.com/imdj360/busmender/releases/download/v0.7.0/busmender-0.7.0-linux-amd64.tar.gz"
+      sha256 "34a2ff2cb4f7ff95beb2c3998c14524aa1bb67eb1c34328a5d250630ec6cc9ef"
     end
 
     on_arm do
-      url "https://github.com/imdj360/busmender/releases/download/v0.6.0/busmender-0.6.0-linux-arm64.tar.gz"
-      sha256 "47d2b8be69f236e19cde15c15ca9e12d0072344d5a34bea1fac1407e89310794"
+      url "https://github.com/imdj360/busmender/releases/download/v0.7.0/busmender-0.7.0-linux-arm64.tar.gz"
+      sha256 "ad9de05127a12bd955f08cf9200b2e8d4ff994aac93932a6b48d9a5da7c0191c"
     end
   end
 
