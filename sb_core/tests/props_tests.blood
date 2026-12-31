@@ -48,3 +48,36 @@ test "a copy in the demo can leave out properties and the subject" {
     for m in store.peek("orders", .Active, copy, 1)? { assert m.subject == "" && m.props == [MessageProp { key: "b", value: "2" }] }
     for m in store.peek("orders", .Active, seq, 1)? { assert m.subject == "S" && m.props.len() == 2 }
 }
+
+test "a change for many copies is checked and described" {
+    let c = prop_change([DraftProp { name: " tenant ", value: "acme" }, DraftProp { name: "n", value: "5", kind: .Number }], ["region", "region"])?
+    assert c.text() == "with tenant = acme, n = 5 and without region" && !c.is_empty()
+    assert prop_change([], ["a"])?.text() == "without a" && PropChange {}.is_empty() && PropChange {}.text().is_empty()
+    let d = c.draft("new")
+    assert d.message_id == "new" && d.keep_body && d.content_type.is_empty() && d.remove_props == ["region"] && d.props.len() == 2
+    let cases: Vec<(Vec<DraftProp>, Vec<str>, str)> = [([DraftProp { name: "a", value: "1" }], ["a"], "both set and removed"), ([], [" "], "no name"), ([DraftProp { name: "a", value: "x", kind: .Number }], [], "not a number")]
+    for (set, remove, why) in cases {
+        let refused = match try prop_change(set, remove) {
+            .Err(e) => error_text(e)
+            .Ok(_) => ""
+        }
+        assert refused.contains(why)
+    }
+}
+
+fn noted(c: PropChange, list: Vec<ServiceBusMessage>) -> str {
+    let e = c.effects()[0].clone()
+    for m in list { e.count(m) }
+    e.note()
+}
+
+test "a change says how many messages have the property, and when its type changes" {
+    let has = ServiceBusMessage { sequence_number: 1, props: [MessageProp { key: "n", value: "1", kind: .Number }] }
+    let hasnt = ServiceBusMessage { sequence_number: 2 }
+    let set = prop_change([DraftProp { name: "n", value: "2", kind: .Number }], [])?
+    assert noted(set, [has.clone()]).is_empty()
+    assert noted(set, [has.clone(), hasnt.clone()]) == "1 of 2 have n now. The others get it added."
+    assert noted(set, [hasnt.clone()]) == "None of them has n yet, so it is added."
+    assert noted(prop_change([DraftProp { name: "n", value: "2" }], [])?, [has.clone()]) == "n has another type now and becomes text, which matters to filters."
+    assert noted(prop_change([], ["n"])?, [hasnt]) == "None of them has n, so there is nothing to remove." && noted(prop_change([], ["n"])?, [has]).is_empty()
+}

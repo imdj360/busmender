@@ -144,11 +144,12 @@ pub fn live_replay_many(
     entity_path: str,
     target_path: str,
     items: Vec<sb_core.ReplayItem>,
+    change: sb_core.PropChange,
 ) -> sb_core.ReplayReport needs { AmqpNative, std.sys.Clock, AccessTokens } fails { sb_core.SbError } {
     let entity = sb_core.trim_entity_path(entity_path)
     let target = sb_core.trim_entity_path(target_path)
     let target_token = if target == entity { "" } else { token_for(cfg, target)? }
-    amqp_replay_many(cfg, entity, target, items, token_for(cfg, entity)?, target_token, 10_000u32)?
+    amqp_replay_many(cfg, entity, target, items, change, token_for(cfg, entity)?, target_token, 10_000u32)?
 }
 
 /// Permanently deletes the messages with these sequence numbers from `sub_queue` of `entity_path`.
@@ -230,8 +231,8 @@ pub layer BrokerWrite(cfg: sb_core.ConnectionConfig): sb_core.ServiceBusWrite ne
     fn replay_dlq(entity_path: str, target_path: str, seq: u64, change: Option<sb_core.MessageDraft>) fails { sb_core.SbError } {
         live_replay_dlq(cfg, entity_path, target_path, seq, change)?
     }
-    fn replay_many(entity_path: str, target_path: str, items: Vec<sb_core.ReplayItem>) -> sb_core.ReplayReport fails { sb_core.SbError } {
-        live_replay_many(cfg, entity_path, target_path, items)?
+    fn replay_many(entity_path: str, target_path: str, items: Vec<sb_core.ReplayItem>, change: sb_core.PropChange) -> sb_core.ReplayReport fails { sb_core.SbError } {
+        live_replay_many(cfg, entity_path, target_path, items, change)?
     }
     fn delete_messages(entity_path: str, sub_queue: sb_core.SubQueue, seqs: Vec<u64>) -> sb_core.DeleteReport fails { sb_core.SbError } {
         live_delete_messages(cfg, entity_path, sub_queue, seqs)?

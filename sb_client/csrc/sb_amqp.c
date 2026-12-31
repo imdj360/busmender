@@ -2406,7 +2406,8 @@ int32_t sb_amqp_replay_dlq(
 int32_t sb_amqp_replay_many(
     const char *host, uint16_t port, int32_t use_tls, const char *sas_token,
     const char *entity_path, const char *target_path, const char *target_sas_token,
-    const uint64_t *seqs, size_t count, const char *new_ids, uint32_t timeout_ms,
+    const uint64_t *seqs, size_t count, const char *new_ids,
+    const char *props, size_t props_len, uint32_t timeout_ms,
     uint8_t *results, size_t results_cap,
     uint8_t *err_buf, size_t err_cap, uint32_t *err_len
 ) {
@@ -2424,7 +2425,7 @@ int32_t sb_amqp_replay_many(
             char *end = line + strcspn(line, "\n");
             char *next = *end ? end + 1 : end;
             *end = '\0';
-            changes[i] = (sb_override){ .message_id = line, .keep_body = true };
+            changes[i] = (sb_override){ .message_id = line, .props = props, .props_len = props_len, .keep_body = true };
             items[i] = (sb_replay_item){ .seq = seqs[i], .change = &changes[i] };
             line = next;
         }

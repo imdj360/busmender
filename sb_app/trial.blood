@@ -52,7 +52,7 @@ fn AppState.resume_group(mut s: AppState) {
 fn AppState.trial_title(s: AppState) -> str {
     let g = s.group
     let copies = if g.replayed == 1 { "1 copy" } else { "${g.replayed} copies" }
-    let text = "Tried ${g.done} of ${g.items.len()}: $copies sent to ${g.target}"
+    let text = "Tried ${g.done} of ${g.items.len()}: $copies sent to ${g.target}${if g.change.is_empty() { "" } else { " ${g.change.text()}" }}"
     if g.skipped.is_empty() { text } else { "$text, skipped ${named(g.skipped)} (${g.skip_reason})" }
 }
 

@@ -138,6 +138,7 @@ pub enum Msg {
     ConfirmReplayGroup
     /// Replays the first few of the group, then waits.
     TryReplayGroup
+    GroupProp { act: GroupPropAct }
     /// Looks again what became of the copies of a trial.
     CheckCopies
     /// Replays what a trial left.
@@ -703,11 +704,7 @@ fn AppState.edit_props(mut s: AppState, move edit: PropEdit) {
         .Value { ix, text } => { if ix < s.send_props.len() { s.send_props[ix].value = text } }
         .NextKind { ix } => {
             if ix >= s.send_props.len() { return }
-            s.send_props[ix].kind = match s.send_props[ix].kind {
-                .Text => .Number
-                .Number => .Bool
-                .Bool => .Text
-            }
+            s.send_props[ix].kind = s.send_props[ix].kind.next()
         }
         .Remove { ix } => {
             let kept: Vec<sb_core.DraftProp> = []
@@ -1103,6 +1100,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .ReplayGroup { reason } => { s.prepare_group(reason) }
         .ConfirmReplayGroup => { s.confirm_group(s.group.items.len()) }
+        .GroupProp { act } => { s.edit_group_prop(move act) }
         .TryReplayGroup => { s.confirm_group(TRIAL_SIZE) }
         .CheckCopies => { s.check_copies() }
         .ResumeGroupReplay => { s.resume_group() }

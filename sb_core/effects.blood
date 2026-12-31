@@ -31,7 +31,7 @@ pub service ServiceBusWrite {
     /// Copies a dead letter to `target_path`, then removes the original.
     fn replay_dlq(entity_path: str, target_path: str, seq: u64, change: Option<MessageDraft>) fails { SbError }
     /// Replays several dead letters in the order of the queue, each confirmed before the next.
-    fn replay_many(entity_path: str, target_path: str, items: Vec<ReplayItem>) -> ReplayReport fails { SbError }
+    fn replay_many(entity_path: str, target_path: str, items: Vec<ReplayItem>, change: PropChange) -> ReplayReport fails { SbError }
     /// Permanently deletes the messages with these sequence numbers. To find them, the ones before
     /// them are locked for a moment.
     fn delete_messages(entity_path: str, sub_queue: SubQueue, seqs: Vec<u64>) -> DeleteReport fails { SbError }

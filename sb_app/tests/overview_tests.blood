@@ -98,3 +98,12 @@ test "a page and the emulator settings need to be read only once" {
         assert s.status_text.contains("Saved the overview of dev") && s.status_text.contains("Saved the emulator settings of dev")
     }
 }
+
+test "a second namespace has to wait, and the window says so" {
+    let s = two_namespaces()
+    s.pending_listings = []
+    send_msg(mut s, .SaveOverview)
+    send_msg(mut s, .InNamespace { id: s.prod_id(), act: .Show })
+    send_msg(mut s, .SaveForEmulator)
+    assert s.status_text.starts_with("Still reading dev.") && !s.overview.emulator
+}

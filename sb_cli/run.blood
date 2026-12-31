@@ -24,7 +24,7 @@ pub fn run_command(call: Invocation, counts_known: bool) -> Output needs { sb_co
         .Help | .Saved | .Templates | .Log { .. } | .Mcp { .. } | .Send { .. } | .Import { .. } | .AddFilter { .. } | .ChangeFilter { .. } | .CopyAcross { .. } | .Compare { .. } | .Overview | .ExportEmulator { .. } | .Create { .. } | .Policies { .. } | .AddPolicy { .. } | .DeletePolicy { .. } | .RenewPolicy { .. } | .PolicyConnection { .. } | .SessionState { .. } => Output { text: "" }
         .Check => check_with_read(json)
         .Sessions { entity, max } => list_sessions(entity, max, json, call.result_limit)?
-        .Replay { entity, pick, first, .. } => preview_replay(plan_replay(entity, pick, first)?, json)
+        .Replay { entity, pick, first, change, .. } => preview_replay(plan_replay(entity, pick, first, change)?, json)
         .Purge { entity, sub_queue, seqs, .. } if !seqs.is_empty() => preview_chosen(entity, sub_queue, seqs, json)?
         .Purge { entity, sub_queue: .DeadLetter, .. } => preview_purge(entity, json)?
         .Purge { entity, .. } => preview_empty(entity, json)?

@@ -170,3 +170,16 @@ test "trace takes an ID instead of an entity" {
     assert usage_error("trace abc def") == "unexpected 'def'"
     assert usage_error("trace abc --dlq") == "--dlq does not apply to 'trace'"
 }
+
+test "a replay can change properties of every copy" {
+    let call = parsed("replay orders --all --property tenant=acme --property n:number=5 --remove-property region")?
+    let .Replay { change, .. } = call.command else { assert false }
+    assert change.text() == "with tenant = acme, n = 5 and without region"
+    for (line, why) in [("replay orders --all --property tenant", "name=value"), ("replay orders --all --property a=1 --remove-property a", "both"), ("purge orders --remove-property a", "does not apply")] {
+        let refused = match try parsed(line) {
+            .Err(e) => e.detail.clone()
+            .Ok(_) => ""
+        }
+        assert refused.contains(why)
+    }
+}

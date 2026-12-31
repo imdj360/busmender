@@ -8,6 +8,30 @@ const TRIAL_SIZE: u64 = 5
 /// Skipped messages named in the status bar.
 const MAX_NAMED: u64 = 5
 
+/// What the user does with the property that changes on every copy of a group.
+pub enum GroupPropAct {
+    Open
+    Close
+    Name { text: str }
+    Value { text: str }
+    NextKind
+    Remove { remove: bool }
+}
+
+/// The property that the dialog for a group shows.
+@derive(std.Default)
+pub struct GroupProp {
+    open: bool = false
+    prop: sb_core.DraftProp = sb_core.DraftProp {}
+    /// Leave it out of the copies instead of setting it.
+    remove: bool = false
+    /// The user chose the type, which otherwise follows the messages.
+    kind_chosen: bool = false
+    /// What may surprise about it.
+    note: str = ""
+    error: str = ""
+}
+
 /// Dead letters with one reason, replayed one after another.
 @derive(std.Default)
 pub struct GroupReplay {
@@ -19,6 +43,9 @@ pub struct GroupReplay {
     /// The copies get new message IDs.
     new_ids: bool = false
     items: Vec<sb_core.ReplayItem> = []
+    typed: GroupProp = GroupProp {}
+    /// What to change about every copy, once the user has confirmed.
+    change: sb_core.PropChange = sb_core.PropChange {}
     /// The message ID that the copy of each item has.
     copy_ids: Vec<str> = []
     /// How many of `items` were tried.
@@ -69,8 +96,64 @@ fn AppState.prepare_group(mut s: AppState, reason: str) {
     }
 }
 
+fn GroupProp.change(p: GroupProp) -> sb_core.PropChange fails { sb_core.SbError } {
+    if p.remove { sb_core.prop_change([], [p.prop.name.clone()])? } else { sb_core.prop_change([p.prop.clone()], [])? }
+}
+
+fn AppState.edit_group_prop(mut s: AppState, move act: GroupPropAct) {
+    s.group.typed.error = ""
+    match move act {
+        .Open => { s.group.typed = GroupProp { open: true } }
+        .Close => { s.group.typed = GroupProp {} }
+        .Name { text } => { s.group.typed.prop.name = text }
+        .Value { text } => { s.group.typed.prop.value = text }
+        .Remove { remove } => { s.group.typed.remove = remove }
+        .NextKind => {
+            s.group.typed.kind_chosen = true
+            s.group.typed.prop.kind = s.group.typed.prop.kind.next()
+        }
+    }
+    s.look_at_group_prop()
+}
+
+/// Looks which messages of the group have the property that the user typed.
+priv fn AppState.look_at_group_prop(mut s: AppState) {
+    s.group.typed.note = ""
+    let name = s.group.typed.prop.name.trim()
+    if name.is_empty() { return }
+    let wanted: Set<u64> = Set.new<u64>()
+    for item in s.group.items { let _ = wanted.insert(item.seq) }
+    let kind = sb_core.PropKind.Text
+    let looking = true
+    for m in s.messages {
+        if !looking || !wanted.contains(m.sequence_number) { continue }
+        for p in m.props {
+            if p.key != name { continue }
+            looking = false
+            kind = match p.kind {
+                .Number => .Number
+                .Bool => .Bool
+                _ => .Text
+            }
+        }
+    }
+    if !s.group.typed.kind_chosen { s.group.typed.prop.kind = kind }
+    let effect = sb_core.PropEffect { name, kind: if s.group.typed.remove { .None } else { .Some(s.group.typed.prop.kind) } }
+    for m in s.messages { if wanted.contains(m.sequence_number) { effect.count(m) } }
+    s.group.typed.note = effect.note()
+}
+
 /// Replays up to `pause_at` messages of the group in the dialog, and then waits when there are more.
 fn AppState.confirm_group(mut s: AppState, pause_at: u64) {
+    let typed = s.group.typed
+    if typed.open {
+        s.group.change = typed.change() catch {
+            e => {
+                s.group.typed.error = sb_core.error_text(e)
+                return
+            }
+        }
+    }
     s.modal = .None
     if s.read_only {
         s.status_text = READ_ONLY_NOTE
@@ -95,7 +178,7 @@ fn AppState.go_on_with_group(mut s: AppState) {
     for i in s.group.done..s.group.pause_at {
         let item = s.group.items[i].clone()
         let error = try {
-            let _ = s.mem_store.replay_dlq(s.group.source, s.group.target, item.seq, .Some(new_id_change(item.new_id)))?
+            let _ = s.mem_store.replay_dlq(s.group.source, s.group.target, item.seq, .Some(s.group.change.draft(item.new_id)))?
             ""
         } catch { e => sb_core.error_text(e) }
         s.group.done += 1
@@ -118,6 +201,7 @@ priv fn AppState.replay_next_batch(mut s: AppState) {
         source: s.group.source.clone()
         target: s.group.target.clone()
         items
+        prop_change: s.group.change.clone()
     })
     s.status_text = "Replaying messages ${first + 1} to $end of $total to ${s.group.target}..."
     s.status_is_error = false

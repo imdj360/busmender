@@ -8,6 +8,15 @@ pub enum PropKind {
     Bool
 }
 
+/// The next one to choose from.
+pub fn PropKind.next(k: PropKind) -> PropKind {
+    match k {
+        .Text => .Number
+        .Number => .Bool
+        .Bool => .Text
+    }
+}
+
 /// A custom property to send.
 @derive(Eq)
 pub struct DraftProp {
@@ -94,6 +103,85 @@ pub fn change_to_wire(d: MessageDraft) -> str {
     for name in d.remove_props { out.push("X$name\0\0") }
     out.push(props_to_wire(d.props))
     out
+}
+
+/// What a replay of several messages changes about the custom properties of every copy.
+@derive(Eq, std.Default)
+pub struct PropChange {
+    set: Vec<DraftProp> = []
+    remove: Vec<str> = []
+}
+
+/// Reads what the user typed, or says why it cannot be sent.
+pub fn prop_change(set: Vec<DraftProp>, remove: Vec<str>) -> PropChange fails { SbError } {
+    let ready = check_props(set)?
+    let names: Vec<str> = []
+    for typed in remove {
+        let name = typed.trim()
+        if name.is_empty() { fail SbError.InvalidProperty { reason: "the property to remove has no name" } }
+        if !can_remove_prop(name) { fail SbError.InvalidProperty { reason: "$name has a character that cannot be sent" } }
+        if ready.any({ p => p.name == name }) { fail SbError.InvalidProperty { reason: "$name is both set and removed" } }
+        if !names.contains(name) { names.push(name) }
+    }
+    PropChange { set: ready, remove: names }
+}
+
+pub fn PropChange.is_empty(c: PropChange) -> bool { c.set.is_empty() && c.remove.is_empty() }
+
+/// `with tenant = acme and without region`, or nothing.
+pub fn PropChange.text(c: PropChange) -> str {
+    let parts: Vec<str> = []
+    if !c.set.is_empty() { parts.push("with ${std.text.join(c.set.map({ p => "${p.name} = ${p.value}" }), ", ")}") }
+    if !c.remove.is_empty() { parts.push("without ${std.text.join(c.remove, ", ")}") }
+    std.text.join(parts, " and ")
+}
+
+/// The change of one copy, whose message ID stays when `new_id` is empty.
+pub fn PropChange.draft(c: PropChange, new_id: str) -> MessageDraft {
+    MessageDraft { message_id: new_id.clone(), content_type: "", keep_body: true, props: c.set.clone(), remove_props: c.remove.clone() }
+}
+
+/// How many of the messages that are replayed have a property that changes.
+@derive(Eq)
+pub struct PropEffect {
+    name: str
+    /// What it is set to; nothing when it is removed.
+    kind: Option<PropKind> = .None
+    total: u64 = 0
+    having: u64 = 0
+    /// Those where it has another type now.
+    retyped: u64 = 0
+}
+
+pub fn PropChange.effects(c: PropChange) -> Vec<PropEffect> {
+    let out: Vec<PropEffect> = []
+    for p in c.set { out.push(PropEffect { name: p.name.clone(), kind: .Some(p.kind) }) }
+    for name in c.remove { out.push(PropEffect { name: name.clone() }) }
+    out
+}
+
+pub fn PropEffect.count(mut e: PropEffect, m: ServiceBusMessage) {
+    e.total += 1
+    for p in m.props {
+        if p.key != e.name { continue }
+        e.having += 1
+        if e.kind is .Some(k) && received_kind(k) != p.kind { e.retyped += 1 }
+        return
+    }
+}
+
+/// What may surprise about the change, or nothing.
+pub fn PropEffect.note(e: PropEffect) -> str {
+    let text = if e.having == e.total { "" } else if e.kind is .None {
+        if e.having == 0 { "None of them has ${e.name}, so there is nothing to remove." } else { "${e.having} of ${e.total} have ${e.name}." }
+    } else if e.having == 0 { "None of them has ${e.name} yet, so it is added." } else { "${e.having} of ${e.total} have ${e.name} now. The others get it added." }
+    if e.retyped == 0 { return text }
+    let kind = match e.kind {
+        .Some(.Number) => "a number"
+        .Some(.Bool) => "true or false"
+        _ => "text"
+    }
+    "${if text.is_empty() { "" } else { "$text " }}${e.name} has another type now and becomes $kind, which matters to filters."
 }
 
 /// Whether a property can be taken out of a copy: a name with a zero byte cannot be passed on.

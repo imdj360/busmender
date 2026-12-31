@@ -1,9 +1,13 @@
 namespace sb_client
 
 fn replay_many(b: sb_testbroker.Broker, seqs: Vec<u64>, new_ids: bool) -> sb_core.ReplayReport needs { AmqpNative, sb_testbroker.MockBrokerNative } fails { sb_core.SbError } {
+    replay_changed(b, seqs, new_ids, sb_core.PropChange {})?
+}
+
+fn replay_changed(b: sb_testbroker.Broker, seqs: Vec<u64>, new_ids: bool, change: sb_core.PropChange) -> sb_core.ReplayReport needs { AmqpNative, sb_testbroker.MockBrokerNative } fails { sb_core.SbError } {
     let items: Vec<sb_core.ReplayItem> = []
     for seq in seqs { items.push(sb_core.ReplayItem { seq, new_id: if new_ids { "new-$seq" } else { "" } }) }
-    let report = amqp_replay_many(broker_config(b), "orders", "orders", items, "", "", 1_000u32)?
+    let report = amqp_replay_many(broker_config(b), "orders", "orders", items, change, "", "", 1_000u32)?
     b.wait_idle()
     report
 }
@@ -102,7 +106,7 @@ test "a batch stops at a message that is out of reach" {
 test "a batch that cannot connect tries nothing" {
     provide { AmqpNative } {
         let cfg = sb_core.ConnectionConfig { mode: .Emulator, endpoint_host: "127.0.0.1", port: 1u16, use_tls: false }
-        let r = amqp_replay_many(cfg, "orders", "orders", [sb_core.ReplayItem { seq: 1 }], "", "", 1_000u32)?
+        let r = amqp_replay_many(cfg, "orders", "orders", [sb_core.ReplayItem { seq: 1 }], sb_core.PropChange {}, "", "", 1_000u32)?
         assert r.replayed.is_empty() && r.refused.is_empty() && r.uncertain == 0
         assert r.stopped != ""
     }
@@ -123,7 +127,7 @@ test "a replay carries a message larger than the AMQP library buffers and leaves
     provide { AmqpNative, sb_testbroker.MockBrokerNative } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 4, body_size: 6_000_000, slow_releases: true })
         defer b.stop()
-        let r = amqp_replay_many(broker_config(b), "orders", "orders", [sb_core.ReplayItem { seq: 2, new_id: "" }], "", "", 5_000u32)?
+        let r = amqp_replay_many(broker_config(b), "orders", "orders", [sb_core.ReplayItem { seq: 2, new_id: "" }], sb_core.PropChange {}, "", "", 5_000u32)?
         b.wait_idle()
         assert r.replayed == [2] && r.stopped == ""
         assert b.copies() == 1 && b.dlq_remaining() == 3 && b.dlq_locked() == 0
@@ -144,7 +148,7 @@ test "large messages that come after the wanted one do not end the replay" {
     provide { AmqpNative, sb_testbroker.MockBrokerNative } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 8, body_size: 6_000_000 })
         defer b.stop()
-        let r = amqp_replay_many(broker_config(b), "orders", "orders", [sb_core.ReplayItem { seq: 3, new_id: "" }], "", "", 5_000u32)?
+        let r = amqp_replay_many(broker_config(b), "orders", "orders", [sb_core.ReplayItem { seq: 3, new_id: "" }], sb_core.PropChange {}, "", "", 5_000u32)?
         b.wait_idle()
         assert r.replayed == [3] && r.stopped == ""
         assert b.copies() == 1 && b.dlq_remaining() == 7 && b.dlq_locked() == 0
@@ -165,7 +169,7 @@ test "a scan that outlasts the time allowed for one message still finds it" {
     provide { AmqpNative, sb_testbroker.MockBrokerNative } {
         let b = sb_testbroker.Broker.start(.{ dlq_messages: 5_000, pausing: true })
         defer b.stop()
-        let r = amqp_replay_many(broker_config(b), "orders", "orders", [sb_core.ReplayItem { seq: 700, new_id: "" }], "", "", 2_000u32)?
+        let r = amqp_replay_many(broker_config(b), "orders", "orders", [sb_core.ReplayItem { seq: 700, new_id: "" }], sb_core.PropChange {}, "", "", 2_000u32)?
         b.wait_idle()
         assert r.replayed == [700] && r.stopped == ""
         assert b.dlq_locked() == 0
@@ -179,5 +183,23 @@ test "unlocking goes on as long as the broker keeps confirming" {
         let r = replay_many(b, [1_200], false)?
         assert r.replayed == [1_200]
         assert b.dlq_locked() == 0
+    }
+}
+
+test "every copy of a batch gets the same change, and keeps the rest" {
+    provide { AmqpNative, sb_testbroker.MockBrokerNative } {
+        let set: Vec<sb_core.DraftProp> = [sb_core.DraftProp { name: "tenant", value: "globex" }, sb_core.DraftProp { name: "tries", value: "2", kind: .Number }]
+        for seq in 1..4u64 {
+            let seqs: Vec<u64> = []
+            for n in 1..seq + 1 { seqs.push(n) }
+            let b = sb_testbroker.Broker.start(.{ dlq_messages: 3 })
+            defer b.stop()
+            let r = replay_changed(b, seqs, true, sb_core.prop_change(set, ["isVip"])?)?
+            assert r.replayed.len() == seq
+            let copy = b.copied_message()
+            assert copy.contains("id=new-$seq\n") && copy.contains("body={\"n\":$seq}\n")
+            assert copy.contains("property:tenant=string:globex\n") && copy.contains("property:tries=long:2\n")
+            assert !copy.contains("acme") && !copy.contains("isVip")
+        }
     }
 }

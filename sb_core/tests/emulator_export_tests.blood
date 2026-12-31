@@ -60,7 +60,7 @@ test "a subscription receives in the emulator what it receives in Azure" {
 test "forwards stay when their target is in the file, and are told when not" {
     let c = emulator_file(FakeSpace { entities: [described(.Queue, "a", [("ForwardTo", "B"), ("ForwardDeadLetteredMessagesTo", "gone")]), plain_queue("b"), described(.Queue, "c", [("ForwardTo", "sb://other.servicebus.windows.net/x")])] })
     let text = squeezed(c.json)
-    assert text.contains("\"ForwardTo\":\"B\"") && !text.contains("gone") && !text.contains("other.servicebus")
+    assert text.contains("\"ForwardTo\":\"b\"") && !text.contains("gone") && !text.contains("other.servicebus")
     assert has_note(c, "a does not forward failed messages to gone") && has_note(c, "c does not forward messages to sb://other.servicebus.windows.net/x")
     assert has_note(c, "management library")
     let part = overview_of(FakeSpace { entities: [described(.Queue, "orders", [("ForwardTo", "archive")]), plain_queue("archive")] }).to_emulator_config("ORD")
@@ -70,7 +70,7 @@ test "forwards stay when their target is in the file, and are told when not" {
 test "what the emulator cannot do, and what was not read, is told" {
     let c = emulator_file(FakeSpace { entities: [described(.Queue, "a", [("Status", "Disabled"), ("AutoDeleteOnIdle", "PT1H"), ("EnablePartitioning", "true"), ("UserMetadata", "secret note")]), described(.Topic, "t", [("AutoDeleteOnIdle", FOREVER.clone())])] })
     assert has_note(c, "Paused in Azure, but not in the emulator: a") && has_note(c, "deleted when unused") && has_note(c, "partition")
-    assert has_note(c, "Could not read the subscriptions of t") && !c.json.contains("secret note")
+    assert !c.complete && has_note(c, "Could not read the subscriptions of t") && !c.json.contains("secret note")
     assert !c.notes.any({ n => n.contains("deleted when unused") && n.contains("t,") })
 }
 
@@ -86,4 +86,11 @@ test "a file that the emulator would refuse says so first" {
     s.rules = [("orders/Subscriptions/billing", rules)]
     let filters = emulator_file(s)
     assert !filters.starts && filters.notes[0].contains("at most 70 SQL filters")
+}
+
+test "a topic that is not in the file does not make it incomplete" {
+    let o = overview_of(FakeSpace { entities: [plain_queue("orders"), described(.Topic, "news", [])] })
+    assert !o.unread.is_empty()
+    let c = o.to_emulator_config("orders")
+    assert c.complete && c.notes.is_empty() && !o.to_emulator_config("news").complete
 }

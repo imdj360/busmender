@@ -138,6 +138,7 @@ shareable extern service AmqpNative {
         target_sas_token: std.ffi.CStr,
         seqs: [u64],
         new_ids: std.ffi.CStr,
+        props: [u8],
         timeout_ms: u32,
         mut results: [u8],
         mut err_buf: [u8],
@@ -499,6 +500,7 @@ pub fn amqp_replay_many(
     entity_path: str,
     target_path: str,
     items: Vec<sb_core.ReplayItem>,
+    change: sb_core.PropChange,
     sas_token: str,
     target_sas_token: str,
     timeout_ms: u32,
@@ -514,6 +516,7 @@ pub fn amqp_replay_many(
         seqs.push(item.seq)
         new_ids = "$new_ids${item.new_id}\n"
     }
+    let props = std.bytes.of_str(sb_core.change_to_wire(change.draft("")))
 
     let rc = provide { std.mem.Arena } {
         let c_host = cstr(cfg.endpoint_host)?
@@ -525,7 +528,7 @@ pub fn amqp_replay_many(
         AmqpNative.replay_many(
             c_host, cfg.port, use_tls, c_sas, c_ent,
             c_target, c_target_sas,
-            seqs.view_of(), c_ids, timeout_ms,
+            seqs.view_of(), c_ids, props.view_of(), timeout_ms,
             mut results.items.slice_mut(0, results.len()),
             mut err_buf.items.slice_mut(0, err_buf.len()), mut err_len,
         )

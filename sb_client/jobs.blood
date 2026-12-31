@@ -26,6 +26,8 @@ pub struct LiveWrite {
     change: Option<sb_core.MessageDraft> = .None
     /// Dead letters to replay together, instead of `seq` with `change`.
     items: Vec<sb_core.ReplayItem> = []
+    /// What to change about every copy of `items`.
+    prop_change: sb_core.PropChange = sb_core.PropChange {}
 }
 
 pub struct ReadRequest {
@@ -450,7 +452,7 @@ priv fn first_with_messages(entities: Vec<sb_core.EntityInfo>) -> str {
 
 /// Holds `ServiceBusWrite` only.
 priv fn run_write(mut w: LiveWrite) -> sb_core.ReplayReport needs { sb_core.ServiceBusWrite } fails { sb_core.SbError } {
-    if !w.items.is_empty() { return sb_core.ServiceBusWrite.replay_many(w.source, w.target, w.items)? }
+    if !w.items.is_empty() { return sb_core.ServiceBusWrite.replay_many(w.source, w.target, w.items, w.prop_change)? }
     let draft = w.change ?? sb_core.MessageDraft {}
     match w.kind {
         .Send => {

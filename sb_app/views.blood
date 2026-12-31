@@ -333,6 +333,7 @@ priv fn draw_replay_group_modal(s: AppState, mut v: ui.View<Msg>) needs { Look }
                     }
                 }
             }
+            draw_group_prop(s.group.typed, mut v)
             v.text("rgr_note", "Each copy is confirmed before its original is removed. A message that is refused is skipped and stays here. If it is unclear whether a copy arrived, the replay stops.", sub_st)
             v.row("rgr_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.spacer("rgr_sp", .Fill, .Hug)
@@ -569,6 +570,48 @@ priv fn draw_original_prop(s: AppState, i: u64, p: sb_core.MessageProp, mut v: u
     }
 }
 
+/// What the button for a property's type says, and an example of a value.
+priv fn kind_words(kind: sb_core.PropKind) -> (str, str) {
+    match kind {
+        .Text => ("Text", "value")
+        .Number => ("Number", "500")
+        .Bool => ("True/False", "true or false")
+    }
+}
+
+/// The property that changes on every copy of a group.
+priv fn draw_group_prop(p: GroupProp, mut v: ui.View<Msg>) needs { Look } {
+    if !p.open {
+        v.row("rgp_closed", ui.Box { w: .Fill, h: .Hug }) { mut v => v.button_styled("rgp_open", "Change a Property…", small_button_style(mut v, true), .GroupProp { act: .Open }) }
+        return
+    }
+    let (kind, hint) = kind_words(p.prop.kind)
+    let field = ui.Sizing.fixed(PROP_ROW_H)
+    v.col("rgp", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("rgp_head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("rgp_label", "On every copy", text_style(mut v, col_text_secondary(), font_medium(11.5)))
+            v.button_styled("rgp_set", "Set", kind_style(mut v, !p.remove), .GroupProp { act: .Remove { remove: false } })
+            v.button_styled("rgp_remove", "Remove", kind_style(mut v, p.remove), .GroupProp { act: .Remove { remove: true } })
+            v.spacer("rgp_sp", .Fill, .Hug)
+            v.button_styled("rgp_close", "✕", small_button_style(mut v, true), .GroupProp { act: .Close })
+        }
+        v.row("rgp_fields", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.field("rgp_name", "property name", p.prop.name, ui.FieldSpec { w: .Fill, h: field, style: input_style(mut v, p.prop.name) }, { move text => Msg.GroupProp { act: .Name { text } } })
+            if !p.remove {
+                v.row("rgp_kind_box", ui.Box { w: ui.Sizing.fixed(76.0), h: .Hug, justify: .Center }) { mut v =>
+                    v.button_styled("rgp_kind", kind, small_button_style(mut v, true), .GroupProp { act: .NextKind })
+                }
+                v.field("rgp_value", hint, p.prop.value, ui.FieldSpec { w: .Fill, h: field, style: input_style(mut v, p.prop.value) }, { move text => Msg.GroupProp { act: .Value { text } } })
+            }
+        }
+        if !p.error.is_empty() {
+            v.text("rgp_error", p.error, text_style(mut v, col_red(), font_regular(12.0)))
+        } else if !p.note.is_empty() {
+            v.text("rgp_note", p.note, text_style(mut v, col_text_muted(), font_regular(12.0)))
+        }
+    }
+}
+
 priv fn draw_send_props(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     let originals: Vec<sb_core.MessageProp> = if s.send_mode == .New { [] } else { s.replay_source_msg.props.clone() }
     let rows = originals.len() + s.send_props.len()
@@ -586,16 +629,7 @@ priv fn draw_send_props(s: AppState, mut v: ui.View<Msg>) needs { Look } {
         for i in 0..originals.len() { draw_original_prop(s, i, originals[i], mut v) }
         for i in 0..s.send_props.len() {
             let p = s.send_props[i]
-            let kind = match p.kind {
-                .Text => "Text"
-                .Number => "Number"
-                .Bool => "True/False"
-            }
-            let hint = match p.kind {
-                .Text => "value"
-                .Number => "500"
-                .Bool => "true or false"
-            }
+            let (kind, hint) = kind_words(p.kind)
             v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 v.field("p_name", "name", p.name, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(PROP_ROW_H), style: input_style(mut v, p.name) }, { move text => Msg.EditProps { edit: .Name { ix: i, text } } })
                 v.row("p_kind_box", ui.Box { w: ui.Sizing.fixed(76.0), h: .Hug, justify: .Center }) { mut v =>

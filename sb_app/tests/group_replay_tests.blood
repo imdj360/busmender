@@ -224,3 +224,77 @@ test "demo mode replays a group" {
     assert s.messages.len() == 2
     assert s.can_write()
 }
+
+fn group_prop(mut s: AppState, move act: GroupPropAct) { send_msg(mut s, .GroupProp { act }) }
+
+test "a property is set on every copy of a group, in the trial and in the rest" {
+    let s = long_state()
+    for m in mut s.messages { m.props = [sb_core.MessageProp { key: "tries", value: "1", kind: .Number }] }
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    group_prop(mut s, .Open)
+    group_prop(mut s, .Name { text: "tries" })
+    assert s.group.typed.prop.kind == .Number && s.group.typed.note.is_empty()
+    group_prop(mut s, .Value { text: "x" })
+    send_msg(mut s, .TryReplayGroup)
+    assert s.modal == .ReplayGroup && s.group.typed.error.contains("not a number") && s.take_live_job() is .None
+    group_prop(mut s, .Value { text: "5" })
+    send_msg(mut s, .TryReplayGroup)
+    let first = s.take_write()
+    assert first.items.len() == 5 && first.prop_change.set == [sb_core.DraftProp { name: "tries", value: "5", kind: .Number }]
+    s.finish_whole_batch(first)
+    assert s.trial_title().ends_with("with tries = 5")
+    let _ = s.take_live_job()
+    send_msg(mut s, .ResumeGroupReplay)
+    assert s.take_write().prop_change.set[0].value == "5"
+}
+
+test "a property is removed from every copy of a group, or nothing changes" {
+    let s = replayable_state("orders")
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    group_prop(mut s, .Open)
+    group_prop(mut s, .Remove { remove: true })
+    send_msg(mut s, .ConfirmReplayGroup)
+    assert s.modal == .ReplayGroup && s.group.typed.error.contains("no name")
+    group_prop(mut s, .Name { text: "old" })
+    assert s.group.typed.note == "None of them has old, so there is nothing to remove."
+    send_msg(mut s, .ConfirmReplayGroup)
+    let w = s.take_write()
+    assert w.prop_change.remove == ["old"] && w.prop_change.set.is_empty()
+    let plain = replayable_state("orders")
+    send_msg(mut plain, .ReplayGroup { reason: "Common" })
+    group_prop(mut plain, .Open)
+    group_prop(mut plain, .Name { text: "a" })
+    group_prop(mut plain, .Close)
+    send_msg(mut plain, .ConfirmReplayGroup)
+    assert plain.take_write().prop_change.is_empty()
+}
+
+test "the type that the user chose stays, and the dialog shows the fields" {
+    let s = replayable_state("orders")
+    send_msg(mut s, .ReplayGroup { reason: "Common" })
+    let card = ui.Id.root().child("root").child("rgr_backdrop").child("rgr_card")
+    assert shows(s, card.child("rgp_closed").child("rgp_open")) && !shows(s, card.child("rgp"))
+    group_prop(mut s, .Open)
+    group_prop(mut s, .NextKind)
+    group_prop(mut s, .Name { text: "n" })
+    assert s.group.typed.prop.kind == .Number && s.group.typed.note.contains("so it is added")
+    assert shows(s, card.child("rgp").child("rgp_fields").child("rgp_value"))
+    group_prop(mut s, .Remove { remove: true })
+    assert !shows(s, card.child("rgp").child("rgp_fields").child("rgp_value"))
+}
+
+test "the sample data replays a group with a changed property" {
+    let s = demo_window()
+    send_msg(mut s, .ToggleReadOnly)
+    let reason = s.messages[0].dead_letter_reason.clone()
+    let before = s.messages.len()
+    send_msg(mut s, .ReplayGroup { reason })
+    group_prop(mut s, .Open)
+    group_prop(mut s, .Name { text: "fixed" })
+    group_prop(mut s, .Value { text: "yes" })
+    send_msg(mut s, .ConfirmReplayGroup)
+    assert s.messages.len() < before
+    let changed = false
+    for b in s.mem_store.buckets { for m in b.active { if m.props.any({ p => p.key == "fixed" && p.value == "yes" }) { changed = true } } }
+    assert changed
+}

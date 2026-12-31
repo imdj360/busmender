@@ -7,6 +7,8 @@ pub struct EmulatorConfig {
     notes: Vec<str> = []
     /// Whether the emulator accepts so many queues, subscriptions and filters.
     starts: bool = true
+    /// Whether everything that belongs in the file could be read.
+    complete: bool = true
 }
 
 // The emulator does not start when a value in the file is over one of these.
@@ -22,6 +24,7 @@ const EMULATOR_SQL_LENGTH: u64 = 1024
 /// Collects which entities each sort of note is about.
 struct EmulatorNotes {
     blocking: Vec<str> = []
+    unread: Vec<str> = []
     single: Vec<str> = []
     short_lived: Vec<str> = []
     short_window: Vec<str> = []
@@ -42,8 +45,9 @@ pub fn NamespaceOverview.to_emulator_config(o: NamespaceOverview, filter: str) -
         if e.kind == .Subscription || !(wanted.is_empty() || contains_ci(e.path, wanted)) { continue }
         if e.kind == .Queue { queues.push(e.clone()) } else { topics.push(e.clone()) }
     }
-    let names: Set<str> = Set.new<str>()
-    for list in [queues.clone(), topics.clone()] { for e in list { let _ = names.insert(std.text.ascii_lower_str(e.path)) } }
+    // From the name in lower case to the name as it is written, as Azure ignores the case.
+    let names: Map<str, str> = Map.new<str, str>()
+    for list in [queues.clone(), topics.clone()] { for e in list { let _ = names.insert(std.text.ascii_lower_str(e.path), e.path.clone()) } }
     let notes = EmulatorNotes {}
     if names.len() > EMULATOR_ENTITIES { notes.blocking.push("The emulator will not start with this file: it takes at most $EMULATOR_ENTITIES queues and topics, and these are ${names.len()}.") }
     let w = std.json.Writer.new()
@@ -82,14 +86,15 @@ pub fn NamespaceOverview.to_emulator_config(o: NamespaceOverview, filter: str) -
     w.end_object()
     w.end_object()
     w.end_object()
-    for e in topics { if o.unread.any({ u => u.what == "the subscriptions of ${e.path}" }) { notes.single.push("Could not read the subscriptions of ${e.path}, so they are not in the file.") } }
+    for e in topics { if o.unread.any({ u => u.what == "the subscriptions of ${e.path}" }) { notes.unread.push("Could not read the subscriptions of ${e.path}, so they are not in the file.") } }
     let compact = w.finish()
     let json = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
-    EmulatorConfig { json, notes: notes.sentences(), starts: notes.blocking.is_empty() }
+    EmulatorConfig { json, notes: notes.sentences(), starts: notes.blocking.is_empty(), complete: notes.unread.is_empty() }
 }
 
 priv fn EmulatorNotes.sentences(n: EmulatorNotes) -> Vec<str> {
     let out = n.blocking.clone()
+    for s in n.unread { out.push(s.clone()) }
     for s in n.single { out.push(s.clone()) }
     for (what, who) in [
         ("Messages are kept for 1 hour instead of longer", n.short_lived.clone())
@@ -112,7 +117,7 @@ priv fn some_names(names: Vec<str>) -> str {
 /// Whether the duration is longer than `most`, or cannot be read.
 priv fn is_over(iso: str, most: u64) -> bool { if duration_secs(iso) is .Some(n) { n > most } else { true } }
 
-priv fn write_emulator_settings(mut w: std.json.Writer, e: EntityDescription, names: Set<str>, mut notes: EmulatorNotes) {
+priv fn write_emulator_settings(mut w: std.json.Writer, e: EntityDescription, names: Map<str, str>, mut notes: EmulatorNotes) {
     let duplicates = is_on(e.settings, "RequiresDuplicateDetection")
     w.key("Properties")
     w.begin_object()
@@ -139,12 +144,13 @@ priv fn write_emulator_settings(mut w: std.json.Writer, e: EntityDescription, na
             }
             "ForwardTo" | "ForwardDeadLetteredMessagesTo" => {
                 // The emulator takes messages for a missing target, and then they are gone.
-                if !names.contains(std.text.ascii_lower_str(value)) {
+                let known: Option<str> = try names.get(std.text.ascii_lower_str(value))
+                let .Some(target) = known else {
                     notes.single.push("${e.path} does not forward ${if name == "ForwardTo" { "messages" } else { "failed messages" }} to $value, which is not in the file.")
                     continue
                 }
                 if e.kind == .Queue { notes.queue_forwards = true }
-                w.field_str(name, value)
+                w.field_str(name, target)
             }
             "LockDuration" => w.field_str(name, value)
             _ => w.field_bool(name, is_on(e.settings, name))
@@ -158,7 +164,7 @@ priv fn write_emulator_settings(mut w: std.json.Writer, e: EntityDescription, na
     if is_on(e.settings, "EnablePartitioning") { notes.partitioned.push(e.path.clone()) }
 }
 
-priv fn NamespaceOverview.write_emulator_subscriptions(o: NamespaceOverview, mut w: std.json.Writer, topic: str, names: Set<str>, mut notes: EmulatorNotes) {
+priv fn NamespaceOverview.write_emulator_subscriptions(o: NamespaceOverview, mut w: std.json.Writer, topic: str, names: Map<str, str>, mut notes: EmulatorNotes) {
     let start = "${std.text.ascii_lower_str(topic)}/subscriptions/"
     let count: u64 = 0
     let sql: u64 = 0
@@ -183,7 +189,7 @@ priv fn NamespaceOverview.write_emulator_subscriptions(o: NamespaceOverview, mut
 /// Returns the filters that it wrote.
 priv fn NamespaceOverview.write_emulator_rules(o: NamespaceOverview, mut w: std.json.Writer, path: str, mut notes: EmulatorNotes) -> Vec<SubscriptionRule> {
     if !o.filters.any({ f => f.path == path }) {
-        notes.single.push("Could not read the filters of $path, so it receives every message in the emulator.")
+        notes.unread.push("Could not read the filters of $path, so it receives every message in the emulator.")
         return []
     }
     let rules = o.filters_of(path)

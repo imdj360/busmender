@@ -21,6 +21,9 @@ struct ReplayPlan {
     source: str
     target: str
     items: Vec<sb_core.ReplayItem> = []
+    /// What to change about every copy, and how many messages that concerns.
+    change: sb_core.PropChange = sb_core.PropChange {}
+    effects: Vec<sb_core.PropEffect> = []
     /// The copies get new message IDs.
     new_ids: bool = false
     /// Wanted sequence numbers that are not within reach.
@@ -31,10 +34,10 @@ struct ReplayPlan {
     more: bool = false
 }
 
-fn plan_replay(entity: str, pick: Pick, first: u64) -> ReplayPlan needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
+fn plan_replay(entity: str, pick: Pick, first: u64, change: sb_core.PropChange) -> ReplayPlan needs { sb_core.ServiceBusRead } fails { sb_core.SbError } {
     let target = sb_core.send_target(entity)
     let new_ids = may_drop_repeated_ids(target)
-    let plan = ReplayPlan { source: entity.clone(), target, new_ids }
+    let plan = ReplayPlan { source: entity.clone(), target, new_ids, change: change.clone(), effects: change.effects() }
     let found: Vec<u64> = []
     let looked: u64 = 0
     let from: u64 = 0
@@ -55,6 +58,7 @@ fn plan_replay(entity: str, pick: Pick, first: u64) -> ReplayPlan needs { sb_cor
             }
             let new_id = if new_ids { sb_core.replay_message_id(entity, m, 0) } else { "" }
             plan.items.push(sb_core.ReplayItem { seq: m.sequence_number, new_id })
+            for e in mut plan.effects { e.count(m) }
         }
         looked += msgs.len()
         if msgs.len() < wanted_now { break }
@@ -76,10 +80,15 @@ fn may_drop_repeated_ids(target: str) -> bool needs { sb_core.ServiceBusRead } {
 
 fn preview_replay(p: ReplayPlan, json: bool) -> Output {
     let note = if p.items.is_empty() { "" } else { ASK_CONFIRMATION.clone() }
+    let changes: Vec<str> = []
+    if !p.change.is_empty() { changes.push("Every copy would be sent ${printable(p.change.text())}.") }
+    for e in p.effects { if !e.note().is_empty() { changes.push(printable(e.note())) } }
+    if json && !p.items.is_empty() && !changes.is_empty() { note = "${lines(changes)}\n$note" }
     if json { return Output { text: result_json("wouldReplay", p.items.len(), p.missing, [], p.more || p.left > 0, ""), note } }
     if p.items.is_empty() { return Output { text: no_match(p) } }
     let count = if p.left == 0 { count_of(p.items.len(), .DeadLetter) } else { "the first ${p.items.len()} of ${count_of(p.items.len() + p.left, .DeadLetter)}" }
     let text = "Would replay $count from ${printable(p.source)} to ${printable(p.target)}."
+    if !changes.is_empty() { text = "$text\n${lines(changes)}" }
     if p.new_ids { text = "$text\nEvery copy would get a new message ID, as ${printable(p.target)} may discard repeated ones." }
     if p.source != p.target { text = "$text\nEvery subscription of ${printable(p.target)} would receive the copies." }
     if !p.missing.is_empty() { text = "$text\n${missing_text(p)}" }
@@ -295,7 +304,7 @@ pub fn run_change(call: Invocation) -> Output needs { sb_core.ServiceBusRead, sb
             sb_core.ServiceBusWrite.send(target, draft)?
             Output { text: if call.json { result_json("sent", 1, [], [], false, "") } else { "Sent 1 message to ${printable(target)}." }, tally: .Some(Tally { count: 1 }) }
         }
-        .Replay { entity, pick, first, confirmed: true } => replay_all(plan_replay(entity, pick, first)?, call.json)
+        .Replay { entity, pick, first, change, confirmed: true } => replay_all(plan_replay(entity, pick, first, change)?, call.json)
         .Purge { entity, sub_queue, seqs, confirmed: true } if !seqs.is_empty() => delete_chosen(entity, sub_queue, seqs, call.json)
         .Purge { entity, sub_queue: .DeadLetter, confirmed: true, .. } => {
             purge_all(entity, .DeadLetter, Limit { count: PURGE_MAX_BATCHES * PURGE_BATCH.to_u64(), more: true }, call.json)
@@ -319,7 +328,7 @@ priv fn replay_all(p: ReplayPlan, json: bool) -> Output needs { sb_core.ServiceB
         let batch: Vec<sb_core.ReplayItem> = []
         for i in first..p.items.len() { if batch.len() < REPLAY_BATCH { batch.push(p.items[i].clone()) } }
         first += batch.len()
-        let r = sb_core.ServiceBusWrite.replay_many(p.source, p.target, batch) catch {
+        let r = sb_core.ServiceBusWrite.replay_many(p.source, p.target, batch, p.change) catch {
             e => sb_core.ReplayReport { stopped: sb_core.error_text(e) }
         }
         replayed += r.replayed.len()
@@ -357,7 +366,8 @@ priv fn replay_all(p: ReplayPlan, json: bool) -> Output needs { sb_core.ServiceB
     if !stopped.is_empty() { notes.push("Stopped early: ${printable(stopped)}") }
     if p.left > 0 { notes.push("${p.left} more match. 'busmender reasons ${printable(p.source)}' shows whether any failed again.") }
     if p.more && !failed { notes.push("Only the first $REPLAY_REACH dead letters were looked at. Run it again for the rest.") }
-    Output { text: "Replayed $replayed of ${count_of(wanted, .DeadLetter)} to ${printable(p.target)}.", note: lines(notes), failed, tally }
+    let changed = if p.change.is_empty() { "" } else { " ${printable(p.change.text())}" }
+    Output { text: "Replayed $replayed of ${count_of(wanted, .DeadLetter)} to ${printable(p.target)}$changed.", note: lines(notes), failed, tally }
 }
 
 fn purge_all(entity: str, sub_queue: sb_core.SubQueue, limit: Limit, json: bool) -> Output needs { sb_core.ServiceBusWrite } {

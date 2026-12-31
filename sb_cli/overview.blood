@@ -17,7 +17,7 @@ fn run_export_emulator(cfg: sb_core.ConnectionConfig, name: str, filter: str) ->
     if !run.failure().is_empty() { return Output { text: "", note: "busmender: Could not read ${printable(name)}: ${printable(run.failure())}", failed: true } }
     let overview = run.result()
     let made = overview.to_emulator_config(filter)
-    Output { text: "${made.json}\n", note: std.text.join(made.notes.map({ n => printable(n) }), "\n"), failed: !made.starts || !overview.unread.is_empty() }
+    Output { text: "${made.json}\n", note: std.text.join(made.notes.map({ n => printable(n) }), "\n"), failed: !made.starts || !made.complete }
 }
 
 /// Looks for what does not work or may surprise.

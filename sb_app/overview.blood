@@ -36,6 +36,9 @@ fn AppState.start_overview(mut s: AppState, wanted: OverviewUse) {
         if s.overview.config == s.config {
             s.overview.page = s.overview.page || page
             s.overview.emulator = s.overview.emulator || !page
+        } else {
+            s.status_text = "Still reading ${s.overview.name}. Try again when that is saved."
+            s.status_is_error = false
         }
         return
     }

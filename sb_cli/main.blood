@@ -75,6 +75,11 @@ const HELP: str = """
       --reason <text>      replay: those that failed for this reason, as 'reasons' prints it
       --all                replay: all of them, up to the first 4000
       --first <number>     replay: only this many of them, to see first whether they fail again
+      --property <name=value>
+                           replay: set a custom property on every copy. Can be given again.
+                           Text, or 'name:number=5' or 'name:bool=true'
+      --remove-property <name>
+                           replay: leave a custom property out of every copy. Can be given again
       --active             purge: the active messages instead, but none that arrives later
       --seq <n,n,...>      purge: only the messages with these sequence numbers
       --to <entity>        move: the queue or topic to move the messages to

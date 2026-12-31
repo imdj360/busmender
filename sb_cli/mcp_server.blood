@@ -36,6 +36,8 @@ struct ReplayArgs {
     sequence_numbers: Option<Vec<u64>> = .None
     reason: Option<str> = .None
     first: Option<u64> = .None
+    set_properties: Option<Vec<str>> = .None
+    remove_properties: Option<Vec<str>> = .None
     confirm: Option<bool> = .None
 }
 
@@ -197,6 +199,8 @@ priv fn change_tools(deletes: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
                 "sequence_numbers":{"type":"array","items":{"type":"integer","minimum":0},"minItems":1,"description":"Replay these dead letters"},
                 "reason":{"type":"string","description":"Replay the dead letters with this reason, as count_dead_letter_reasons gives it"},
                 "first":{"type":"integer","minimum":1,"description":"With reason: replay only this many, to see whether they fail again before the rest"},
+                "set_properties":{"type":"array","items":{"type":"string"},"description":"Set custom properties on every copy, each as name=value for text, name:number=5 or name:bool=true"},
+                "remove_properties":{"type":"array","items":{"type":"string"},"description":"Leave these custom properties out of every copy"},
                 "confirm":{"type":"boolean","description":"Really do it (default false)"}
             },"additionalProperties":false}"#,
         )?,
@@ -309,7 +313,12 @@ priv fn change_of(call: mcp.Tool.Call, deletes: bool) -> Option<Command> fails {
             }
             if a.first == .Some(0) { fail UsageError { detail: "first must be at least 1" } }
             if a.first is .Some(_) && pick is .Sequences { .. } { fail UsageError { detail: "first goes with reason" } }
-            .Some(.Replay { entity: a.entity ?? "", pick, first: a.first ?? 0, confirmed: a.confirm ?? false })
+            let change = try {
+                let set: Vec<sb_core.DraftProp> = []
+                for text in a.set_properties ?? [] { set.push(sb_core.parse_prop(text)?) }
+                sb_core.prop_change(set, a.remove_properties ?? [])?
+            } catch { e => fail UsageError { detail: sb_core.error_text(e) } }
+            .Some(.Replay { entity: a.entity ?? "", pick, first: a.first ?? 0, change, confirmed: a.confirm ?? false })
         }
         "send_message" => {
             let a = call.decode<SendArgs>() catch { e => fail bad_arguments(e) }

@@ -41,6 +41,20 @@ test "a replay sends the chosen dead letters back" {
     }
 }
 
+test "a replay sets a property on every copy" {
+    provide { sb_client.AmqpNative, sb_testbroker.MockBrokerNative } {
+        let b = sb_testbroker.Broker.start(.{ dlq_messages: 6 })
+        defer b.stop()
+        provide { sb_core.MemRead(store_with(6, .Off)), std.sys.Clock.Fixed, sb_client.FixedToken("unused"), sb_client.BrokerWrite(config_of(b)) } {
+            let asked = run_command(parse_args(["replay", "orders", "--all", "--property", "tenant=globex"])?, true)?
+            assert asked.text.contains("Every copy would be sent with tenant = globex.") && asked.text.contains("None of them has tenant yet")
+            let out = change("replay orders --all --property tenant=globex --yes")?
+            assert out.text == "Replayed 6 of 6 dead letters to orders with tenant = globex."
+            assert b.copied_message().contains("property:tenant=string:globex\n")
+        }
+    }
+}
+
 /// Cannot list the namespace, as with a key for one entity. `settings_known` is false when it may
 /// not see the settings either. Writes `False` where Azure writes `false`.
 layer PartialRead(store: sb_core.MemStore, settings_known: bool): sb_core.ServiceBusRead {
@@ -75,7 +89,7 @@ test "copies get a new ID unless the target is known to accept repeated ones" {
 
 test "one request tells whether the target accepts repeated IDs" {
     provide { PartialRead(store_with(1, .Off), true) } {
-        assert !plan_replay("orders", .All, 0)?.new_ids
+        assert !plan_replay("orders", .All, 0, sb_core.PropChange {})?.new_ids
     }
 }
 

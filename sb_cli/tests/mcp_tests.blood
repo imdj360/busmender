@@ -130,6 +130,8 @@ test "an assistant replays only after confirmation" {
             assert b.copies() == 2 && b.dlq_remaining() == 4
             let trial = served_with_changes([tool_call(r#""name":"replay_dead_letters","arguments":{"reason":"BadJson","first":1}"#)])?
             assert trial.contains("Would replay the first 1 of 2 dead letters")
+            let changed = served_with_changes([tool_call(r#""name":"replay_dead_letters","arguments":{"reason":"BadJson","set_properties":["tenant=globex"],"remove_properties":["old"]}"#)])?
+            assert changed.contains("with tenant = globex and without old") && changed.contains("None of them has old") && changed.contains("Set confirm")
             let none = served_with_changes([tool_call(r#""name":"replay_dead_letters","arguments":{"reason":"BadJson","first":0}"#)])?
             assert none.contains("first must be at least 1")
             let gone = served_with_changes([tool_call(r#""name":"replay_dead_letters","arguments":{"sequence_numbers":[99],"confirm":true}"#)])?
