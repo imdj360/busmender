@@ -1,11 +1,11 @@
-// Stands in for the macOS Keychain on systems where connections cannot be saved yet.
+// Stands in for the Keychain on systems where connections cannot be saved yet.
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 static int32_t refuse(uint8_t *out, size_t cap, uint32_t *len) {
-    static const char why[] = "saved connections only work on macOS";
+    static const char why[] = "saved connections only work on macOS and Windows";
     size_t n = sizeof(why) - 1 < cap ? sizeof(why) - 1 : cap;
     memcpy(out, why, n);
     *len = (uint32_t)n;

@@ -1,0 +1,109 @@
+namespace sb_cli
+
+const CONN: str = "Endpoint=sb://shop.servicebus.windows.net/;SharedAccessKeyName=app;SharedAccessKey=eA=="
+
+/// Keeps entries in memory.
+layer MemVault(): sb_vault.Vault {
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> = std.sync.Shared.new_mutex<Vec<(str, str)>>([])
+
+    fn list() -> Vec<str> fails { sb_vault.VaultError } {
+        std.sync.Shared.with_mutex<Vec<(str, str)>, Vec<str>>(entries, |mut e: Vec<(str, str)>| {
+            let names: Vec<str> = []
+            for (name, _) in e { names.push(name.clone()) }
+            names
+        })
+    }
+    fn save(name: str, secret: str) fails { sb_vault.VaultError } {
+        std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(entries, |mut e: Vec<(str, str)>| { e.push((name.clone(), secret.clone())) })
+    }
+    fn load(name: str) -> str fails { sb_vault.VaultError } {
+        let found = std.sync.Shared.with_mutex<Vec<(str, str)>, Option<str>>(entries, |mut e: Vec<(str, str)>| {
+            for (n, secret) in e { if n == name { return .Some(secret.clone()) } }
+            .None
+        })
+        found ?? fail sb_vault.VaultError { detail: "missing" }
+    }
+    fn remove(name: str) fails { sb_vault.VaultError } {
+        std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(entries, |mut e: Vec<(str, str)>| {
+            let left: Vec<(str, str)> = []
+            for (n, secret) in e { if n != name { left.push((n.clone(), secret.clone())) } }
+            e = left
+        })
+    }
+}
+
+test "save and forget name one connection" {
+    assert parse_args("save prod".split(" "))?.command == .Save { name: "prod" }
+    assert parse_args(["save", "shop test"])?.command == .Save { name: "shop test" }
+    assert parse_args("forget prod".split(" "))?.command == .Forget { name: "prod", confirmed: false }
+    assert parse_args("forget prod --yes".split(" "))?.command == .Forget { name: "prod", confirmed: true }
+    for (line, why) in [
+        ("save", "name"),
+        ("forget", "name"),
+        ("save a b", "unexpected 'b'"),
+        ("save prod --saved other", "--saved does not apply"),
+        ("save prod --yes", "--yes does not apply"),
+    ] {
+        let refused = try parse_args(line.split(" "))
+        assert refused is .Err(e) && e.detail.contains(why)
+    }
+}
+
+test "a connection string given as an argument is refused without repeating it" {
+    let without_name: Vec<str> = ["save", CONN]
+    let with_name: Vec<str> = ["save", "prod", CONN]
+    for args in [without_name, with_name] {
+        let refused = try parse_args(args)
+        assert refused is .Err(e) && e.detail.contains("standard input") && !e.detail.contains("eA==")
+    }
+}
+
+test "what was saved can be used until it is forgotten" {
+    provide { MemVault } {
+        assert save_connection("prod", "$CONN\r\n")?.text == "Saved prod. Use it with --saved prod."
+        assert save_connection("shop test", CONN)?.text == "Saved shop test. Use it with --saved \"shop test\"."
+        assert forget_connection("shop test", true)?.text == "Forgot shop test."
+        assert sb_vault.Vault.load("prod")? == CONN
+        assert forget_connection("prod", false)?.note.contains("Nothing was changed")
+        assert sb_vault.Vault.list()? == ["prod"]
+        assert forget_connection("prod", true)?.text == "Forgot prod."
+        assert sb_vault.Vault.list()?.is_empty()
+    }
+}
+
+test "the mark that PowerShell puts before piped text is left out" {
+    provide { MemVault } {
+        let _ = save_connection("prod", "\u{FEFF}$CONN")?
+        assert sb_vault.Vault.load("prod")? == CONN
+    }
+}
+
+priv fn save_refusal(name: str, typed: str) -> str needs { sb_vault.Vault } {
+    let out = save_connection(name, typed) catch {
+        CommandFailed { detail } => return detail.clone()
+        sb_vault.VaultError { detail } => return "vault: $detail"
+    }
+    "not refused: ${out.text}"
+}
+
+test "only a usable connection is saved, under a free name" {
+    provide { MemVault } {
+        assert save_refusal("prod", "  \n") == "standard input has no connection string"
+        assert !save_refusal("prod", "no connection").starts_with("not refused")
+        assert save_refusal("two\nlines", CONN) == "the name must be one line of text"
+        assert save_refusal(CONN, CONN) == "the name is too long"
+        assert sb_vault.Vault.list()?.is_empty()
+        let _ = save_connection("prod", CONN)?
+        assert save_refusal("prod", CONN).contains("already")
+    }
+}
+
+test "forgetting an unknown name is an error" {
+    provide { MemVault } {
+        let refused = forget_connection("other", true) catch {
+            CommandFailed { detail } => Output { text: detail.clone() }
+            sb_vault.VaultError { .. } => Output { text: "" }
+        }
+        assert refused.text.contains("no saved connection named other")
+    }
+}

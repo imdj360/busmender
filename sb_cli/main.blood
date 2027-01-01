@@ -42,7 +42,10 @@ const HELP: str = """
       add-policy, delete-policy, renew-policy [entity]
       policy-connection [entity]
                            The connection string of a policy, which holds its key
-      saved                Names of the connections saved by the app
+      saved                Names of the saved connections
+      save <name>          Save the connection string that standard input has, such as
+                           'pbpaste | busmender save prod', or Get-Clipboard on Windows
+      forget <name>        Remove a saved connection
       templates            Names of the message templates saved by the app
       log                  What BusMender changed, newest first (--max, default 50; --json)
       mcp                  Let an AI assistant use list, peek, reasons, trace, settings, filters,
@@ -52,7 +55,8 @@ const HELP: str = """
                            scheduled ones, which cannot be undone; it includes --allow-changes
 
     Where to read from (default: the connection string in BUSMENDER_CONNECTION_STRING):
-      --saved <name>       A connection saved in the macOS Keychain
+      --saved <name>       A connection saved by the app or with save. The macOS Keychain or the
+                           Windows Credential Manager keeps it
       --emulator           Microsoft's local emulator, described by emulator/Config.json
       --demo               Sample data, no network
 
@@ -70,7 +74,7 @@ const HELP: str = """
                            sessions: waiting and failed messages to read, each (default 1000)
                            trace: messages to search per queue, waiting and failed each (default 500)
 
-    replay, purge, move, copy, cancel, delete and delete-filter only tell what they would do, until you add --yes:
+    replay, purge, move, copy, cancel, forget, delete and delete-filter only tell what they would do, until you add --yes:
       --seq <n,n,...>      replay: the dead letters with these sequence numbers
       --reason <text>      replay: those that failed for this reason, as 'reasons' prints it
       --all                replay: all of them, up to the first 4000
@@ -91,7 +95,7 @@ const HELP: str = """
                            list those of a topic
       --seq <n,n,...>      copy: the messages with these sequence numbers
       --to <entity>        copy: the queue or topic of the other namespace, with one of these:
-      --to-saved <name>    A connection saved in the macOS Keychain
+      --to-saved <name>    A saved connection
       --to-namespace <address>
                            A namespace that you sign in to with 'az login'. Never give a connection
                            string as an argument: other users of this computer can see it
@@ -183,6 +187,15 @@ pub fn main() -> u8 {
                 .Help => Output { text: HELP }
                 .Templates => templates_output(sb_core.load_templates(sb_core.templates_path(our_folder()))?, call.json)
                 .Log { max } => log_output(sb_core.read_changes(sb_core.change_log_path(our_folder()), max.to_u64()), call.json)
+                .Save { name } => {
+                    if std.sys.Stdio.is_tty(0) {
+                        let paste = if sb_client.on_windows() { "Get-Clipboard" } else { "pbpaste" }
+                        fail UsageError { detail: "give the connection string on standard input. To save the one you copied: $paste | busmender save $name" }
+                    }
+                    let typed = read_input_up_to(MAX_CONNECTION, "standard input is larger than any connection string can be")?
+                    provide { sb_vault.Keychain(sb_vault.KEYCHAIN_SERVICE) } { save_connection(name, typed)? }
+                }
+                .Forget { name, confirmed } => provide { sb_vault.Keychain(sb_vault.KEYCHAIN_SERVICE) } { forget_connection(name, confirmed)? }
                 .Saved => provide { sb_vault.Keychain(sb_vault.KEYCHAIN_SERVICE) } { saved_names(call.json)? }
                 _ => {
                     let cfg = match call.source {
@@ -332,7 +345,7 @@ pub fn main() -> u8 {
                 trouble
             }
             sb_vault.VaultError { detail } => {
-                std.sys.Stdio.eprintln("busmender: Keychain: ${printable(detail)}")
+                std.sys.Stdio.eprintln("busmender: saved connections: ${printable(detail)}")
                 trouble
             }
             sb_core.TemplateError { detail } => {

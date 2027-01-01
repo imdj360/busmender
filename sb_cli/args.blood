@@ -7,7 +7,7 @@ pub enum Source {
     Environment
     Demo
     Emulator
-    /// A connection saved in the Keychain by the app.
+    /// A connection saved by the app or with `save`.
     Saved { name: str }
 }
 
@@ -23,7 +23,7 @@ pub enum Pick {
 /// The namespace that `copy` sends to, or that `compare` compares with.
 @derive(Eq)
 pub enum Destination {
-    /// A connection saved in the Keychain by the app.
+    /// A connection saved by the app or with `save`.
     Saved { name: str }
     /// The address of a namespace that the user signs in to with `az login`.
     Address { text: str }
@@ -34,6 +34,10 @@ pub enum Command {
     Help
     /// Names of the saved connections.
     Saved
+    /// Saves the connection string that standard input has.
+    Save { name: str }
+    /// Removes a saved connection. Without `confirmed`, only tells what it would do.
+    Forget { name: str, confirmed: bool }
     List { filter: str }
     /// An empty `entity` means the one in the connection string.
     Peek { entity: str, sub_queue: sb_core.SubQueue, from_seq: u64, max: u32, filter: str }
@@ -319,6 +323,18 @@ pub fn parse_args(args: Vec<str>) -> Invocation fails { UsageError } {
             options = ["--json"]
             Command.Saved
         }
+        "save" => {
+            max_words = 2
+            options = []
+            if entity.is_empty() { fail UsageError { detail: "give the connection a name, such as 'busmender save prod'" } }
+            Command.Save { name: entity }
+        }
+        "forget" => {
+            max_words = 2
+            options = ["--yes"]
+            if entity.is_empty() { fail UsageError { detail: "name the saved connection; 'busmender saved' lists them" } }
+            Command.Forget { name: entity, confirmed }
+        }
         "templates" => {
             options = ["--json"]
             Command.Templates
@@ -557,13 +573,15 @@ priv fn setting_change(option: str, typed: str) -> sb_core.EntitySetting fails {
     sb_core.EntitySetting { name: name.clone(), value }
 }
 
-/// Refuses a connection string given to `copy` or `compare`, before any message could repeat it.
+/// Refuses a connection string given to `copy`, `compare` or `save`, before any message could repeat it.
 priv fn refuse_connection_strings(args: Vec<str>) fails { UsageError } {
-    if !args.any({ a => a == "copy" || a == "compare" || a.starts_with("--to-saved") || a.starts_with("--to-namespace") }) { return }
+    let saving = !args.is_empty() && args[0] == "save"
+    if !saving && !args.any({ a => a == "copy" || a == "compare" || a.starts_with("--to-saved") || a.starts_with("--to-namespace") }) { return }
     for a in args {
         let lower = std.text.ascii_lower_str(a)
         if lower.contains("sharedaccesskey") || lower.contains("sharedaccesssignature") || lower.contains("endpoint=") {
-            fail UsageError { detail: "a connection string is never taken as an argument, as other users of this computer can see arguments. Save the connection in the app and use --to-saved, or name a namespace that you sign in to with 'az login' with --to-namespace" }
+            if saving { fail UsageError { detail: "a connection string is never taken as an argument, as other users of this computer can see arguments. Give it on standard input" } }
+            fail UsageError { detail: "a connection string is never taken as an argument, as other users of this computer can see arguments. Save the connection with 'busmender save' and use --to-saved, or name a namespace that you sign in to with 'az login' with --to-namespace" }
         }
     }
 }

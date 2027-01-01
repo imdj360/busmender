@@ -12,7 +12,7 @@ pub const KEYCHAIN_SERVICE: str = "BusMender"
 
 const BUFFER_SIZE: u64 = 64 * 1024
 
-/// The macOS Keychain. `service` is the name its entries are filed under.
+/// The macOS Keychain, or the Credential Manager of Windows. `service` is the name its entries are filed under.
 pub layer Keychain(service: str): Vault needs { KeychainNative } {
     fn list() -> Vec<str> fails { VaultError } {
         let buf: Vec<u8> = Vec.filled(BUFFER_SIZE, 0u8)

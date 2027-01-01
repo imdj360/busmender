@@ -1,0 +1,31 @@
+namespace sb_cli
+
+const MAX_CONNECTION_NAME: u64 = 60
+/// Far more than any connection string has.
+const MAX_CONNECTION: u64 = 100_000
+
+/// Saves the connection string or address in `typed` as `name`.
+fn save_connection(name: str, typed: str) -> Output needs { sb_vault.Vault } fails { sb_vault.VaultError, CommandFailed } {
+    if name.trim().is_empty() || name.contains("\n") || name.contains("\r") { fail CommandFailed { detail: "the name must be one line of text" } }
+    if name.len() > MAX_CONNECTION_NAME { fail CommandFailed { detail: "the name is too long" } }
+    // PowerShell can put a byte order mark before the text that it pipes.
+    let marked = typed.trim()
+    let conn = if marked.starts_with("\u{FEFF}") { marked["\u{FEFF}".len()..].trim() } else { marked }
+    if conn.is_empty() { fail CommandFailed { detail: "standard input has no connection string" } }
+    let _ = sb_core.parse_connection_string(conn) catch { e => fail CommandFailed { detail: sb_core.error_text(e) } }
+    if sb_vault.Vault.list()?.contains(name) {
+        fail CommandFailed { detail: "there already is a saved connection named $name. Use another name, or remove it first with 'busmender forget'" }
+    }
+    sb_vault.Vault.save(name, conn)?
+    let shown = printable(name)
+    let typed_as = if shown.contains(" ") { "\"$shown\"" } else { shown.clone() }
+    Output { text: "Saved $shown. Use it with --saved $typed_as." }
+}
+
+/// Without `confirmed`, only tells what it would do.
+fn forget_connection(name: str, confirmed: bool) -> Output needs { sb_vault.Vault } fails { sb_vault.VaultError, CommandFailed } {
+    if !sb_vault.Vault.list()?.contains(name) { fail CommandFailed { detail: "there is no saved connection named $name; 'busmender saved' lists them" } }
+    if !confirmed { return Output { text: "Would forget ${printable(name)}.", note: "Nothing was changed. Add --yes to do it." } }
+    sb_vault.Vault.remove(name)?
+    Output { text: "Forgot ${printable(name)}." }
+}
