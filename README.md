@@ -39,10 +39,10 @@ The Mac app is not signed with an Apple Developer account, so macOS blocks it th
 
 ## Build it
 
-You need an Apple Silicon Mac, Blood v0.0.29 and Qpid Proton:
+You need an Apple Silicon Mac with Apple Clang 17 or newer (`clang --version`), Blood v0.0.30 and Qpid Proton:
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.29
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
 brew install qpid-proton
 
@@ -92,7 +92,6 @@ Blood's support for Windows is experimental, and so is this. You need:
 ```powershell
 git clone https://github.com/imdj360/busmender.git
 cd busmender
-blood pkg update
 powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1 -Arch x64    # or arm64
 ```
 

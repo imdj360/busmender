@@ -131,7 +131,7 @@ priv fn draw_status_bar(s: AppState, mut v: ui.View<Msg>) needs { Look } {
         }
         v.spacer("st_sp", .Fill, .Hug)
         v.text("st_cap", "${s.access_label()}  •", meta_st)
-        v.text("st_ver", "Blood 0.0.29  •  ${s.proton_version}", meta_st)
+        v.text("st_ver", "Blood 0.0.30  •  ${s.proton_version}", meta_st)
     }
 }
 
