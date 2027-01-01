@@ -39,5 +39,11 @@ Package {
         linux: Link {
             ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
         }
+        windows: Link {
+            include_dirs: ["vendor/windows/include"]
+            c_flags: ["-DPROTON_DECLARE_STATIC"]
+            libs: ["ws2_32", "crypt32", "secur32"]
+            lib_dirs: ["vendor/windows/lib"]
+        }
     }
 }

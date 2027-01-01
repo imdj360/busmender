@@ -95,6 +95,27 @@ test "the account is looked up where the Azure CLI keeps it" {
     }
 }
 
+test "on Windows the account is looked up in the user's own folder" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("OS", "Windows_NT")
+        std.sys.Env.Test.set("USERPROFILE", "C:/Users/me")
+        assert azure_folder() == "C:/Users/me/.azure"
+    }
+}
+
+test "the script of the Azure CLI on Windows is found" {
+    provide { FakeAz(az_token(3600), ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az"]), std.sys.Clock.Fixed, std.sys.MemFs, AzureCli("/az") } {
+        assert AccessTokens.token()? == "eyJ.secret.end"
+        assert AzRuns.programs() == ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az", "where.exe", "cmd.exe"]
+    }
+}
+
+test "a missing az on Windows is explained" {
+    provide { FakeAz(az_answer(1, "", ""), ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az"]), std.sys.Clock.Fixed, std.sys.MemFs, AzureCli("/az") } {
+        assert (try AccessTokens.token()) == .Err(sb_core.SbError.SignInNeeded { help: .{ has_cli: false } })
+    }
+}
+
 test "reads that start together ask for one token" {
     provide { std.tasks.PoolTasks, SlowAz, std.sys.Clock.Fixed, std.sys.MemFs, AzureCli("/az") } {
         scope {
@@ -115,7 +136,7 @@ test "az is found when the app has no Homebrew path" {
 }
 
 test "a missing az is explained" {
-    provide { FakeAz(az_token(3600), ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az"]), std.sys.Clock.Fixed, std.sys.MemFs, AzureCli("/az") } {
+    provide { FakeAz(az_token(3600), ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az", "where.exe"]), std.sys.Clock.Fixed, std.sys.MemFs, AzureCli("/az") } {
         assert (try AccessTokens.token()) == .Err(sb_core.SbError.SignInNeeded { help: .{ has_cli: false } })
     }
 }

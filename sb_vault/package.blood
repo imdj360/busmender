@@ -18,5 +18,9 @@ Package {
             c_sources: ["csrc/sb_vault_none.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
         }
+        windows: Link {
+            c_sources: ["csrc/sb_vault_none.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
     }
 }

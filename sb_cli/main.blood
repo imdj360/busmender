@@ -356,6 +356,7 @@ pub fn main() -> u8 {
 }
 
 priv fn our_folder() -> str needs { std.sys.Env, std.sys.Fs } {
+    if sb_client.on_windows() { return "${std.sys.Env.var("LOCALAPPDATA") ?? "."}/BusMender" }
     let on_mac: Option<bool> = try std.sys.Fs.exists("/System/Library/CoreServices")
     sb_core.data_folder(std.sys.Env.var("HOME") ?? ".", std.sys.Env.var("XDG_DATA_HOME") ?? "", on_mac ?? false)
 }

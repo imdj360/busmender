@@ -6,11 +6,14 @@
 #include "sb_amqp.h"
 
 #include <math.h>
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "sb_os.h"
+
 #include <proton/codec.h>
 #include <proton/condition.h>
 #include <proton/connection.h>
@@ -26,21 +29,6 @@
 #include <proton/terminus.h>
 #include <proton/transport.h>
 #include <proton/version.h>
-#include <stdatomic.h>
-#include <stdbool.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/socket.h>
-#include <time.h>
-#include <sys/types.h>
-#include <unistd.h>
-
-#ifdef MSG_NOSIGNAL
-#define SB_SEND_FLAGS MSG_NOSIGNAL
-#else
-#define SB_SEND_FLAGS 0
-#endif
 
 // ── Minimal growable byte buffer for JSON serialization ───────────────────────
 
@@ -196,13 +184,9 @@ static int32_t write_err(uint8_t *buf, size_t cap, uint32_t *out_len, const char
     return -1;
 }
 
-// ── Time & POSIX socket helpers ───────────────────────────────────────────────
+// ── Time & sockets ────────────────────────────────────────────────────────────
 
-static int64_t now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000);
-}
+static int64_t now_ms(void) { return sb_os_now_ms(); }
 
 static int connect_tcp_timeout(const char *host, uint16_t port, uint32_t timeout_ms, char *err, size_t err_cap) {
     char port_str[16];
@@ -213,6 +197,7 @@ static int connect_tcp_timeout(const char *host, uint16_t port, uint32_t timeout
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
 
+    sb_os_start();
     struct addrinfo *res = NULL;
     int gai = getaddrinfo(host, port_str, &hints, &res);
     if (gai != 0) {
@@ -221,27 +206,21 @@ static int connect_tcp_timeout(const char *host, uint16_t port, uint32_t timeout
     }
 
     int fd = -1;
-    int last_errno = ECONNREFUSED;
+    int last_error = SB_ERR_REFUSED;
     int64_t deadline = now_ms() + (int64_t)(timeout_ms > 0 ? timeout_ms : 5000);
     for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
-        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        int s = sb_os_socket(ai);
         if (s < 0) {
-            last_errno = errno;
+            last_error = sb_os_error();
             continue;
         }
-#ifdef SO_NOSIGPIPE
-        int no_sigpipe = 1;
-        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
-#endif
-        int flags = fcntl(s, F_GETFL, 0);
-        if (flags >= 0) fcntl(s, F_SETFL, flags | O_NONBLOCK);
 
-        int rc = connect(s, ai->ai_addr, ai->ai_addrlen);
+        int rc = connect(s, ai->ai_addr, (socklen_t)ai->ai_addrlen);
         if (rc == 0) {
             fd = s;
             break;
         }
-        if (errno == EINPROGRESS) {
+        if (sb_os_connecting(sb_os_error())) {
             struct pollfd pfd;
             pfd.fd = s;
             pfd.events = POLLOUT;
@@ -249,30 +228,30 @@ static int connect_tcp_timeout(const char *host, uint16_t port, uint32_t timeout
             int pr;
             do {
                 int64_t left = deadline - now_ms();
-                pr = poll(&pfd, 1, left > 0 ? (int)left : 0);
-            } while (pr < 0 && errno == EINTR);
+                pr = sb_os_poll(&pfd, 1, left > 0 ? (int)left : 0);
+            } while (pr < 0 && sb_os_interrupted(sb_os_error()));
             if (pr > 0) {
                 int so_err = 0;
                 socklen_t sl = sizeof(so_err);
-                if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err == 0) {
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, (void *)&so_err, &sl) == 0 && so_err == 0) {
                     fd = s;
                     break;
                 }
-                last_errno = so_err ? so_err : ECONNREFUSED;
+                last_error = so_err ? so_err : SB_ERR_REFUSED;
             } else if (pr == 0) {
-                last_errno = ETIMEDOUT;
+                last_error = SB_ERR_TIMED_OUT;
             } else {
-                last_errno = errno;
+                last_error = sb_os_error();
             }
         } else {
-            last_errno = errno;
+            last_error = sb_os_error();
         }
-        close(s);
+        sb_os_close(s);
     }
     freeaddrinfo(res);
 
     if (fd < 0) {
-        snprintf(err, err_cap, "TCP connect to %s:%u failed: %s", host, (unsigned)port, strerror(last_errno));
+        snprintf(err, err_cap, "TCP connect to %s:%u failed: %s", host, (unsigned)port, sb_os_error_text(last_error));
     }
     return fd;
 }
@@ -295,25 +274,8 @@ typedef struct sb_amqp_ctx {
     char err[512];
 } sb_amqp_ctx;
 
-// The Linux places are those where Blood's HTTPS looks, so that listing and AMQP agree.
-static const char *sb_ca_bundle(void) {
-    static const char *const paths[] = {
-        "/etc/ssl/cert.pem",
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        "/etc/ssl/ca-bundle.pem",
-        "/etc/pki/tls/cacert.pem",
-        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-        "/opt/homebrew/etc/ca-certificates/cert.pem",
-    };
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        if (access(paths[i], R_OK) == 0) return paths[i];
-    }
-    return NULL;
-}
-
 static int sb_ctx_start_tls(sb_amqp_ctx *ctx, const char *host, char *err, size_t err_cap) {
-    const char *ca = sb_ca_bundle();
+    const char *ca = sb_os_trusted_roots();
     if (!ca) {
         snprintf(err, err_cap, "no CA certificates found on this computer, so the server cannot be verified. "
                  "On Linux, install the ca-certificates package");
@@ -334,7 +296,7 @@ static int sb_ctx_start_tls(sb_amqp_ctx *ctx, const char *host, char *err, size_
     return 0;
 }
 
-static int sb_ctx_open(
+static int sb_ctx_open_once(
     sb_amqp_ctx *ctx,
     const char *host,
     uint16_t port,
@@ -352,7 +314,7 @@ static int sb_ctx_open(
     if (ctx->fd < 0) return -1;
 
     if (pn_connection_driver_init(&ctx->driver, NULL, NULL) != 0) {
-        close(ctx->fd);
+        sb_os_close(ctx->fd);
         ctx->fd = -1;
         snprintf(err, err_cap, "pn_connection_driver_init failed");
         return -1;
@@ -373,7 +335,7 @@ static int sb_ctx_open(
         pn_connection_driver_destroy(&ctx->driver);
         if (ctx->ssl_domain) pn_ssl_domain_free(ctx->ssl_domain);
         ctx->ssl_domain = NULL;
-        close(ctx->fd);
+        sb_os_close(ctx->fd);
         ctx->fd = -1;
         return -1;
     }
@@ -389,15 +351,15 @@ static void sb_ctx_flush(sb_amqp_ctx *ctx, int budget_ms) {
         while (pn_connection_driver_next_event(&ctx->driver) != NULL) {}
         pn_bytes_t wb = pn_connection_driver_write_buffer(&ctx->driver);
         if (wb.size == 0) return;
-        ssize_t n = send(ctx->fd, wb.start, wb.size, SB_SEND_FLAGS);
+        sb_ssize n = send(ctx->fd, wb.start, wb.size, SB_SEND_FLAGS);
         if (n > 0) {
             pn_connection_driver_write_done(&ctx->driver, (size_t)n);
             continue;
         }
         int64_t rem = end - now_ms();
-        if ((n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) || rem <= 0) return;
+        if ((n < 0 && !sb_os_would_block(sb_os_error())) || rem <= 0) return;
         struct pollfd pfd = { .fd = ctx->fd, .events = POLLOUT, .revents = 0 };
-        if (poll(&pfd, 1, (int)rem) <= 0) return;
+        if (sb_os_poll(&pfd, 1, (int)rem) <= 0) return;
     }
 }
 
@@ -408,7 +370,7 @@ static void sb_ctx_close(sb_amqp_ctx *ctx) {
         sb_ctx_flush(ctx, 500);
         pn_connection_driver_close(&ctx->driver);
         pn_connection_driver_destroy(&ctx->driver);
-        close(ctx->fd);
+        sb_os_close(ctx->fd);
         ctx->fd = -1;
     }
     if (ctx->ssl_domain) {
@@ -424,16 +386,16 @@ static void sb_ctx_keep_alive(sb_amqp_ctx *ctx) {
     pn_transport_tick(ctx->driver.transport, now_ms());
     pn_bytes_t wb = pn_connection_driver_write_buffer(&ctx->driver);
     if (wb.size > 0) {
-        ssize_t n = send(ctx->fd, wb.start, wb.size, SB_SEND_FLAGS);
+        sb_ssize n = send(ctx->fd, wb.start, wb.size, SB_SEND_FLAGS);
         if (n > 0) pn_connection_driver_write_done(&ctx->driver, (size_t)n);
     }
     pn_rwbytes_t rb = pn_connection_driver_read_buffer(&ctx->driver);
     struct pollfd pfd = { .fd = ctx->fd, .events = POLLIN, .revents = 0 };
-    if (rb.size == 0 || poll(&pfd, 1, 0) <= 0) return;
-    ssize_t n = recv(ctx->fd, rb.start, rb.size, 0);
+    if (rb.size == 0 || sb_os_poll(&pfd, 1, 0) <= 0) return;
+    sb_ssize n = recv(ctx->fd, rb.start, rb.size, 0);
     if (n > 0) {
         pn_connection_driver_read_done(&ctx->driver, (size_t)n);
-    } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+    } else if (n == 0 || (!sb_os_would_block(sb_os_error()))) {
         pn_connection_driver_read_close(&ctx->driver);
         ctx->failed = true;
         snprintf(ctx->err, sizeof(ctx->err), "remote closed AMQP connection");
@@ -456,13 +418,13 @@ static int sb_ctx_pump(sb_amqp_ctx *ctx) {
 
     // Flush anything buffered immediately if possible.
     if (wb.size > 0) {
-        ssize_t n = send(ctx->fd, wb.start, wb.size, SB_SEND_FLAGS);
+        sb_ssize n = send(ctx->fd, wb.start, wb.size, SB_SEND_FLAGS);
         if (n > 0) {
             pn_connection_driver_write_done(&ctx->driver, (size_t)n);
             wb = pn_connection_driver_write_buffer(&ctx->driver);
-        } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        } else if (n < 0 && !sb_os_would_block(sb_os_error())) {
             ctx->failed = true;
-            snprintf(ctx->err, sizeof(ctx->err), "AMQP send failed: %s", strerror(errno));
+            snprintf(ctx->err, sizeof(ctx->err), "AMQP send failed: %s", sb_os_error_text(sb_os_error()));
             return -1;
         }
     }
@@ -475,11 +437,11 @@ static int sb_ctx_pump(sb_amqp_ctx *ctx) {
     if (wb.size > 0) pfd.events |= POLLOUT;
 
     int wait_ms = (rem > 250) ? 250 : (int)rem;
-    int pr = poll(&pfd, 1, wait_ms);
+    int pr = sb_os_poll(&pfd, 1, wait_ms);
     if (pr < 0) {
-        if (errno == EINTR) return 0;
+        if (sb_os_interrupted(sb_os_error())) return 0;
         ctx->failed = true;
-        snprintf(ctx->err, sizeof(ctx->err), "poll failed: %s", strerror(errno));
+        snprintf(ctx->err, sizeof(ctx->err), "poll failed: %s", sb_os_error_text(sb_os_error()));
         return -1;
     }
     if (pr == 0) return 0;
@@ -487,7 +449,7 @@ static int sb_ctx_pump(sb_amqp_ctx *ctx) {
     if (pfd.revents & POLLIN) {
         rb = pn_connection_driver_read_buffer(&ctx->driver);
         if (rb.size > 0) {
-            ssize_t n = recv(ctx->fd, rb.start, rb.size, 0);
+            sb_ssize n = recv(ctx->fd, rb.start, rb.size, 0);
             if (n > 0) {
                 pn_connection_driver_read_done(&ctx->driver, (size_t)n);
             } else if (n == 0) {
@@ -495,9 +457,9 @@ static int sb_ctx_pump(sb_amqp_ctx *ctx) {
                 ctx->failed = true;
                 snprintf(ctx->err, sizeof(ctx->err), "remote closed AMQP connection");
                 return -1;
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            } else if (!sb_os_would_block(sb_os_error())) {
                 ctx->failed = true;
-                snprintf(ctx->err, sizeof(ctx->err), "AMQP recv failed: %s", strerror(errno));
+                snprintf(ctx->err, sizeof(ctx->err), "AMQP recv failed: %s", sb_os_error_text(sb_os_error()));
                 return -1;
             }
         }
@@ -505,12 +467,12 @@ static int sb_ctx_pump(sb_amqp_ctx *ctx) {
     if (pfd.revents & POLLOUT) {
         wb = pn_connection_driver_write_buffer(&ctx->driver);
         if (wb.size > 0) {
-            ssize_t n = send(ctx->fd, wb.start, wb.size, SB_SEND_FLAGS);
+            sb_ssize n = send(ctx->fd, wb.start, wb.size, SB_SEND_FLAGS);
             if (n > 0) {
                 pn_connection_driver_write_done(&ctx->driver, (size_t)n);
-            } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            } else if (n < 0 && !sb_os_would_block(sb_os_error())) {
                 ctx->failed = true;
-                snprintf(ctx->err, sizeof(ctx->err), "AMQP send failed: %s", strerror(errno));
+                snprintf(ctx->err, sizeof(ctx->err), "AMQP send failed: %s", sb_os_error_text(sb_os_error()));
                 return -1;
             }
         }
@@ -523,6 +485,35 @@ static int sb_ctx_pump(sb_amqp_ctx *ctx) {
         return -1;
     }
     return 0;
+}
+
+// Waits for the end of the TLS handshake, and leaves every event for the caller. False only when the
+// certificate of the server was refused.
+static bool sb_ctx_server_trusted(sb_amqp_ctx *ctx) {
+    char protocol[32];
+    pn_condition_t *cond = pn_transport_condition(ctx->driver.transport);
+    while (!pn_condition_is_set(cond) &&
+           !pn_ssl_get_protocol_name(pn_ssl(ctx->driver.transport), protocol, sizeof(protocol))) {
+        if (sb_ctx_pump(ctx) != 0) break;
+    }
+    const char *text = pn_condition_is_set(cond) ? pn_condition_get_description(cond) : NULL;
+    return !text || !strstr(text, "certificate verification error");
+}
+
+static int sb_ctx_open(
+    sb_amqp_ctx *ctx,
+    const char *host,
+    uint16_t port,
+    int32_t use_tls,
+    uint32_t timeout_ms,
+    char *err,
+    size_t err_cap
+) {
+    int opened = sb_ctx_open_once(ctx, host, port, use_tls, timeout_ms, err, err_cap);
+    if (opened != 0 || !use_tls || !sb_os_adds_roots_when_needed() || sb_ctx_server_trusted(ctx)) return opened;
+    // The refused attempt made Windows fetch the root, if it knows it.
+    sb_ctx_close(ctx);
+    return sb_ctx_open_once(ctx, host, port, use_tls, timeout_ms, err, err_cap);
 }
 
 static bool sb_check_remote_error(sb_amqp_ctx *ctx, pn_event_t *ev) {
@@ -595,7 +586,7 @@ static pn_bytes_t sb_recv_delivery_bytes(pn_delivery_t *dlv, size_t *out_len) {
     pn_link_t *link = pn_delivery_link(dlv);
     size_t got = 0;
     while (got < pending) {
-        ssize_t n = pn_link_recv(link, buf + got, pending - got);
+        sb_ssize n = pn_link_recv(link, buf + got, pending - got);
         if (n <= 0) break;
         got += (size_t)n;
     }
@@ -621,7 +612,7 @@ static bool sb_take_bytes(sb_strbuf *arriving, pn_delivery_t *dlv) {
     if (arriving->oom) {
         sb_drop_bytes(rx);
     } else if (pending > 0) {
-        ssize_t n = pn_link_recv(rx, arriving->data + arriving->len, pending);
+        sb_ssize n = pn_link_recv(rx, arriving->data + arriving->len, pending);
         if (n > 0) arriving->len += (size_t)n;
     }
     return !pn_delivery_partial(dlv);
@@ -706,7 +697,7 @@ static void sb_response_text(pn_message_t *resp, const char *name, const char *o
 // Operations run on several threads, so the process ID alone does not tell replies apart.
 static void sb_reply_address(char *out, size_t cap, const char *kind) {
     static atomic_uint_fast64_t next = 1;
-    snprintf(out, cap, "%s-reply-%ld-%llu", kind, (long)getpid(), (unsigned long long)atomic_fetch_add(&next, 1));
+    snprintf(out, cap, "%s-reply-%ld-%llu", kind, sb_os_process_id(), (unsigned long long)atomic_fetch_add(&next, 1));
 }
 
 // A token that BusMender signed says so; any other one came from Microsoft Entra.
@@ -819,7 +810,7 @@ static void sb_format_utc(char *out, size_t cap, int64_t ms) {
     time_t secs = (time_t)(ms / 1000);
     struct tm tm_utc;
     out[0] = '\0';
-    if (gmtime_r(&secs, &tm_utc)) strftime(out, cap, "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+    if (sb_os_utc(&secs, &tm_utc)) strftime(out, cap, "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
 }
 
 // Shortest decimal text that reads back as the same number. A whole one keeps a decimal, as `5` would
@@ -2571,10 +2562,10 @@ static bool sb_delete_deferred(
         if (list->items[i].asked) continue;
         uint64_t from = list->items[i].seq, last = from;
         for (size_t k = i; k < list->count; k++) {
-            sb_delete_item *near = &list->items[k];
-            if (near->seq < from || near->seq - from >= SB_NOTE_SPAN) continue;
-            near->asked = true;
-            if (near->seq > last) last = near->seq;
+            sb_delete_item *other = &list->items[k];
+            if (other->seq < from || other->seq - from >= SB_NOTE_SPAN) continue;
+            other->asked = true;
+            if (other->seq > last) last = other->seq;
         }
         ok = sb_peek_messages(&ctx, ssn, entity_path, false, from, (uint32_t)(last - from + 1), SB_BUSY_RETRIES, sb_note_item, list) == 0;
     }
@@ -3393,7 +3384,7 @@ failed:
 
 static int sb_send_one(sb_amqp_ctx *ctx, pn_link_t *tx, pn_message_t *msg, uint8_t *result, char *why, size_t why_cap) {
     pn_rwbytes_t encoded = {0, NULL};
-    ssize_t size = pn_message_encode2(msg, &encoded);
+    sb_ssize size = pn_message_encode2(msg, &encoded);
     int rc = 0;
     if (size < 0) {
         *result = SB_SEND_REFUSED;
