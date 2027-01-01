@@ -1,6 +1,6 @@
 Package {
     name: "sb_app"
-    version: "0.8.1"
+    version: "0.9.0"
     entry: "sb_app.main"
     ffi: Ffi {
         symbols: ["sb_window_title_double_click", "sb_window_choose_file"]

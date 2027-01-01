@@ -7,7 +7,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-$version = "0.8.1"
+$version = "0.9.0"
 $proton = "qpid-proton-0.41.1"
 $protonHash = "03d9ba7f88c62524c125de8b1aff997313dcddb35e98c5a7927c0844842f9121"
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
