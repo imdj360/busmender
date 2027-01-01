@@ -1,6 +1,6 @@
 Package {
     name: "sb_cli"
-    version: "0.9.0"
+    version: "0.10.0-beta.1"
     entry: "sb_cli.main"
     ffi: Ffi {}
     deps: [

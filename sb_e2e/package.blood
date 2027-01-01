@@ -1,6 +1,6 @@
 Package {
     name: "sb_e2e"
-    version: "0.9.0"
+    version: "0.10.0-beta.1"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "sb_core" }
