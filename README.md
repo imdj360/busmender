@@ -31,7 +31,7 @@ Or get version 0.9.0 from the [release page](https://github.com/imdj360/busmende
 
 - **Mac** (Apple Silicon, macOS 15 or later): [BusMender-0.9.0-macos-arm64.zip](https://github.com/imdj360/busmender/releases/download/v0.9.0/BusMender-0.9.0-macos-arm64.zip), about 8 MB. Unzip it and move BusMender to Applications. The command line is inside, at `BusMender.app/Contents/MacOS/busmender`.
 - **Linux** (Debian 12, Ubuntu 24.04, Fedora 41, openSUSE Leap 15.6 or newer): the `busmender` command line for [Intel and AMD](https://github.com/imdj360/busmender/releases/download/v0.9.0/busmender-0.9.0-linux-amd64.tar.gz) or [ARM](https://github.com/imdj360/busmender/releases/download/v0.9.0/busmender-0.9.0-linux-arm64.tar.gz). Unpack it and run `./busmender/busmender list --demo`. It needs the `ca-certificates` package to connect to Azure. There is no window yet, and connections cannot be saved.
-- **Windows** 11: the `busmender` command line for [Intel and AMD](https://github.com/imdj360/busmender/releases/download/v0.9.0/busmender-0.9.0-windows-x64.zip) or [ARM](https://github.com/imdj360/busmender/releases/download/v0.9.0/busmender-0.9.0-windows-arm64.zip), as an experiment. Unzip it and run `.\busmender list --demo` in PowerShell. [Using it on Windows](docs/guide.md#on-windows) tells the rest. There is no window.
+- **Windows** 11, as an experiment: [BusMender for Intel and AMD](https://github.com/imdj360/busmender/releases/download/v0.9.0/busmender-0.9.0-windows-x64.zip), with the window and the command line. Unzip it and open `BusMenderApp.exe`. It also runs on ARM, where you can get [only the command line](https://github.com/imdj360/busmender/releases/download/v0.9.0/busmender-0.9.0-windows-arm64.zip) made for it. [Using it on Windows](docs/guide.md#on-windows) tells the rest.
 
 The scripts in [packaging](packaging) build these files.
 
@@ -95,7 +95,7 @@ cd busmender
 powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1 -Arch x64    # or arm64
 ```
 
-The script downloads and builds Proton, then writes a zip file with `busmender.exe` to `target\packaging`.
+The script downloads and builds Proton, then writes a zip file to `target\packaging`. For x64 it has the window, `BusMenderApp.exe`, and the command line, `busmender.exe`. Blood cannot build the window for ARM yet.
 
 ### From the command line
 
@@ -237,7 +237,7 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 - Finding sessions that have a state but no messages
 - Replaying a message that is not among the first 4,000 dead letters
 - Microsoft Entra sign-in without the Azure CLI, and for Azure Government or Azure China
-- A window for Linux and Windows, and saved connections on Linux
+- A window for Linux, and saved connections on Linux
 
 ## How it compares
 
@@ -245,7 +245,7 @@ This is what the pages of the other tools said on 31 December 2026, and for Serv
 
 | | BusMender 0.9 | [Dispatched](https://github.com/Horizon-Tech-doo/dispatched) 0.1 | [Busman](https://github.com/matiaspalomeque/busman) 0.1.42 | [PurpleExplorer](https://github.com/philipmat/PurpleExplorer) | [Service Bus Explorer](https://github.com/paolosalvatori/ServiceBusExplorer) 6.5 |
 |---|:-:|:-:|:-:|:-:|:-:|
-| Window for | Mac | Mac, Windows, Linux | Mac, Windows, Linux | Mac, Windows, Linux | Windows |
+| Window for | Mac, and Windows as an experiment | Mac, Windows, Linux | Mac, Windows, Linux | Mac, Windows, Linux | Windows |
 | Command line | Mac, Linux, and Windows as an experiment | ✅ | – | – | – |
 | Tools for AI assistants | ✅ | ✅ more of them | – | – | – |
 | Microsoft Entra sign-in | Through the Azure CLI | Built in | Through the Azure CLI | – | Built in |
@@ -316,7 +316,7 @@ Add a call that sends a message to that function, and it no longer compiles. Cre
 - Blood's own TLS package is unaudited, and the app uses it to list entities over HTTPS. That includes sending your key's signature or your Entra token, and an Entra token works for every Service Bus your account can use. AMQP connections use OpenSSL through Proton, or Windows' own TLS there, and both check the server's certificate.
 - To find a message, replaying and deleting lock the ones ahead of it, up to 4,000 failed or 500 waiting messages, and then release the rest. In a long queue this takes a while, and if it is cut off, they stay locked until their locks expire.
 - A saved connection string includes its key. macOS lets the build that saved it read it, and may ask for your permission after you rebuild the app. On Windows, every program that you run can read what is in your Credential Manager.
-- The command line for Windows was only tried on Windows 11 on ARM, with Microsoft's emulator and a live Azure namespace. The version for Intel and AMD ran there too, but not on such a computer yet. Signing in with `az login` was not tried on Windows, and the automated tests do not run there.
+- The window and the command line for Windows were only tried on Windows 11 on ARM, with Microsoft's emulator and a live Azure namespace. The version for Intel and AMD ran there too, but not on such a computer yet, and its window was drawn without a graphics card. Signing in with `az login` was not tried on Windows, and the automated tests do not run there.
 
 ## How it is put together
 

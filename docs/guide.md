@@ -460,10 +460,15 @@ Connections that you saved in the window also work here: `busmender list --saved
 
 ## On Windows
 
-There is only the command line on Windows, and it is new, so try it on a test namespace first.
+BusMender is new on Windows, so try it on a test namespace first.
 
-1. Unpack the zip file, for example to `C:\Tools`. Keep `vcruntime140.dll` next to `busmender.exe`.
-2. Open PowerShell in the `busmender` folder and look at the sample data. This needs no network:
+Unpack the zip file, for example to `C:\Tools`, and keep its files together. Then open `BusMenderApp.exe`. Everything in this guide works there as on a Mac, with Ctrl where it says ⌘. Connections are saved in the Windows Credential Manager. Windows may say that it protected your PC, as the program is not signed. If you trust the source of your copy, click **More info** and then **Run anyway**.
+
+When the graphics card cannot draw the window, BusMender draws it without one. That is slower, and you can notice it while typing.
+
+### The command line in PowerShell
+
+1. Open PowerShell in the `busmender` folder and look at the sample data. This needs no network:
 
    ```powershell
    .\busmender list --demo
@@ -472,7 +477,7 @@ There is only the command line on Windows, and it is new, so try it on a test na
    ```
 
    If Windows warns about an unknown publisher and you trust the source of your copy, run `Unblock-File .\busmender.exe`. The program is not signed.
-3. In the Azure portal, copy the connection string of your namespace, as in [Connect to Azure](#connect-to-azure). Save it under a name, and use that from then on:
+2. In the Azure portal, copy the connection string of your namespace, as in [Connect to Azure](#connect-to-azure). Save it under a name, and use that from then on:
 
    ```powershell
    Get-Clipboard | .\busmender save test

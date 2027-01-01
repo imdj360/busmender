@@ -1,4 +1,6 @@
-# Builds the `busmender` command line for Windows: build.ps1 [-Arch x64|arm64]
+# Builds the downloads for Windows: build.ps1 [-Arch x64|arm64]
+# x64 has the window and the `busmender` command line. arm64 has only the command line, as Blood's
+# window does not compile for it, but Windows on ARM also runs the x64 download.
 # Needs Blood, Python 3.9 or later, and Visual Studio 2022 with its C++ tools for that processor,
 # Clang, CMake and a Windows SDK.
 param(
@@ -50,14 +52,18 @@ New-Item -ItemType Directory -Force "$out\licenses" | Out-Null
 # By default, Blood builds for x86-64 processors with AVX2.
 if ($Arch -eq "x64") { $env:BLOOD_CPU = "x86-64" }
 # In a console of its own, as `blood build` 0.0.30 interrupts the script that it shares one with.
-$log = "$work\blood-$Arch"
-$blood = Start-Process "blood" -WorkingDirectory $root -WindowStyle Hidden -PassThru `
-    -RedirectStandardOutput "$log.out.txt" -RedirectStandardError "$log.err.txt" `
-    -ArgumentList "build sb_cli.main --release --target windows-$Arch -o `"$out\busmender.exe`""
-$null = $blood.Handle  # Without this, ExitCode stays empty.
-$blood.WaitForExit()
-Get-Content "$log.out.txt", "$log.err.txt"
-if ($blood.ExitCode -ne 0) { throw "blood build ended with $($blood.ExitCode)" }
+function Build-Program([string]$Entry, [string]$File) {
+    $log = "$work\blood-$Arch"
+    $blood = Start-Process "blood" -WorkingDirectory $root -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput "$log.out.txt" -RedirectStandardError "$log.err.txt" `
+        -ArgumentList "build $Entry --release --target windows-$Arch -o `"$out\$File`""
+    $null = $blood.Handle  # Without this, ExitCode stays empty.
+    $blood.WaitForExit()
+    Get-Content "$log.out.txt", "$log.err.txt"
+    if ($blood.ExitCode -ne 0) { throw "blood build $Entry ended with $($blood.ExitCode)" }
+}
+Build-Program "sb_cli.main" "busmender.exe"
+if ($Arch -eq "x64") { Build-Program "sb_app.main" "BusMenderApp.exe" }
 
 # Not every Windows has this file of Microsoft's C++ runtime, and a copy next to the program is enough.
 $runtime = Get-ChildItem "$vs\VC\Redist\MSVC\*\$Arch\Microsoft.VC*.CRT\vcruntime140.dll" | Sort-Object FullName | Select-Object -Last 1

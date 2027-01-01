@@ -63,3 +63,12 @@ int32_t sb_window_choose_file(uint8_t *out, size_t cap, uint32_t *out_len) {
     if (!GetOpenFileNameW(&ask)) return -1;
     return put_path(path, out, cap, out_len);
 }
+
+/* Without a console, this is the only way to say it. */
+void sb_window_say_none(void) {
+    MessageBoxW(NULL,
+        L"BusMender could not open its window, with or without the graphics card. An update of Windows or of the "
+        L"graphics driver may help.\n\nPlease report it at github.com/imdj360/busmender/issues. The command line, "
+        L"busmender.exe, works without a window.",
+        L"BusMender", MB_OK | MB_ICONERROR);
+}

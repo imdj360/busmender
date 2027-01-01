@@ -6,6 +6,7 @@ const SIDEBAR_MIN: f32 = 200.0
 const SIDEBAR_MAX: f32 = 420.0
 const LIST_MIN: f32 = 300.0
 const INSPECTOR_MIN: f32 = 340.0
+const INSPECTOR_MIN_WINDOWS: f32 = 400.0
 
 @derive(Copy)
 struct ColumnWidths {
@@ -15,7 +16,7 @@ struct ColumnWidths {
 
 /// The widths that the user chose, as far as every column stays usable.
 fn AppState.column_widths(s: AppState, window_w: f32) -> ColumnWidths {
-    let room = window_w - 2.0 * HANDLE_W - INSPECTOR_MIN
+    let room = window_w - 2.0 * HANDLE_W - if s.on_windows { INSPECTOR_MIN_WINDOWS } else { INSPECTOR_MIN }
     let side = std.num.max(SIDEBAR_MIN, std.num.min(s.side_w, std.num.min(SIDEBAR_MAX, room - LIST_MIN)))
     ColumnWidths { side, list: std.num.max(LIST_MIN, std.num.min(s.list_w, room - side)) }
 }

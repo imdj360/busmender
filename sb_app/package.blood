@@ -9,7 +9,7 @@ Package {
         copyright: "Daniel Jonathan. MIT licence"
     }
     ffi: Ffi {
-        symbols: ["sb_window_title_double_click", "sb_window_choose_file", "sb_window_draw_in_software", "sb_window_title_bar", "sb_window_downloads"]
+        symbols: ["sb_window_title_double_click", "sb_window_choose_file", "sb_window_draw_in_software", "sb_window_title_bar", "sb_window_downloads", "sb_window_say_none"]
         macos: Link {
             c_sources: ["csrc/sb_window.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]

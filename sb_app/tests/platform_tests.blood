@@ -45,3 +45,10 @@ test "a dialog can be clicked where it covers the title bar" {
     let .Some(bar) = scene.rect_of(toolbar_id()) else { assert false; return }
     assert s.title_bar_buttons(scene) == [bar.x, bar.y, bar.w, bar.h]
 }
+
+test "the buttons of a message fit in the smallest window of Windows" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), true, "test")
+    s.on_windows = true
+    let c = s.column_widths(s.smallest_width())
+    assert s.smallest_width() - c.side - c.list >= 400.0
+}

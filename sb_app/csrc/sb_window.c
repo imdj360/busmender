@@ -2,6 +2,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 void *objc_autoreleasePoolPush(void);
@@ -24,6 +25,8 @@ void sb_window_title_double_click(void) {
     }
     if (action) ((send_act)objc_msgSend)(window, sel_registerName(action), NULL);
 }
+
+void sb_window_say_none(void) { fputs("BusMender could not open its window.\n", stderr); }
 
 /* Only Windows needs these three. */
 int32_t sb_window_draw_in_software(void) { return -1; }

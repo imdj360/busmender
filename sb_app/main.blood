@@ -8,6 +8,7 @@ pub enum WinId {
 extern service WindowNative {
     fn title_double_click() = "sb_window_title_double_click"
     fn draw_in_software() -> i32 = "sb_window_draw_in_software"
+    fn say_no_window() = "sb_window_say_none"
     fn downloads(mut out_buf: [u8], mut out_len: u32) -> i32 = "sb_window_downloads"
     fn title_bar(host: u64, height: f32, buttons: [f32]) -> i32 = "sb_window_title_bar"
 }
@@ -109,8 +110,9 @@ pub fn main() -> u8 {
             let home = sb_client.home_folder()
             let opened = run_window(mut state, home, folder, settings_path, jobs, results, vault_jobs, vault_results)
             if !opened && WindowNative.draw_in_software() == 0 {
-                let _ = run_window(mut state, home, folder, settings_path, jobs, results, vault_jobs, vault_results)
+                opened = run_window(mut state, home, folder, settings_path, jobs, results, vault_jobs, vault_results)
             }
+            if !opened { WindowNative.say_no_window() }
             state.save_settings(settings_path)
             let log_path = sb_core.change_log_path(folder)
             // Stopping a replay between the copy and the removal would leave a duplicate.
