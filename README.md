@@ -316,7 +316,7 @@ Add a call that sends a message to that function, and it no longer compiles. Cre
 - Blood's own TLS package is unaudited, and the app uses it to list entities over HTTPS. That includes sending your key's signature or your Entra token, and an Entra token works for every Service Bus your account can use. AMQP connections use OpenSSL through Proton, or Windows' own TLS there, and both check the server's certificate.
 - To find a message, replaying and deleting lock the ones ahead of it, up to 4,000 failed or 500 waiting messages, and then release the rest. In a long queue this takes a while, and if it is cut off, they stay locked until their locks expire.
 - A saved connection string includes its key. macOS lets the build that saved it read it, and may ask for your permission after you rebuild the app. On Windows, every program that you run can read what is in your Credential Manager.
-- The command line for Windows was only tried on Windows 11 on ARM, with Microsoft's emulator. The version for Intel and AMD ran there too, but not on such a computer yet, and neither was tried with Azure. The automated tests do not run on Windows.
+- The command line for Windows was only tried on Windows 11 on ARM, with Microsoft's emulator and a live Azure namespace. The version for Intel and AMD ran there too, but not on such a computer yet. Signing in with `az login` was not tried on Windows, and the automated tests do not run there.
 
 ## How it is put together
 

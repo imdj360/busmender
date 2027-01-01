@@ -8,7 +8,7 @@ const NEIGHBOUR_REACH: u32 = 50
 const TRY_EXAMPLES: u64 = 3
 
 pub const NOTHING_TO_TRY: str = "There are no messages to try it with."
-pub const TRIED_HERE: str = "Checked on this Mac with messages that are still in Azure. Azure decides what is really delivered."
+pub const TRIED_HERE: str = "Checked on this computer with messages that are still in Azure. Azure decides what is really delivered."
 
 /// Messages to try a filter on.
 pub struct FilterSample {

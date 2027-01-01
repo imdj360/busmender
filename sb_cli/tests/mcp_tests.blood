@@ -337,7 +337,7 @@ test "an assistant can try a filter" {
     let answer = call("try_filter", "{\"entity\":\"$BILLED\",\"sql\":\"sys.MessageId = 'evt-4990'\"}", demo_store(), "")?
     let text = text_of(answer)?
     assert text.contains("\"total\": 2") && text.contains("\"matched\": 1")
-    assert answer.contains("Azure decides what is really delivered") && !answer.contains("this Mac")
+    assert answer.contains("Azure decides what is really delivered") && !answer.contains("this computer")
     assert text_of(call("try_filter", "{\"entity\":\"$BILLED\",\"match\":[\"sys.subject=OrderCreated\"]}", demo_store(), "")?)?.contains("\"matched\": 2")
 }
 
