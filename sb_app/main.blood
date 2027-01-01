@@ -7,6 +7,9 @@ pub enum WinId {
 
 extern service WindowNative {
     fn title_double_click() = "sb_window_title_double_click"
+    fn draw_in_software() -> i32 = "sb_window_draw_in_software"
+    fn downloads(mut out_buf: [u8], mut out_len: u32) -> i32 = "sb_window_downloads"
+    fn title_bar(host: u64, height: f32, buttons: [f32]) -> i32 = "sb_window_title_bar"
 }
 
 const WINDOW_HELP: str = """
@@ -78,6 +81,7 @@ pub fn main() -> u8 {
 
         let proton_ver = sb_client.probe_proton()
         let state = AppState.initial(cfg, read_only, proton_ver)
+        state.on_windows = sb_client.on_windows()
         state.clock_secs = std.time.wall_ns() / 1_000_000_000
 
         if headless {
@@ -85,7 +89,8 @@ pub fn main() -> u8 {
             return ui.app.run("BusMender — Azure Service Bus Explorer", 1280.0, 800.0, move state, draw_app, apply_msg)
         }
 
-        let settings_path = "${sb_core.data_folder(std.sys.Env.var("HOME") ?? ".", "", true)}/settings.json"
+        let folder = sb_client.our_folder()
+        let settings_path = "$folder/settings.json"
         let remembered = load_settings(settings_path)
         if state.config.mode == .Demo { state.restore(remembered) } else { state.restore_look(remembered) }
         if light { state.light = true }
@@ -101,10 +106,13 @@ pub fn main() -> u8 {
             }
             let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for _ in 0..LIVE_WORKERS { workers.push_linear(fork { sb_client.serve_live_jobs(jobs, results) }) }
-            let home = std.sys.Env.var("HOME") ?? "."
-            run_window(mut state, home, "$home/Downloads", settings_path, jobs, results, vault_jobs, vault_results)
+            let home = sb_client.home_folder()
+            let opened = run_window(mut state, home, folder, settings_path, jobs, results, vault_jobs, vault_results)
+            if !opened && WindowNative.draw_in_software() == 0 {
+                let _ = run_window(mut state, home, folder, settings_path, jobs, results, vault_jobs, vault_results)
+            }
             state.save_settings(settings_path)
-            let log_path = sb_core.change_log_path(sb_core.data_folder(home, "", true))
+            let log_path = sb_core.change_log_path(folder)
             // Stopping a replay between the copy and the removal would leave a duplicate.
             while state.write_running {
                 let result = results.recv() catch { std.sync.ChannelClosed => break }
@@ -138,19 +146,22 @@ pub fn main() -> u8 {
 const LIVE_POLL_MS: u64 = 15
 const SETTINGS_POLL_MS: u64 = 250
 
+/// Returns false when the window could not be opened.
 priv fn run_window(
     mut state: AppState,
     home: str,
-    export_dir: str,
+    folder: str,
     settings_path: str,
     jobs: std.sync.Channel<sb_client.LiveJob>,
     results: std.sync.Channel<sb_client.LiveResult>,
     vault_jobs: std.sync.Channel<sb_vault.VaultJob>,
     vault_results: std.sync.Channel<sb_vault.VaultResult>,
-) needs { ui.WindowHost, WindowNative, WindowPanel, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> bool needs { ui.WindowHost, WindowNative, WindowPanel, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let export_dir = downloads_folder() ?? "$home/Downloads"
     let r = ui.app.Runner.open<WinId, Msg>()
     defer r.close()
     let running = true
+    let title_bar_buttons: Vec<f32> = []
     while running {
         state.clock_secs = std.time.wall_ns() / 1_000_000_000
         running = r.next(
@@ -162,7 +173,7 @@ priv fn run_window(
                     theme: if st.light { .Light } else { .Dark }
                     kind: .Standard {
                         initial_size: ui.Size { w: 1280.0, h: 800.0 }
-                        min: .Some(ui.Size { w: 960.0, h: 600.0 })
+                        min: .Some(ui.Size { w: st.smallest_width(), h: 600.0 })
                         toolbar: .Unified {}
                     }
                 })
@@ -171,6 +182,7 @@ priv fn run_window(
             { _wid, st, mut v => draw_app(st, mut v) },
             apply_msg,
         )
+        if r.has_open_error(.Main) { return false }
         if (state.reveal_pending || state.added_prop || !(state.clip is .None)) && r.find_slot(.Main) is .Some(ix) {
             if r.take_slot(ix) is .Some(slot) {
                 reveal_selected(mut slot.session.scene, mut state)
@@ -184,6 +196,13 @@ priv fn run_window(
             if r.take_slot(ix) is .Some(slot) {
                 if state.typing_at(slot.session.scene, slot.sh.core.ime_cursor) is .Some(cursor) { let _ = slot.sh.set_ime_cursor(cursor) }
                 r.restore_slot(ix, move slot)
+            }
+        }
+        if state.on_windows && r.find_slot(.Main) is .Some(ix) {
+            if r.take_slot(ix) is .Some(slot) {
+                let places = state.title_bar_buttons(slot.session.scene)
+                r.restore_slot(ix, move slot)
+                if places != title_bar_buttons && WindowNative.title_bar(r.window_handle(.Main), TITLE_BAR_H, places.view_of()) == 0 { title_bar_buttons = places }
             }
         }
         if state.wants_zoom(std.time.wall_ns()) { WindowNative.title_double_click() }
@@ -202,10 +221,22 @@ priv fn run_window(
                 r.restore_slot(ix, move slot)
             }
         }
-        let templated = state.pump_templates(sb_core.templates_path(sb_core.data_folder(home, "", true)))
-        let logged = state.pump_changes(sb_core.change_log_path(sb_core.data_folder(home, "", true)))
+        let templated = state.pump_templates(sb_core.templates_path(folder))
+        let logged = state.pump_changes(sb_core.change_log_path(folder))
         if watched || worked || templated || logged || saved || imported || connections { r.invalidate(.Main) }
         let idle = if state.is_working() || state.vault_running { LIVE_POLL_MS } else if state.has_unsaved_settings() { SETTINGS_POLL_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS }
         r.set_idle_wait_ms(state.idle_wait_ms(std.time.wall_ns(), idle))
     }
+    true
 }
+
+/// Where Windows keeps downloads, which the user can change. `.None` on macOS.
+priv fn downloads_folder() -> Option<str> needs { WindowNative } {
+    let buf: Vec<u8> = Vec.filled(MAX_PATH_BYTES, 0u8)
+    let len: u32 = 0
+    if WindowNative.downloads(mut buf.items.slice_mut(0, buf.len()), mut len) != 0 { return .None }
+    let path: Option<str> = try std.text.from_utf8_slice(buf.view_of()[0..len.to_u64()])
+    path
+}
+
+const MAX_PATH_BYTES: u64 = 4096

@@ -2,15 +2,13 @@ namespace sb_app
 
 /// The height of the unified title bar of macOS, so its buttons sit in the middle of the toolbar.
 const TITLE_BAR_H: f32 = 52.0
-/// Room for the close, minimise and zoom buttons, which macOS draws over the toolbar.
-const WINDOW_BUTTONS_W: f32 = 92.0
 const QUEUE_BAR_H: f32 = 48.0
 const QUEUE_BAR_PAD: f32 = 12.0
 
 fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) needs { Look } {
     let bar_st = v.style(ui.Style {
         bg: .Some(col_bar())
-        pad: ui.Insets { left: WINDOW_BUTTONS_W, right: 12.0, top: 8.0, bottom: 8.0 }
+        pad: s.toolbar_pad()
     })
     let logo_st = v.style(ui.Style { bg: .Some(col_accent_fill()), radius: 7.0, pad: ui.Insets.xy(7.0, 5.0) })
     let (mode_bg, mode_border, mode_fg) = match s.config.mode {
@@ -46,7 +44,7 @@ fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) needs { Look } {
         v.button_styled("btn_connect", "Connect", btn_secondary_style(mut v), .OpenConnectModal)
         v.row("ro_toggle", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: lock_st }) { mut v =>
             v.on_click(.ToggleReadOnly)
-            v.system_symbol("ro_icon", if s.read_only { "lock.fill" } else { "lock.open.fill" }, 13.0, 11.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: lock_fg })
+            v.system_symbol("ro_icon", s.lock_symbol(), 13.0, 11.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: lock_fg })
             v.text("ro_label", if s.read_only { "Read-Only ON" } else { "Write Unlocked" }, text_style(mut v, lock_fg, font_medium(12.0)))
         }
         v.row("tb_look", ui.Box { w: .Hug, h: .Hug, style: look_st }) { mut v =>

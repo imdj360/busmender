@@ -38,7 +38,7 @@ fn draw_message_list(s: AppState, width: f32, mut v: ui.View<Msg>) needs { Look 
         v.row("msg_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             v.field(
                 "msg_search",
-                "Search, or total>100  (⌘F)",
+                "Search, or total>100  (${s.command_key("F")})",
                 s.message_filter,
                 ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(28.0), style: input_style(mut v, s.message_filter) },
                 { move text => Msg.SetMessageFilter { text } },

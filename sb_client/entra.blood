@@ -55,9 +55,6 @@ pub layer FixedToken(value: str): AccessTokens {
     fn token() -> str fails { sb_core.SbError } { value.clone() }
 }
 
-/// Every Windows sets this variable, and no other system does.
-pub fn on_windows() -> bool needs { std.sys.Env } { (std.sys.Env.var("OS") ?? "") == "Windows_NT" }
-
 /// Where the Azure CLI keeps its files.
 pub fn azure_folder() -> str needs { std.sys.Env } {
     let home = std.sys.Env.var(if on_windows() { "USERPROFILE" } else { "HOME" }) ?? ""

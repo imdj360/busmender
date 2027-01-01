@@ -1,0 +1,14 @@
+namespace sb_client
+
+/// Every Windows sets this variable, and no other system does.
+pub fn on_windows() -> bool needs { std.sys.Env } { (std.sys.Env.var("OS") ?? "") == "Windows_NT" }
+
+/// The folder of the user.
+pub fn home_folder() -> str needs { std.sys.Env } { std.sys.Env.var(if on_windows() { "USERPROFILE" } else { "HOME" }) ?? "." }
+
+/// Where BusMender keeps its files.
+pub fn our_folder() -> str needs { std.sys.Env, std.sys.Fs } {
+    if on_windows() { return "${std.sys.Env.var("LOCALAPPDATA") ?? "."}/BusMender" }
+    let on_mac: Option<bool> = try std.sys.Fs.exists("/System/Library/CoreServices")
+    sb_core.data_folder(home_folder(), std.sys.Env.var("XDG_DATA_HOME") ?? "", on_mac ?? false)
+}

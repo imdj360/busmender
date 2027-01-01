@@ -228,7 +228,7 @@ fn draw_template_bar(s: AppState, title: str, mut v: ui.View<Msg>) needs { Look 
 }
 
 fn draw_template_note(s: AppState, mut v: ui.View<Msg>) needs { Look } {
-    if s.send_mode == .New { v.text("tp_saved_here", "Templates are saved on this Mac, with the message body.", text_style(mut v, col_text_muted(), font_regular(11.0))) }
+    if s.send_mode == .New { v.text("tp_saved_here", "Templates are saved on this computer, with the message body.", text_style(mut v, col_text_muted(), font_regular(11.0))) }
 }
 
 fn draw_placeholder_note(s: AppState, mut v: ui.View<Msg>) needs { Look } {

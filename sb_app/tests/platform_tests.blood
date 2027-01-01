@@ -1,0 +1,47 @@
+namespace sb_app
+
+test "the words for the computer fit the system" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), true, "test")
+    assert s.vault_name() == "macOS Keychain" && s.command_key("F") == "⌘F" && s.terminal_name() == "Terminal"
+    s.on_windows = true
+    assert s.vault_name() == "Windows Credential Manager" && s.command_key("F") == "Ctrl+F" && s.terminal_name() == "PowerShell"
+}
+
+test "the toolbar leaves room for the window buttons, which Windows has on the right" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), true, "test")
+    let mac = s.toolbar_pad()
+    s.on_windows = true
+    let windows = s.toolbar_pad()
+    assert mac.left > mac.right && windows.right > windows.left
+    assert windows.right >= 138.0
+}
+
+test "the open lock is a symbol that Windows has" {
+    let s = AppState.initial(sb_core.ConnectionConfig.demo(), true, "test")
+    assert s.lock_symbol() == "lock.fill"
+    s.read_only = false
+    assert s.lock_symbol() == "lock.open.fill"
+    s.on_windows = true
+    assert s.lock_symbol() == "pencil"
+}
+
+test "Windows is told where the title bar has buttons" {
+    let s = demo_window()
+    let scene = demo_scene(s)
+    let places = s.title_bar_buttons(scene)
+    assert places.len() == 16
+    for name in ["btn_trace_id", "btn_connect", "ro_toggle", "tb_look"] {
+        let .Some(r) = scene.rect_of(toolbar_id().child(name)) else { assert false; return }
+        let found = false
+        for i in 0..4 { if places[i * 4] == r.x && places[i * 4 + 1] == r.y && places[i * 4 + 2] == r.w && places[i * 4 + 3] == r.h { found = true } }
+        assert found
+    }
+}
+
+test "a dialog can be clicked where it covers the title bar" {
+    let s = demo_window()
+    s.modal = .Connect
+    let scene = demo_scene(s)
+    let .Some(bar) = scene.rect_of(toolbar_id()) else { assert false; return }
+    assert s.title_bar_buttons(scene) == [bar.x, bar.y, bar.w, bar.h]
+}

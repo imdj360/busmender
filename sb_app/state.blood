@@ -252,6 +252,8 @@ pub struct AppState {
     deletion: Deletion = Deletion {}
     inspector_tab: InspectorTab = .Failure
     light: bool = false
+    /// Runs on Windows instead of macOS.
+    on_windows: bool = false
     /// What the user dragged the columns to; `column_widths` says what fits in the window.
     side_w: f32 = 250.0
     list_w: f32 = 560.0

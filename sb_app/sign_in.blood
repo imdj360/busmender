@@ -4,6 +4,7 @@ const SIGN_IN_CARD_W: f32 = 600.0
 /// What the card's padding and the Copy button leave over.
 const COMMAND_W: f32 = 440.0
 const INSTALL_CLI: str = "brew install azure-cli"
+const INSTALL_CLI_WINDOWS: str = "winget install --exact --id Microsoft.AzureCLI"
 
 /// Explains what to do about `help`, unless the user is busy in another dialog.
 fn AppState.offer_sign_in(mut s: AppState, help: sb_core.SignInHelp) {
@@ -16,7 +17,7 @@ fn AppState.offer_sign_in(mut s: AppState, help: sb_core.SignInHelp) {
 /// What to run in a terminal, in this order.
 fn AppState.sign_in_commands(s: AppState) -> Vec<str> {
     let command = s.sign_in.command.clone()
-    if s.sign_in.has_cli { [command] } else { [INSTALL_CLI.clone(), command] }
+    if s.sign_in.has_cli { [command] } else { [if s.on_windows { INSTALL_CLI_WINDOWS.clone() } else { INSTALL_CLI.clone() }, command] }
 }
 
 fn AppState.copy_command(mut s: AppState, text: str) {
@@ -46,7 +47,9 @@ fn draw_sign_in_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             v.text("si_title", if s.sign_in.has_cli { "Sign in to Azure first" } else { "Install the Azure CLI first" }, text_style(mut v, col_text(), font_bold(15.0)))
             draw_where(s, mut v)
             v.text("si_why", if s.sign_in.has_cli {
-                "BusMender uses the account of the Azure CLI. Open Terminal and run this command. Your browser opens for the sign-in."
+                "BusMender uses the account of the Azure CLI. Open ${s.terminal_name()} and run this command. Your browser opens for the sign-in."
+            } else if s.on_windows {
+                "BusMender signs in through the Azure CLI, which is not on this computer. Open PowerShell and run the first command. Then open a new PowerShell window for the second one, and start BusMender again."
             } else {
                 "BusMender signs in through the Azure CLI, which is not on this Mac. Open Terminal and run these commands, one after the other. The first one needs Homebrew."
             }, sub_st)

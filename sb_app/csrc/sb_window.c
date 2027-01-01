@@ -25,6 +25,18 @@ void sb_window_title_double_click(void) {
     if (action) ((send_act)objc_msgSend)(window, sel_registerName(action), NULL);
 }
 
+/* Only Windows needs these three. */
+int32_t sb_window_draw_in_software(void) { return -1; }
+int32_t sb_window_downloads(uint8_t *out, size_t cap, uint32_t *out_len) {
+    (void)out, (void)cap;
+    *out_len = 0;
+    return -1;
+}
+int32_t sb_window_title_bar(uint64_t host, float height, const float *buttons, size_t count) {
+    (void)host, (void)height, (void)buttons, (void)count;
+    return -1;
+}
+
 /* Shows the open panel for one JSON file and waits for the answer. Returns 0 with the path in
    `out`, or non-zero when none was chosen. Main thread only. */
 int32_t sb_window_choose_file(uint8_t *out, size_t cap, uint32_t *out_len) {

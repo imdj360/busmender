@@ -28,6 +28,8 @@ test "without the Azure CLI, installing it comes first" {
     let s = connecting()
     s.needs_sign_in(.{ has_cli: false })
     assert s.sign_in_commands() == ["brew install azure-cli", "az login"]
+    s.on_windows = true
+    assert s.sign_in_commands() == ["winget install --exact --id Microsoft.AzureCLI", "az login"]
 }
 
 test "Try Again connects again" {

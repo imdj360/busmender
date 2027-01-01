@@ -1,0 +1,33 @@
+namespace sb_app
+
+fn AppState.vault_name(s: AppState) -> str { if s.on_windows { "Windows Credential Manager" } else { "macOS Keychain" } }
+
+fn AppState.terminal_name(s: AppState) -> str { if s.on_windows { "PowerShell" } else { "Terminal" } }
+
+/// How to write the shortcut of `letter`.
+fn AppState.command_key(s: AppState, letter: str) -> str { if s.on_windows { "Ctrl+$letter" } else { "⌘$letter" } }
+
+/// Room for the buttons to close, minimise and zoom the window, which are drawn over the toolbar.
+fn AppState.toolbar_pad(s: AppState) -> ui.Insets {
+    if s.on_windows { ui.Insets { left: 14.0, right: 150.0, top: 8.0, bottom: 8.0 } } else { ui.Insets { left: 92.0, right: 12.0, top: 8.0, bottom: 8.0 } }
+}
+
+/// The parts of the title bar that take clicks, as x, y, width and height for each. Windows drags the
+/// window by every other part.
+fn AppState.title_bar_buttons(s: AppState, scene: ui.Scene<Msg>) -> Vec<f32> {
+    let bar = ui.Id.root().child("root").child("app_root").child("toolbar")
+    let ids: Vec<ui.Id> = if s.modal == .None { [bar.child("btn_trace_id"), bar.child("btn_connect"), bar.child("ro_toggle"), bar.child("tb_look")] } else { [bar] }
+    let places: Vec<f32> = []
+    for id in ids {
+        if scene.rect_of(id) is .Some(r) { for n in [r.x, r.y, r.w, r.h] { places.push(n) } }
+    }
+    places
+}
+
+/// Blood has no open lock on Windows, and would draw a dot.
+fn AppState.lock_symbol(s: AppState) -> str {
+    if s.read_only { "lock.fill" } else if s.on_windows { "pencil" } else { "lock.open.fill" }
+}
+
+/// The letters of Windows are wider than those of macOS, and would not fit on the buttons.
+fn AppState.smallest_width(s: AppState) -> f32 { if s.on_windows { 1080.0 } else { 960.0 } }

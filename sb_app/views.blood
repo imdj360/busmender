@@ -222,7 +222,7 @@ priv fn draw_connect_modal(s: AppState, mut v: ui.View<Msg>) needs { Look } {
             )
             v.field(
                 "cm_name",
-                "Name, to save it in the macOS Keychain (optional)",
+                "Name, to save it in the ${s.vault_name()} (optional)",
                 s.conn_name,
                 ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: input_style(mut v, s.conn_name) },
                 { move text => Msg.SetConnName { text } },
@@ -256,7 +256,7 @@ priv fn draw_saved_connections(s: AppState, mut v: ui.View<Msg>) needs { Look } 
         pad: ui.Insets.xy(10.0, 6.0)
     })
     let height: ui.Sizing = if s.saved_names.len() > SAVED_ROWS { ui.Sizing.fixed(230.0) } else { .Hug }
-    v.text("sc_label", "Saved in the Keychain", label_st)
+    v.text("sc_label", "Saved in the ${s.vault_name()}", label_st)
     v.scroll("sc_list", ui.Box { w: .Fill, h: height, gap: 6.0 }) { mut v =>
         for i in 0..s.saved_names.len() {
             let name = s.saved_names[i].clone()

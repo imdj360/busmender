@@ -1,0 +1,12 @@
+namespace sb_client
+
+test "on Windows our files are in the folder that Windows has for them" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert home_folder() == "/home/me" && our_folder() == "/home/me/.local/share/busmender"
+        std.sys.Env.Test.set("OS", "Windows_NT")
+        std.sys.Env.Test.set("USERPROFILE", "C:/Users/me")
+        std.sys.Env.Test.set("LOCALAPPDATA", "C:/Users/me/AppData/Local")
+        assert home_folder() == "C:/Users/me" && our_folder() == "C:/Users/me/AppData/Local/BusMender"
+    }
+}

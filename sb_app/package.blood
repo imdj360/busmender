@@ -2,12 +2,24 @@ Package {
     name: "sb_app"
     version: "0.9.0"
     entry: "sb_app.main"
+    windows: Windows {
+        icon: "AppIcon.ico"
+        product: "BusMender"
+        description: "Azure Service Bus explorer"
+        copyright: "Daniel Jonathan. MIT licence"
+    }
     ffi: Ffi {
-        symbols: ["sb_window_title_double_click", "sb_window_choose_file"]
+        symbols: ["sb_window_title_double_click", "sb_window_choose_file", "sb_window_draw_in_software", "sb_window_title_bar", "sb_window_downloads"]
         macos: Link {
             c_sources: ["csrc/sb_window.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
             frameworks: ["AppKit", "CoreFoundation"]
+        }
+        windows: Link {
+            c_sources: ["csrc/sb_window_windows.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["user32", "comdlg32", "shell32", "ole32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }
     deps: [
