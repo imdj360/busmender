@@ -31,6 +31,7 @@ Or get version 0.8.1 from the [release page](https://github.com/imdj360/busmende
 
 - **Mac** (Apple Silicon, macOS 15 or later): [BusMender-0.8.1-macos-arm64.zip](https://github.com/imdj360/busmender/releases/download/v0.8.1/BusMender-0.8.1-macos-arm64.zip), about 8 MB. Unzip it and move BusMender to Applications. The command line is inside, at `BusMender.app/Contents/MacOS/busmender`.
 - **Linux** (Debian 12, Ubuntu 24.04, Fedora 41, openSUSE Leap 15.6 or newer): the `busmender` command line for [Intel and AMD](https://github.com/imdj360/busmender/releases/download/v0.8.1/busmender-0.8.1-linux-amd64.tar.gz) or [ARM](https://github.com/imdj360/busmender/releases/download/v0.8.1/busmender-0.8.1-linux-arm64.tar.gz). Unpack it and run `./busmender/busmender list --demo`. It needs the `ca-certificates` package to connect to Azure. There is no window yet, and connections cannot be saved.
+- **Windows** 11: the `busmender` command line, as an experiment. It is not in version 0.8.1 yet, so [build it yourself](#build-it-on-windows) for now. [Using it on Windows](docs/guide.md#on-windows) shows how. There is no window.
 
 The scripts in [packaging](packaging) build these files.
 
@@ -80,6 +81,23 @@ You can also paste a connection string or an address into the Connect dialog. Gi
 
 Azure connections start read-only. Add `--read-only` to start the emulator that way too.
 
+### Build it on Windows
+
+Blood's support for Windows is experimental, and so is this. You need:
+
+- [Blood for Windows](https://github.com/anomalyco/blood/blob/dev/docs/windows-bootstrap.md), version 0.0.30
+- Visual Studio 2022 or its Build Tools, with the C++ tools, Clang, CMake and a Windows SDK
+- Python 3.9 or later, only to build Proton
+
+```powershell
+git clone https://github.com/imdj360/busmender.git
+cd busmender
+blood pkg update
+powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1 -Arch x64    # or arm64
+```
+
+The script downloads and builds Proton, then writes a zip file with `busmender.exe` to `target\packaging`.
+
 ### From the command line
 
 `busmender` works without opening a window. The commands that read cannot change anything: the compiler checks that.
@@ -90,9 +108,17 @@ blood build sb_cli.main -o ./target/busmender
 ./target/busmender list --demo                       # sample data, no network
 ./target/busmender reasons orders --demo             # dead letters, counted by reason
 ./target/busmender peek orders --dlq --max 10        # uses BUSMENDER_CONNECTION_STRING
-./target/busmender peek orders --saved prod --json   # a connection the app saved, whole messages as JSON
+./target/busmender peek orders --saved prod --json   # a saved connection, whole messages as JSON
 ./target/busmender peek orders --dlq --max 5000 --filter 'tenant=acme total>100'
 ./target/busmender trace corr-checkout-88a1 --demo   # one correlation ID, in every queue and subscription
+```
+
+Save a connection to use it by name. The connection string comes from standard input, as other users of the computer can see arguments. The Mac keeps it in the Keychain, and Windows in the Credential Manager:
+
+```sh
+pbpaste | ./target/busmender save prod            # the one you copied; Get-Clipboard on Windows
+./target/busmender list --saved prod
+./target/busmender forget prod --yes
 ```
 
 It can also replay, purge, send, and manage settings, filters and policies. Whatever removes something only tells what it would do, until you add `--yes`:
@@ -140,7 +166,7 @@ echo '{"id": 1}' | ./target/busmender send orders --body -
 
 Like the app, `replay` gives copies a new message ID when the target may discard repeated ones, and it reaches the first 4,000 dead letters. When something was skipped or stopped early, `busmender` says why and exits with status 1.
 
-Results go to standard output and everything else to standard error, so the JSON can be piped into other tools. `busmender help` lists all options. macOS asks for your permission when `busmender` reads a connection that the app saved, and `busmender` waits for your answer. Choose "Always Allow" to be asked only once per build.
+Results go to standard output and everything else to standard error, so the JSON can be piped into other tools. `busmender help` lists all options. macOS asks for your permission when `busmender` reads a connection that the app saved, or the other way round, and `busmender` waits for your answer. Choose "Always Allow" to be asked only once per build.
 
 ### From an AI assistant
 
@@ -212,7 +238,7 @@ Replay has one trap that is easy to miss. A queue with duplicate detection accep
 - Finding sessions that have a state but no messages
 - Replaying a message that is not among the first 4,000 dead letters
 - Microsoft Entra sign-in without the Azure CLI, and for Azure Government or Azure China
-- A window for Linux, saved connections on Linux, and anything for Windows
+- A window for Linux and Windows, and saved connections on Linux
 
 ## How it compares
 
@@ -221,7 +247,7 @@ This is what the pages of the other tools said on 31 December 2026, and for Serv
 | | BusMender 0.8 | [Dispatched](https://github.com/Horizon-Tech-doo/dispatched) 0.1 | [Busman](https://github.com/matiaspalomeque/busman) 0.1.42 | [PurpleExplorer](https://github.com/philipmat/PurpleExplorer) | [Service Bus Explorer](https://github.com/paolosalvatori/ServiceBusExplorer) 6.5 |
 |---|:-:|:-:|:-:|:-:|:-:|
 | Window for | Mac | Mac, Windows, Linux | Mac, Windows, Linux | Mac, Windows, Linux | Windows |
-| Command line | Mac and Linux | ✅ | – | – | – |
+| Command line | Mac, Linux, and Windows as an experiment | ✅ | – | – | – |
 | Tools for AI assistants | ✅ | ✅ more of them | – | – | – |
 | Microsoft Entra sign-in | Through the Azure CLI | Built in | Through the Azure CLI | – | Built in |
 | Dead letters by reason | ✅ | ✅ | ✅ | – | As a filter |
@@ -288,9 +314,10 @@ Add a call that sends a message to that function, and it no longer compiles. Cre
 
 - It has been tested against Microsoft's emulator, a small test broker and a live Azure namespace on the Standard tier. Signing in with `az login` was tried there too, with one account that has the role "Azure Service Bus Data Owner".
 - The automated tests use made-up Entra tokens against the test broker, as the emulator does not support Entra sign-in.
-- Blood's own TLS package is unaudited, and the app uses it to list entities over HTTPS. That includes sending your key's signature or your Entra token, and an Entra token works for every Service Bus your account can use. AMQP connections use OpenSSL through Proton, and both check the server's certificate.
+- Blood's own TLS package is unaudited, and the app uses it to list entities over HTTPS. That includes sending your key's signature or your Entra token, and an Entra token works for every Service Bus your account can use. AMQP connections use OpenSSL through Proton, or Windows' own TLS there, and both check the server's certificate.
 - To find a message, replaying and deleting lock the ones ahead of it, up to 4,000 failed or 500 waiting messages, and then release the rest. In a long queue this takes a while, and if it is cut off, they stay locked until their locks expire.
-- A saved connection string includes its key. macOS lets the build that saved it read it, and may ask for your permission after you rebuild the app.
+- A saved connection string includes its key. macOS lets the build that saved it read it, and may ask for your permission after you rebuild the app. On Windows, every program that you run can read what is in your Credential Manager.
+- The command line for Windows was only tried on Windows 11 on ARM, with Microsoft's emulator. The version for Intel and AMD ran there too, but not on such a computer yet, and neither was tried with Azure. The automated tests do not run on Windows.
 
 ## How it is put together
 
@@ -301,7 +328,7 @@ sb_client/       Talks to Service Bus
   amqp_ffi       Blood bindings for the C layer
   mgmt_http      Lists Azure entities over HTTPS
   jobs           Reads and writes that run on worker threads
-sb_vault/        Saved connections in the macOS Keychain, through a little C
+sb_vault/        Saved connections in the macOS Keychain or the Windows Credential Manager, through a little C
 sb_app/          The app
   state          Everything on screen, and what each action does
   rules          Filters, and deleting entities

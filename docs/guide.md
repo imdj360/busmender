@@ -28,6 +28,8 @@ This guide starts with a five-minute tour on sample data, so you need no Azure a
 - [See what BusMender changed](#see-what-busmender-changed)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [When something does not work](#when-something-does-not-work)
+- [From the command line](#from-the-command-line)
+- [On Windows](#on-windows)
 
 To install BusMender, see [Download](../README.md#download) and [Build it](../README.md#build-it) in the README.
 
@@ -425,7 +427,7 @@ Names such as `amount` are properties of the message, not fields in its body. `s
 
 BusMender writes down every change it makes to a namespace: what was done, where, how many messages, and how it ended. That includes changes from the command line and from AI assistants. Only a command that you interrupt with Ctrl-C is missing, although a part of it was done. Click **···** and then **Log of Changes…**.
 
-It never writes down message bodies, the values of properties, or keys. The file is `~/Library/Application Support/BusMender/changes.jsonl`, or `~/.local/share/busmender/changes.jsonl` on Linux, and only you can read it.
+It never writes down message bodies, the values of properties, or keys. The file is `~/Library/Application Support/BusMender/changes.jsonl`, `~/.local/share/busmender/changes.jsonl` on Linux, or `%LOCALAPPDATA%\BusMender\changes.jsonl` on Windows, and only you can read it.
 
 ## Keyboard shortcuts
 
@@ -453,6 +455,56 @@ It never writes down message bodies, the values of properties, or keys. The file
 ## From the command line
 
 `busmender` does most of this without a window, for example in scripts. See [the README](../README.md#from-the-command-line), or run `busmender help`.
+
+Connections that you saved in the window also work here: `busmender list --saved prod`. To save one without the window, copy the connection string and run `pbpaste | busmender save prod`. `busmender saved` lists the names, and `busmender forget prod --yes` removes one.
+
+## On Windows
+
+There is only the command line on Windows, and it is new, so try it on a test namespace first.
+
+1. Unpack the zip file, for example to `C:\Tools`. Keep `vcruntime140.dll` next to `busmender.exe`.
+2. Open PowerShell in the `busmender` folder and look at the sample data. This needs no network:
+
+   ```powershell
+   .\busmender list --demo
+   .\busmender reasons orders --demo
+   .\busmender peek orders --dlq --demo
+   ```
+
+   If Windows warns about an unknown publisher and you trust the source of your copy, run `Unblock-File .\busmender.exe`. The program is not signed.
+3. In the Azure portal, copy the connection string of your namespace, as in [Connect to Azure](#connect-to-azure). Save it under a name, and use that from then on:
+
+   ```powershell
+   Get-Clipboard | .\busmender save test
+   .\busmender list --saved test
+   .\busmender peek orders --dlq --saved test
+   ```
+
+   Windows keeps it in the Credential Manager, encrypted for your Windows account. `.\busmender forget test --yes` removes it.
+
+To sign in with your Azure account instead, install the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli-windows), open a new PowerShell window, and run:
+
+```powershell
+az login
+$env:BUSMENDER_CONNECTION_STRING = "myns.servicebus.windows.net"
+.\busmender list
+```
+
+### Messages and files in PowerShell
+
+Windows PowerShell 5.1, which comes with Windows, changes text that it passes on. It removes the quotes inside `--body '{"id": 1}'`, turns letters such as é into a question mark, and writes files with `>` that `busmender import` cannot read. BusMender cannot notice this, so a wrong message would be sent. Let `cmd` handle the files, as it changes nothing:
+
+```powershell
+# Send the text of a file. Save it as UTF-8 first, for example in Notepad.
+cmd /c ".\busmender send orders --body - --saved test < message.json"
+
+# Save messages to a file, and send them again later.
+cmd /c ".\busmender peek orders --dlq --json --saved test > failed.json"
+.\busmender import orders --file failed.json --saved test
+
+# Save an overview as a web page.
+cmd /c ".\busmender overview --html --saved test > overview.html"
+```
 
 ## From an AI assistant
 
